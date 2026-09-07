@@ -1,0 +1,15 @@
+local log = require('rift.log')
+
+describe('rift.log', function()
+  it('exposes a logfile path under stdpath("log")', function()
+    local path = log.path()
+    assert.is_true(vim.endswith(path, '/rift.log'))
+    assert.is_true(vim.startswith(path, vim.fn.stdpath('log')))
+  end)
+
+  it('debug() writes to the logfile without erroring', function()
+    assert.has_no.errors(function()
+      log.debug('unit test debug message')
+    end)
+  end)
+end)
