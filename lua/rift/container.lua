@@ -1,0 +1,381 @@
+--- Resolve "which app container is this project bound to" and capture
+--- everything `run.lua` needs to clone it. Pure data gathering; no LSP.
+--- The only module that parses `docker inspect` / `docker compose ps` output.
+local docker = require('rift.docker')
+local log = require('rift.log')
+
+local M = {}
+
+local SHARED_PREFIXES = { '/Users', '/Volumes', '/private', '/tmp' }
+
+---@param mounts table[]?
+---@return table[]
+local function parse_mounts(mounts)
+  local out = {}
+  for _, m in ipairs(mounts or {}) do
+    local mount = {
+      type = m.Type,
+      source = m.Source,
+      destination = m.Destination,
+      rw = m.RW,
+    }
+    if m.Type == 'volume' then
+      mount.name = m.Name
+    end
+    out[#out + 1] = mount
+  end
+  return out
+end
+
+---@param labels table<string, string>?
+---@return { project: string, service: string }?
+local function parse_compose(labels)
+  labels = labels or {}
+  local project = labels['com.docker.compose.project']
+  local service = labels['com.docker.compose.service']
+  if project and service then
+    return { project = project, service = service }
+  end
+  return nil
+end
+
+---@param cfg table
+---@param image string
+---@return string? platform
+---@return string? err
+local function image_platform(cfg, image)
+  local stdout, code, stderr =
+    docker.run(cfg, { 'image', 'inspect', '--format', '{{.Os}}/{{.Architecture}}', image })
+  if code ~= 0 then
+    return nil, (stderr ~= '' and stderr or ('docker exited ' .. code))
+  end
+
+  local trimmed = vim.trim(stdout)
+  if trimmed == '' or trimmed == '/' then
+    return nil, 'empty platform output'
+  end
+
+  return trimmed, nil
+end
+
+--- `docker inspect <ref>` for one container, as the `app` table every other
+--- module clones from.
+---@param cfg table
+---@param ref string container id or name
+---@return table? app
+---@return string? err
+function M.inspect(cfg, ref)
+  local decoded, err = docker.json(cfg, { 'inspect', ref })
+  if not decoded then
+    return nil, err or ('failed to inspect ' .. ref)
+  end
+
+  local raw = decoded
+  if vim.islist(raw) then
+    raw = raw[1]
+  end
+  if type(raw) ~= 'table' or raw.Id == nil then
+    return nil, 'unexpected `docker inspect` output for ' .. ref
+  end
+
+  local app = {
+    id = raw.Id,
+    name = (raw.Name or ''):gsub('^/', ''),
+    image = raw.Image,
+    image_ref = vim.tbl_get(raw, 'Config', 'Image'),
+    running = vim.tbl_get(raw, 'State', 'Running') == true,
+    user = vim.tbl_get(raw, 'Config', 'User') or '',
+    env = vim.tbl_get(raw, 'Config', 'Env') or {},
+    workdir = vim.tbl_get(raw, 'Config', 'WorkingDir') or '',
+    mounts = parse_mounts(raw.Mounts),
+    compose = parse_compose(vim.tbl_get(raw, 'Config', 'Labels')),
+  }
+
+  local platform, perr = image_platform(cfg, app.image)
+  if platform then
+    app.platform = platform
+  else
+    log.warn(
+      'rift: failed to determine platform for image '
+        .. tostring(app.image)
+        .. ': '
+        .. tostring(perr)
+    )
+  end
+
+  return app, nil
+end
+
+--- Inspect `ref` and translate a failure into a discovery-shaped error.
+---@param cfg table
+---@param ref string
+---@return table? app
+---@return table? err
+local function inspect_and_report(cfg, ref)
+  local app, err = M.inspect(cfg, ref)
+  if not app then
+    return nil,
+      { kind = 'none', message = string.format('rift: container `%s` not found: %s', ref, err) }
+  end
+
+  if not app.running then
+    log.warn(
+      string.format(
+        'rift: container `%s` is stopped; LSP can still start from its image, env and mounts, '
+          .. 'but DAP attach needs it running',
+        app.name
+      )
+    )
+  end
+
+  return app, nil
+end
+
+---@param root string
+---@return boolean
+local function has_compose_file(root)
+  return vim.fn.filereadable(root .. '/docker-compose.yml') == 1
+    or vim.fn.filereadable(root .. '/compose.yaml') == 1
+end
+
+---@param state string?
+---@return boolean
+local function is_running_state(state)
+  return state ~= nil and state:lower() == 'running'
+end
+
+---@param cfg table
+---@param root string
+---@return table[]? services
+---@return string? err
+local function compose_ps(cfg, root)
+  -- `--all`: without it compose hides stopped containers, and a project
+  -- whose services are all stopped (or never started) prints nothing at all.
+  local stdout, code, stderr = docker.run(
+    cfg,
+    { 'compose', 'ps', '--all', '--format', 'json' },
+    { cwd = root }
+  )
+  if code ~= 0 then
+    return nil, (stderr ~= '' and stderr or ('docker compose ps exited ' .. code))
+  end
+
+  if vim.trim(stdout) == '' then
+    return {}, nil
+  end
+
+  local decoded, err = docker.decode(stdout)
+  if not decoded then
+    return nil, err
+  end
+  if not vim.islist(decoded) then
+    decoded = { decoded }
+  end
+  return decoded, nil
+end
+
+---@param services table[]
+---@param service_name string
+---@return table?
+local function find_service(services, service_name)
+  for _, svc in ipairs(services) do
+    if svc.Service == service_name then
+      return svc
+    end
+  end
+  return nil
+end
+
+--- Priority 1: `.rift.json` names a service or container explicitly.
+---@param cfg table
+---@param root string
+---@return table? app
+---@return table? err
+local function discover_explicit(cfg, root)
+  local c = cfg.container or {}
+
+  if c.compose_service then
+    local services, err = compose_ps(cfg, root)
+    if not services then
+      return nil, { kind = 'docker', message = err }
+    end
+
+    local match = find_service(services, c.compose_service)
+    if not match then
+      return nil,
+        {
+          kind = 'none',
+          message = string.format(
+            'rift: compose service `%s` not found in `docker compose ps`',
+            c.compose_service
+          ),
+        }
+    end
+
+    return inspect_and_report(cfg, match.ID or match.Name)
+  end
+
+  if c.name then
+    return inspect_and_report(cfg, c.name)
+  end
+
+  return nil, { kind = 'none', message = 'rift: no container binding in .rift.json' }
+end
+
+--- Priority 2: a compose file is present; bind the one running service.
+---@param cfg table
+---@param root string
+---@return table? app
+---@return table? err
+local function discover_compose(cfg, root)
+  local services, err = compose_ps(cfg, root)
+  if not services then
+    return nil, { kind = 'docker', message = err }
+  end
+
+  if #services == 0 then
+    return nil, { kind = 'none', message = 'rift: no compose services found for this project' }
+  end
+
+  local running = {}
+  for _, svc in ipairs(services) do
+    if is_running_state(svc.State) then
+      running[#running + 1] = svc
+    end
+  end
+
+  if #running == 0 then
+    return nil,
+      {
+        kind = 'stopped',
+        message = 'rift: compose services exist for this project but none are running; '
+          .. 'start one and retry',
+        candidates = services,
+      }
+  end
+
+  if #running > 1 then
+    return nil,
+      {
+        kind = 'ambiguous',
+        message = 'rift: multiple running compose services; pick one',
+        candidates = running,
+      }
+  end
+
+  return inspect_and_report(cfg, running[1].ID or running[1].Name)
+end
+
+--- Priority 3: no explicit binding, no compose file — match running
+--- containers by bind mount.
+---@param cfg table
+---@param root string
+---@return table? app
+---@return table? err
+local function discover_bind_mount(cfg, root)
+  local stdout, code, stderr = docker.run(cfg, { 'ps', '--format', '{{.ID}}' })
+  if code ~= 0 then
+    return nil,
+      { kind = 'docker', message = stderr ~= '' and stderr or ('docker ps exited ' .. code) }
+  end
+
+  local ids = {}
+  for line in vim.gsplit(vim.trim(stdout), '\n', { plain = true, trimempty = true }) do
+    ids[#ids + 1] = line
+  end
+
+  if #ids == 0 then
+    return nil, { kind = 'none', message = 'rift: no running containers found' }
+  end
+
+  local candidates = {}
+  for _, id in ipairs(ids) do
+    local app, err = M.inspect(cfg, id)
+    if app and M.project_mount(app, root) then
+      candidates[#candidates + 1] = app
+    elseif not app then
+      log.debug('rift: failed to inspect ' .. id .. ': ' .. tostring(err))
+    end
+  end
+
+  if #candidates == 0 then
+    return nil,
+      { kind = 'none', message = string.format('rift: no running container mounts `%s`', root) }
+  end
+
+  if #candidates > 1 then
+    return nil,
+      {
+        kind = 'ambiguous',
+        message = 'rift: multiple containers mount this project; pick one',
+        candidates = candidates,
+      }
+  end
+
+  return candidates[1], nil
+end
+
+--- Resolve the app container bound to `root`, in priority order: explicit
+--- `.rift.json` binding, compose auto-detect, bind-mount fallback.
+---@param cfg table
+---@param root string
+---@return table? app
+---@return table? err `{ kind = "none"|"stopped"|"ambiguous"|"docker", message, candidates? }`
+function M.discover(cfg, root)
+  local c = cfg.container or {}
+
+  if c.compose_service or c.name then
+    return discover_explicit(cfg, root)
+  end
+
+  if has_compose_file(root) then
+    return discover_compose(cfg, root)
+  end
+
+  return discover_bind_mount(cfg, root)
+end
+
+--- The bind mount covering `root` (`root` itself or under it), if any.
+--- `nil` is a warning, not an error — the tooling container mounts the
+--- project itself regardless.
+---@param app table
+---@param root string
+---@return table? mount
+function M.project_mount(app, root)
+  local normalized_root = vim.fs.normalize(root)
+  for _, m in ipairs(app.mounts) do
+    if m.type == 'bind' and m.source then
+      local source = vim.fs.normalize(m.source)
+      if normalized_root == source or vim.startswith(normalized_root, source .. '/') then
+        return m
+      end
+    end
+  end
+  return nil
+end
+
+--- Whether `root` is under a path Docker Desktop shares into its VM by
+--- default. Returns `nil` when it is fine (including always on Linux, where
+--- the daemon has no VM in the way), else a message pointing at the fix.
+---@param root string
+---@return string? warning
+function M.shareable(root)
+  if vim.fn.has('linux') == 1 then
+    return nil
+  end
+
+  local normalized = vim.fs.normalize(root)
+  for _, prefix in ipairs(SHARED_PREFIXES) do
+    if normalized == prefix or vim.startswith(normalized, prefix .. '/') then
+      return nil
+    end
+  end
+
+  return string.format(
+    "rift: `%s` is outside Docker Desktop's shared paths; add it under "
+      .. 'Settings → Resources → File sharing, or move the project',
+    root
+  )
+end
+
+return M

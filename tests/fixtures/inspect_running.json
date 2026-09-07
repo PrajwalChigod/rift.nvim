@@ -1,0 +1,40 @@
+[
+  {
+    "Id": "3f2a9c1b7e44d8b6a1e2f3a4c5d6e7f8091a2b3c4d5e6f7a8b9c0d1e2f3a4b5c",
+    "Name": "/myapp-app-1",
+    "Image": "sha256:1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b",
+    "State": {
+      "Running": true,
+      "Status": "running"
+    },
+    "Config": {
+      "Image": "myapp:latest",
+      "User": "1000:1000",
+      "WorkingDir": "/app",
+      "Env": [
+        "PATH=/usr/local/bin:/usr/bin:/bin",
+        "PYTHONUNBUFFERED=1",
+        "VIRTUAL_ENV=/opt/venv"
+      ],
+      "Labels": {
+        "com.docker.compose.project": "myapp",
+        "com.docker.compose.service": "app"
+      }
+    },
+    "Mounts": [
+      {
+        "Type": "bind",
+        "Source": "/Users/me/proj",
+        "Destination": "/app",
+        "RW": true
+      },
+      {
+        "Type": "volume",
+        "Name": "myapp_node_modules",
+        "Source": "/var/lib/docker/volumes/myapp_node_modules/_data",
+        "Destination": "/app/node_modules",
+        "RW": true
+      }
+    ]
+  }
+]

@@ -22,7 +22,7 @@ end
 --- Run a docker command. Never throws, even if the binary is missing.
 ---@param cfg table
 ---@param args string[]
----@param opts { timeout: integer? }?
+---@param opts { timeout: integer?, cwd: string? }?
 ---@return string stdout
 ---@return integer code
 ---@return string stderr
@@ -32,7 +32,7 @@ function M.run(cfg, args, opts)
   log.debug('rift.docker: ' .. table.concat(argv, ' '))
 
   local ok, result = pcall(function()
-    return vim.system(argv, { text = true, timeout = opts.timeout or 10000 }):wait()
+    return vim.system(argv, { text = true, timeout = opts.timeout or 10000, cwd = opts.cwd }):wait()
   end)
 
   if not ok then
@@ -49,14 +49,22 @@ end
 --- versions emit NDJSON for `--format json`).
 ---@param cfg table
 ---@param args string[]
+---@param opts { timeout: integer?, cwd: string? }?
 ---@return any? decoded
 ---@return string? err
-function M.json(cfg, args)
-  local stdout, code, stderr = M.run(cfg, args)
+function M.json(cfg, args, opts)
+  local stdout, code, stderr = M.run(cfg, args, opts)
   if code ~= 0 then
     return nil, (stderr ~= '' and stderr or ('docker exited ' .. code))
   end
+  return M.decode(stdout)
+end
 
+--- Decode docker stdout as JSON: a single value, or NDJSON objects.
+---@param stdout string
+---@return any? decoded
+---@return string? err
+function M.decode(stdout)
   local trimmed = vim.trim(stdout)
   if trimmed == '' then
     return nil, 'empty output'

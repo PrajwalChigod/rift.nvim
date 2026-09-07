@@ -1,0 +1,20 @@
+[
+  {
+    "ID": "3f2a9c1b7e44",
+    "Name": "myapp-app-1",
+    "Image": "myapp:latest",
+    "Project": "myapp",
+    "Service": "app",
+    "State": "running",
+    "Status": "Up 2 hours"
+  },
+  {
+    "ID": "9b1e2f3a4c55",
+    "Name": "myapp-worker-1",
+    "Image": "myapp:latest",
+    "Project": "myapp",
+    "Service": "worker",
+    "State": "exited",
+    "Status": "Exited (0) 3 hours ago"
+  }
+]
