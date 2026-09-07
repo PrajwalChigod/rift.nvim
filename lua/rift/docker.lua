@@ -1,0 +1,94 @@
+--- The one place every `docker` (or `podman`, via `.rift.json`) invocation
+--- goes through. No inspect parsing here — see `container.lua`.
+local log = require('rift.log')
+
+local M = {}
+
+--- Build a docker argv: `{ cfg.docker.bin, ...cfg.docker.args, ... }`.
+---@param cfg table
+---@param ... string
+---@return string[]
+function M.argv(cfg, ...)
+  local argv = { cfg.docker.bin }
+  for _, a in ipairs(cfg.docker.args) do
+    argv[#argv + 1] = a
+  end
+  for _, a in ipairs({ ... }) do
+    argv[#argv + 1] = a
+  end
+  return argv
+end
+
+--- Run a docker command. Never throws, even if the binary is missing.
+---@param cfg table
+---@param args string[]
+---@param opts { timeout: integer? }?
+---@return string stdout
+---@return integer code
+---@return string stderr
+function M.run(cfg, args, opts)
+  opts = opts or {}
+  local argv = M.argv(cfg, unpack(args))
+  log.debug('rift.docker: ' .. table.concat(argv, ' '))
+
+  local ok, result = pcall(function()
+    return vim.system(argv, { text = true, timeout = opts.timeout or 10000 }):wait()
+  end)
+
+  if not ok then
+    local err = tostring(result)
+    log.debug('rift.docker: failed to run: ' .. err)
+    return '', 1, err
+  end
+
+  return result.stdout or '', result.code, result.stderr or ''
+end
+
+--- Run a docker command and decode its stdout as JSON. Handles both a
+--- single JSON value and newline-delimited JSON objects (some docker/compose
+--- versions emit NDJSON for `--format json`).
+---@param cfg table
+---@param args string[]
+---@return any? decoded
+---@return string? err
+function M.json(cfg, args)
+  local stdout, code, stderr = M.run(cfg, args)
+  if code ~= 0 then
+    return nil, (stderr ~= '' and stderr or ('docker exited ' .. code))
+  end
+
+  local trimmed = vim.trim(stdout)
+  if trimmed == '' then
+    return nil, 'empty output'
+  end
+
+  local ok, decoded = pcall(vim.json.decode, trimmed)
+  if ok then
+    return decoded, nil
+  end
+
+  local items = {}
+  for line in vim.gsplit(trimmed, '\n', { plain = true, trimempty = true }) do
+    local line_ok, obj = pcall(vim.json.decode, line)
+    if not line_ok then
+      return nil, 'failed to decode docker output: ' .. tostring(obj)
+    end
+    items[#items + 1] = obj
+  end
+
+  if #items == 0 then
+    return nil, 'failed to decode docker output'
+  end
+
+  return items, nil
+end
+
+--- Whether the docker CLI can reach a daemon.
+---@param cfg table
+---@return boolean
+function M.available(cfg)
+  local _, code = M.run(cfg, { 'version', '--format', '{{.Server.Version}}' }, { timeout = 5000 })
+  return code == 0
+end
+
+return M
