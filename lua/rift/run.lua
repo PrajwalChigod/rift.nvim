@@ -13,6 +13,24 @@ function M.cache_dir()
   return vim.fn.stdpath('cache') .. '/rift'
 end
 
+--- Host dir bind-mounted read-only at `/opt/rift`, for the **image's**
+--- platform rather than the host's: on Apple Silicon a `linux/amd64` image
+--- under Rosetta needs amd64 binaries. An image whose platform could not be
+--- read gets its own directory instead of a guess, so a wrong binary is
+--- never handed to a container. `provision.ensure` is what refuses an
+--- unsupported platform; a probe only needs the path to exist.
+---@param app table from `container.inspect`
+---@return string
+function M.bin_mount(app)
+  local platform = (app.platform or ''):gsub('/', '-')
+  if platform == '' then
+    platform = 'unknown'
+  end
+  local dir = M.cache_dir() .. '/bin/' .. platform
+  vim.fn.mkdir(dir, 'p')
+  return dir
+end
+
 --- Container name for `server` in `project`: `rift-<project>-<server>-<pid>`,
 --- restricted to `[a-zA-Z0-9_.-]` and starting alphanumerically, as docker
 --- requires.

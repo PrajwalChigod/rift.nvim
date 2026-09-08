@@ -62,6 +62,15 @@ local function rebase(p, from, to)
   return to .. rest
 end
 
+--- Whether `p` lies at or under `prefix`, comparing on path components so
+--- `/app2/x` is not under `/app`. Both sides are normalised first.
+---@param p string
+---@param prefix string
+---@return boolean
+function M.under(p, prefix)
+  return under(normalize(p), normalize(prefix))
+end
+
 --- Build a map from the app container's mount table (as produced by
 --- `container.inspect`). Only bind mounts take part; volumes have no host
 --- path and are skipped. The result is immutable; rebuild it on each connect.

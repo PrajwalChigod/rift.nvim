@@ -1,0 +1,248 @@
+--- Orchestrator: turn a bound app container into attached LSP clients.
+---
+--- Resolve the language, find the server artifact in the host cache, ask the
+--- adapter for a `vim.lsp.config()` table, register it and let Neovim's own
+--- lazy, filetype-matched attach do the rest. rift contributes `cmd`,
+--- `root_dir`, `filetypes` and `settings`; the user's `on_attach`, keymaps
+--- and capabilities keep working because `vim.lsp.config` merges.
+local adapters = require('rift.adapters.lsp')
+local docker = require('rift.docker')
+local languages = require('rift.languages')
+local log = require('rift.log')
+local path = require('rift.path')
+local run = require('rift.run')
+
+local M = {}
+
+--- Servers rift attached this session: name → `{ cfg, root, container }`.
+--- `detach` needs the container name to verify it actually died, and
+--- `session` (task 09) needs the list to tear everything down.
+M.attached = {}
+
+--- Whether a container with exactly this name exists (running or not).
+--- Docker's `name` filter is a regex, hence the anchors: without them
+--- `rift-proj-ty-1` would also match `rift-proj-ty-12`.
+---@param cfg table
+---@param name string
+---@return boolean
+local function container_exists(cfg, name)
+  local stdout, code = docker.run(cfg, { 'ps', '-aq', '--filter', 'name=^' .. name .. '$' })
+  return code == 0 and vim.trim(stdout) ~= ''
+end
+
+--- Re-trigger attach on buffers that are already open.
+---
+--- `vim.lsp.enable()` only attaches on the next `FileType`, so without this
+--- `:RiftConnect` would do nothing until the user reopened the file. A
+--- client whose `cmd` no longer matches is stopped first: its container was
+--- built from an app container that has since been replaced.
+---@param server_name string
+---@param conf table
+local function refresh_open_buffers(server_name, conf)
+  local filetypes = conf.filetypes or {}
+
+  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_loaded(buf) and vim.tbl_contains(filetypes, vim.bo[buf].filetype) then
+      for _, client in ipairs(vim.lsp.get_clients({ bufnr = buf, name = server_name })) do
+        if not vim.deep_equal(client.config.cmd, conf.cmd) then
+          log.debug('rift: stopping stale ' .. server_name .. ' client ' .. client.id)
+          client:stop()
+        end
+      end
+      vim.api.nvim_exec_autocmds('FileType', { buffer = buf })
+    end
+  end
+end
+
+--- Drop file watchers the host cannot possibly open.
+---
+--- A server rooted in the container registers watchers for what it reads,
+--- and only the project is on both sides: `ty` asks for the project root
+--- (fine) and for `site-packages`, which exists in the image and nowhere on
+--- the host. Neovim's watcher then fails with `watch.watch: ENOENT` on every
+--- attach. Dependency files come out of immutable image layers, so nothing
+--- is lost by not watching them.
+---
+--- This is the one place rift looks at a protocol payload, and it only ever
+--- *removes* entries -- no message is rewritten and nothing is translated.
+---@param registrations table[]
+---@param root string host project path
+---@return table[]
+local function keep_watchable(registrations, root)
+  local kept = {}
+
+  for _, reg in ipairs(registrations or {}) do
+    if reg.method ~= 'workspace/didChangeWatchedFiles' then
+      kept[#kept + 1] = reg
+    else
+      local watchers = {}
+      for _, w in ipairs(vim.tbl_get(reg, 'registerOptions', 'watchers') or {}) do
+        local base = type(w.globPattern) == 'table' and w.globPattern.baseUri or nil
+        -- A plain string pattern is relative to the workspace folders, which
+        -- are the host project; only an explicit base can point elsewhere.
+        if not base or path.under(vim.uri_to_fname(base), root) then
+          watchers[#watchers + 1] = w
+        else
+          log.debug('rift: not watching ' .. base .. ' (container-only path)')
+        end
+      end
+
+      if #watchers > 0 then
+        reg.registerOptions.watchers = watchers
+        kept[#kept + 1] = reg
+      end
+    end
+  end
+
+  return kept
+end
+
+--- Report a server exit and hand it to the session, which decides whether
+--- the container was restarted underneath us and a relaunch is warranted.
+---@param server_name string
+---@return fun(code: integer, signal: integer, client_id: integer)
+local function on_exit(server_name)
+  return function(code, signal, client_id)
+    -- `on_exit` can run in a fast event context, where notify and require
+    -- are not safe.
+    vim.schedule(function()
+      log.info(
+        string.format(
+          'rift: %s (client %d) exited with code %d, signal %d',
+          server_name,
+          client_id,
+          code,
+          signal
+        )
+      )
+      if code ~= 0 then
+        local ok, session = pcall(require, 'rift.session')
+        if ok and type(session.on_server_exit) == 'function' then
+          session.on_server_exit(server_name, code, signal)
+        end
+      end
+    end)
+  end
+end
+
+--- Attach `server_name` against the bound app container.
+---@param cfg table from `config.load`
+---@param app table from `container.inspect`
+---@param root string host project path
+---@param server_name string
+---@return boolean ok
+function M.attach(cfg, app, root, server_name)
+  local adapter, aerr = adapters.get(server_name)
+  if not adapter then
+    log.error(aerr)
+    return false
+  end
+
+  local lang = (adapter.languages or {})[1]
+  if not lang then
+    log.error(string.format('rift: adapter `%s` declares no language', server_name))
+    return false
+  end
+
+  local resolved, lerr = languages.resolve(cfg, app, root, lang)
+  if not resolved then
+    log.error(lerr)
+    return false
+  end
+
+  local bin_mount = run.bin_mount(app)
+  local bin = adapter.provision.bin
+  if vim.fn.filereadable(bin_mount .. '/' .. bin) == 0 then
+    log.error(
+      string.format(
+        'rift: no `%s` binary at %s/%s for %s. Automatic provisioning is not '
+          .. 'enabled yet; place the binary there by hand for now.',
+        bin,
+        bin_mount,
+        bin,
+        app.platform or 'this image'
+      )
+    )
+    return false
+  end
+
+  local name = run.name(root, server_name)
+  local conf = adapter.inject({
+    cfg = cfg,
+    app = app,
+    root = root,
+    resolved = resolved,
+    server_bin = '/opt/rift/' .. bin,
+    name = name,
+    bin_mount = bin_mount,
+  })
+
+  -- rift never sets `cmd_env`: it would apply to the host-side `docker run`
+  -- client, not to the server. The server's environment is the app
+  -- container's, delivered by `run.argv` through `--env-file`.
+  conf.on_exit = on_exit(server_name)
+  conf.handlers = vim.tbl_extend('force', conf.handlers or {}, {
+    ['client/registerCapability'] = function(err, result, ctx)
+      result.registrations = keep_watchable(result.registrations, root)
+      return vim.lsp.handlers['client/registerCapability'](err, result, ctx)
+    end,
+  })
+
+  vim.lsp.config(server_name, conf)
+  vim.lsp.enable(server_name)
+  M.attached[server_name] = { cfg = cfg, root = root, container = name }
+
+  refresh_open_buffers(server_name, conf)
+  log.debug(string.format('rift: enabled %s (%s) for %s', server_name, lang, root))
+  return true
+end
+
+--- Stop `server_name` and confirm its tooling container is gone.
+---
+--- Closing the client's stdin is what kills the container, so nothing here
+--- removes it. A container still present afterwards means the server
+--- ignored EOF or `--init` misbehaved, which is worth saying out loud.
+---@param server_name string
+function M.detach(server_name)
+  local state = M.attached[server_name]
+  M.attached[server_name] = nil
+
+  vim.lsp.enable(server_name, false)
+  for _, client in ipairs(vim.lsp.get_clients({ name = server_name })) do
+    client:stop()
+  end
+
+  vim.wait(5000, function()
+    return #vim.lsp.get_clients({ name = server_name }) == 0
+  end, 50)
+
+  if not state then
+    return
+  end
+
+  -- M0 measured 130 ms from stdin close to container exit; poll rather than
+  -- assume, but do not wait long.
+  local gone = vim.wait(2000, function()
+    return not container_exists(state.cfg, state.container)
+  end, 250)
+
+  if not gone then
+    log.warn(
+      string.format(
+        'rift: tooling container %s survived %s shutdown; removing it. '
+          .. 'The server did not exit on stdin EOF.',
+        state.container,
+        server_name
+      )
+    )
+    docker.run(state.cfg, { 'rm', '-f', state.container })
+  end
+end
+
+--- Every server rift has attached this session.
+---@return string[]
+function M.attached_servers()
+  return vim.tbl_keys(M.attached)
+end
+
+return M

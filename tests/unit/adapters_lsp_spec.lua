@@ -1,0 +1,531 @@
+local adapters = require('rift.adapters.lsp')
+local lsp = require('rift.lsp')
+local run = require('rift.run')
+local ty = require('rift.adapters.lsp.ty')
+
+local APP = {
+  id = '3f2a9c1b7e44d8b6a1e2f3a4c5d6e7f8091a2b3c4d5e6f7a8b9c0d1e2f3a4b5c',
+  name = 'myapp-app-1',
+  image = 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+  image_ref = 'myapp:latest',
+  running = true,
+  user = '1000:1000',
+  env = { 'PATH=/usr/local/bin:/usr/bin:/bin' },
+  workdir = '/app',
+  mounts = {},
+  platform = 'linux/arm64',
+}
+
+local ROOT = '/Users/me/proj'
+
+local PY_JSON = vim.json.encode({
+  path = { '/usr/local/lib/python3.11/site-packages' },
+  prefix = '/usr/local',
+  version = '3.11.4 (main) [GCC]',
+})
+
+local function cfg(overrides)
+  return vim.tbl_deep_extend(
+    'force',
+    { docker = { bin = 'docker', args = {} }, run = { extra_args = {} } },
+    overrides or {}
+  )
+end
+
+local function index_of(argv, flag)
+  for i, a in ipairs(argv) do
+    if a == flag then
+      return i
+    end
+  end
+  return nil
+end
+
+describe('rift.adapters.lsp', function()
+  describe('get()', function()
+    it('returns the ty adapter', function()
+      local adapter, err = adapters.get('ty')
+      assert.is_nil(err)
+      assert.equals('ty', adapter.name)
+      assert.is_function(adapter.inject)
+    end)
+
+    it('reports an unsupported server without throwing', function()
+      local adapter, err = adapters.get('sourcekit')
+      assert.is_nil(adapter)
+      assert.is_truthy(err:find('no LSP adapter for `sourcekit`', 1, true))
+    end)
+
+    it('rejects a name that could escape the registry', function()
+      local adapter, err = adapters.get('../../run')
+      assert.is_nil(adapter)
+      assert.is_truthy(err:find('invalid server name', 1, true))
+    end)
+  end)
+
+  describe('for_language()', function()
+    it('defaults python to ty', function()
+      assert.same({ 'ty' }, adapters.for_language(cfg(), 'python'))
+    end)
+
+    it('takes a single configured server as a list', function()
+      local conf = cfg({ adapters = { lsp = { python = 'pyright' } } })
+      assert.same({ 'pyright' }, adapters.for_language(conf, 'python'))
+    end)
+
+    it('takes a configured list verbatim, so a linter can attach alongside', function()
+      local conf = cfg({ adapters = { lsp = { python = { 'ty', 'ruff' } } } })
+      assert.same({ 'ty', 'ruff' }, adapters.for_language(conf, 'python'))
+    end)
+
+    it('returns nothing for a language with no default', function()
+      assert.same({}, adapters.for_language(cfg(), 'cobol'))
+    end)
+
+    it('does not hand out the config table itself', function()
+      local conf = cfg({ adapters = { lsp = { python = { 'ty' } } } })
+      local list = adapters.for_language(conf, 'python')
+      list[#list + 1] = 'ruff'
+      assert.same({ 'ty' }, conf.adapters.lsp.python)
+    end)
+  end)
+
+  describe('overrides()', function()
+    it('is always a table', function()
+      assert.same({}, adapters.overrides(cfg(), 'ty'))
+    end)
+
+    it('reads the server block', function()
+      local conf = cfg({ adapters = { lsp = { overrides = { ty = { version = '0.0.78' } } } } })
+      assert.equals('0.0.78', adapters.overrides(conf, 'ty').version)
+    end)
+  end)
+end)
+
+describe('rift.adapters.lsp.ty', function()
+  local cache, original_cache_dir
+
+  before_each(function()
+    cache = vim.fn.tempname()
+    vim.fn.mkdir(cache, 'p')
+    original_cache_dir = run.cache_dir
+    run.cache_dir = function()
+      return cache
+    end
+  end)
+
+  after_each(function()
+    run.cache_dir = original_cache_dir
+    vim.fn.delete(cache, 'rf')
+  end)
+
+  local function ctx(conf)
+    return {
+      cfg = conf or cfg(),
+      app = APP,
+      root = ROOT,
+      resolved = { language = 'python', env = {}, workdir = ROOT, info = {} },
+      server_bin = '/opt/rift/ty',
+      name = 'rift-proj-ty-1',
+      bin_mount = cache .. '/bin/linux-arm64',
+    }
+  end
+
+  it('declares a static binary and needs nothing from the image', function()
+    assert.equals('static_binary', ty.provision.kind)
+    assert.equals('ty', ty.provision.bin)
+    assert.same({}, ty.requires)
+    assert.same({ 'python' }, ty.filetypes)
+  end)
+
+  it('builds cmd through run.argv, with the mounted binary as entrypoint', function()
+    local c = ctx()
+    local conf = ty.inject(c)
+
+    assert.same(
+      run.argv(c.cfg, {
+        app = APP,
+        project = ROOT,
+        entrypoint = '/opt/rift/ty',
+        args = { 'server' },
+        env = {},
+        name = 'rift-proj-ty-1',
+        bin_mount = c.bin_mount,
+      }),
+      conf.cmd
+    )
+
+    assert.equals('/opt/rift/ty', conf.cmd[index_of(conf.cmd, '--entrypoint') + 1])
+    assert.equals('server', conf.cmd[#conf.cmd])
+  end)
+
+  it('roots the server at the host path, so project paths need no mapping', function()
+    local conf = ty.inject(ctx())
+    assert.equals(ROOT, conf.root_dir)
+    assert.is_true(vim.tbl_contains(conf.cmd, ROOT .. ':' .. ROOT))
+  end)
+
+  it('passes the language env through to the container', function()
+    local c = ctx()
+    c.resolved.env = { PYTHONPATH = '/opt/rift/lib/python' }
+    ty.inject(c)
+
+    local lines = vim.fn.readfile(cache .. '/env/' .. APP.id)
+    assert.is_true(vim.tbl_contains(lines, 'PYTHONPATH=/opt/rift/lib/python'))
+  end)
+
+  it('has no settings unless the user configured some', function()
+    assert.same({}, ty.inject(ctx()).settings)
+  end)
+
+  it('takes settings from the user override block', function()
+    local conf = cfg({
+      adapters = { lsp = { overrides = { ty = { settings = { ty = { logLevel = 'debug' } } } } } },
+    })
+    assert.same({ ty = { logLevel = 'debug' } }, ty.inject(ctx(conf)).settings)
+  end)
+
+  it('does not alias the user config into the client settings', function()
+    local conf = cfg({ adapters = { lsp = { overrides = { ty = { settings = { a = 1 } } } } } })
+    local settings = ty.inject(ctx(conf)).settings
+    settings.a = 2
+    assert.equals(1, conf.adapters.lsp.overrides.ty.settings.a)
+  end)
+end)
+
+describe('rift.lsp', function()
+  local cache, original_cache_dir, original_lsp, original_system, notifications, original_notify
+  local calls
+
+  --- Stub `vim.system`: python probes answer with `PY_JSON`, `docker ps`
+  --- with `ps_stdout`, everything else exits 0.
+  local function stub_system(ps_stdout)
+    vim.system = function(argv)
+      calls.system[#calls.system + 1] = argv
+      local stdout = ''
+      if argv[2] == 'ps' then
+        stdout = ps_stdout or ''
+      elseif vim.tbl_contains(argv, '-c') then
+        stdout = PY_JSON
+      end
+      return {
+        wait = function()
+          return { code = 0, stdout = stdout, stderr = '' }
+        end,
+      }
+    end
+  end
+
+  --- A fake `vim.lsp.Client`: `stop()` is a method on the client itself on
+  --- 0.12, `vim.lsp.stop_client` being deprecated.
+  ---@param id integer
+  ---@param cmd string[]
+  local function fake_client(id, cmd)
+    return {
+      id = id,
+      name = 'ty',
+      config = { cmd = cmd },
+      stop = function(self)
+        calls.stop[#calls.stop + 1] = self.id
+      end,
+    }
+  end
+
+  --- Stub the three `vim.lsp` entry points the orchestrator uses. `clients`
+  --- is what `get_clients` returns until a stop is requested.
+  local function stub_lsp(clients)
+    vim.lsp.config = function(name, conf)
+      calls.config[#calls.config + 1] = { name = name, conf = conf }
+    end
+    vim.lsp.enable = function(name, enable)
+      calls.enable[#calls.enable + 1] = { name = name, enable = enable }
+    end
+    vim.lsp.get_clients = function()
+      local current = clients or {}
+      -- a stopped client is gone from the next query, as it would be
+      if #calls.stop > 0 then
+        current = {}
+      end
+      return current
+    end
+  end
+
+  before_each(function()
+    cache = vim.fn.tempname()
+    vim.fn.mkdir(cache .. '/bin/linux-arm64', 'p')
+    original_cache_dir = run.cache_dir
+    run.cache_dir = function()
+      return cache
+    end
+
+    calls = { config = {}, enable = {}, stop = {}, system = {} }
+    original_lsp = {
+      config = vim.lsp.config,
+      enable = vim.lsp.enable,
+      get_clients = vim.lsp.get_clients,
+    }
+    original_system = vim.system
+
+    notifications = {}
+    original_notify = vim.notify
+    vim.notify = function(msg, level)
+      notifications[#notifications + 1] = { msg = msg, level = level }
+    end
+
+    lsp.attached = {}
+  end)
+
+  after_each(function()
+    for k, v in pairs(original_lsp) do
+      vim.lsp[k] = v
+    end
+    vim.system = original_system
+    vim.notify = original_notify
+    run.cache_dir = original_cache_dir
+    vim.fn.delete(cache, 'rf')
+    lsp.attached = {}
+  end)
+
+  local function place_binary()
+    local path = cache .. '/bin/linux-arm64/ty'
+    vim.fn.writefile({ '#!/bin/true' }, path)
+    return path
+  end
+
+  it('registers and enables the adapter config', function()
+    place_binary()
+    stub_system()
+    stub_lsp()
+
+    assert.is_true(lsp.attach(cfg(), APP, ROOT, 'ty'))
+
+    assert.equals(1, #calls.config)
+    assert.equals('ty', calls.config[1].name)
+
+    local conf = calls.config[1].conf
+    assert.equals(ROOT, conf.root_dir)
+    assert.equals('docker', conf.cmd[1])
+    assert.equals('/opt/rift/ty', conf.cmd[index_of(conf.cmd, '--entrypoint') + 1])
+    assert.is_function(conf.on_exit)
+    assert.is_nil(conf.cmd_env)
+
+    assert.same({ { name = 'ty', enable = nil } }, calls.enable)
+    assert.equals(run.name(ROOT, 'ty'), lsp.attached.ty.container)
+  end)
+
+  it('resolves the language before injecting, in the image', function()
+    place_binary()
+    stub_system()
+    stub_lsp()
+
+    lsp.attach(cfg(), APP, ROOT, 'ty')
+
+    local probes = vim.tbl_filter(function(argv)
+      return vim.tbl_contains(argv, '-c')
+    end, calls.system)
+    assert.equals(1, #probes)
+    assert.equals('python3', probes[1][index_of(probes[1], '--entrypoint') + 1])
+  end)
+
+  it('refuses to attach when the binary is not in the cache', function()
+    stub_system()
+    stub_lsp()
+
+    assert.is_false(lsp.attach(cfg(), APP, ROOT, 'ty'))
+
+    assert.same({}, calls.config)
+    assert.same({}, calls.enable)
+    assert.equals(vim.log.levels.ERROR, notifications[#notifications].level)
+    assert.is_truthy(
+      notifications[#notifications].msg:find(cache .. '/bin/linux-arm64/ty', 1, true)
+    )
+  end)
+
+  it('refuses an unknown server without touching docker', function()
+    stub_system()
+    stub_lsp()
+
+    assert.is_false(lsp.attach(cfg(), APP, ROOT, 'sourcekit'))
+
+    assert.same({}, calls.system)
+    assert.same({}, calls.config)
+  end)
+
+  it('stops a client whose cmd no longer matches, then re-triggers attach', function()
+    place_binary()
+    stub_system()
+
+    local buf = vim.api.nvim_create_buf(false, true)
+    vim.bo[buf].filetype = 'python'
+    stub_lsp({ fake_client(7, { 'docker', 'run', 'stale' }) })
+
+    local fired = 0
+    local group = vim.api.nvim_create_augroup('rift_test_ft', { clear = true })
+    vim.api.nvim_create_autocmd('FileType', {
+      group = group,
+      buffer = buf,
+      callback = function()
+        fired = fired + 1
+      end,
+    })
+
+    lsp.attach(cfg(), APP, ROOT, 'ty')
+
+    assert.same({ 7 }, calls.stop)
+    assert.equals(1, fired)
+
+    vim.api.nvim_del_augroup_by_id(group)
+    vim.api.nvim_buf_delete(buf, { force = true })
+  end)
+
+  it('leaves a client alone when its cmd still matches', function()
+    place_binary()
+    stub_system()
+
+    local buf = vim.api.nvim_create_buf(false, true)
+    vim.bo[buf].filetype = 'python'
+
+    -- the cmd the adapter would produce for this app
+    local conf = ty.inject({
+      cfg = cfg(),
+      app = APP,
+      root = ROOT,
+      resolved = { env = {} },
+      server_bin = '/opt/rift/ty',
+      name = run.name(ROOT, 'ty'),
+      bin_mount = cache .. '/bin/linux-arm64',
+    })
+    stub_lsp({ fake_client(7, conf.cmd) })
+
+    lsp.attach(cfg(), APP, ROOT, 'ty')
+
+    assert.same({}, calls.stop)
+    vim.api.nvim_buf_delete(buf, { force = true })
+  end)
+
+  describe('file watcher registrations', function()
+    --- Attach, then hand `registrations` to the handler rift installed and
+    --- return what it passed on to Neovim.
+    ---@param registrations table[]
+    ---@return table[]
+    local function through_handler(registrations)
+      place_binary()
+      stub_system()
+      stub_lsp()
+      lsp.attach(cfg(), APP, ROOT, 'ty')
+
+      local seen
+      local original = vim.lsp.handlers['client/registerCapability']
+      vim.lsp.handlers['client/registerCapability'] = function(_, result)
+        seen = result.registrations
+      end
+
+      calls.config[1].conf.handlers['client/registerCapability'](
+        nil,
+        { registrations = registrations },
+        { client_id = 1 }
+      )
+
+      vim.lsp.handlers['client/registerCapability'] = original
+      return seen
+    end
+
+    local function watch_reg(watchers)
+      return {
+        id = 'w1',
+        method = 'workspace/didChangeWatchedFiles',
+        registerOptions = { watchers = watchers },
+      }
+    end
+
+    local function based(dir)
+      return { globPattern = { baseUri = vim.uri_from_fname(dir), pattern = '**' }, kind = 7 }
+    end
+
+    it('drops watchers on container-only paths the host cannot open', function()
+      local kept = through_handler({
+        watch_reg({ based(ROOT), based('/usr/local/lib/python3.11/site-packages') }),
+      })
+
+      assert.equals(1, #kept)
+      local watchers = kept[1].registerOptions.watchers
+      assert.equals(1, #watchers)
+      assert.equals(vim.uri_from_fname(ROOT), watchers[1].globPattern.baseUri)
+    end)
+
+    it('keeps a watcher on a subdirectory of the project', function()
+      local kept = through_handler({ watch_reg({ based(ROOT .. '/src') }) })
+      assert.equals(1, #kept[1].registerOptions.watchers)
+    end)
+
+    it('is not fooled by a sibling directory sharing a prefix', function()
+      local kept = through_handler({ watch_reg({ based(ROOT .. '2') }) })
+      assert.same({}, kept)
+    end)
+
+    it('keeps a bare pattern, which is relative to the workspace', function()
+      local kept = through_handler({ watch_reg({ { globPattern = '**/*.py', kind = 7 } }) })
+      assert.equals(1, #kept[1].registerOptions.watchers)
+    end)
+
+    it('drops a registration whose watchers were all container-only', function()
+      local kept = through_handler({ watch_reg({ based('/usr/local/lib') }) })
+      assert.same({}, kept)
+    end)
+
+    it('passes every other registration through untouched', function()
+      local diagnostic = { id = 'd1', method = 'textDocument/diagnostic', registerOptions = {} }
+      local kept = through_handler({ diagnostic, watch_reg({ based('/usr/local/lib') }) })
+      assert.same({ diagnostic }, kept)
+    end)
+  end)
+
+  describe('detach()', function()
+    it('disables the server, stops its clients and verifies the container is gone', function()
+      place_binary()
+      stub_system()
+      stub_lsp()
+      lsp.attach(cfg(), APP, ROOT, 'ty')
+
+      stub_lsp({ fake_client(7, {}) })
+      lsp.detach('ty')
+
+      assert.same({ name = 'ty', enable = false }, calls.enable[#calls.enable])
+      assert.same({ 7 }, calls.stop)
+      assert.is_nil(lsp.attached.ty)
+
+      local ps = vim.tbl_filter(function(argv)
+        return argv[2] == 'ps'
+      end, calls.system)
+      assert.is_true(#ps > 0)
+      assert.is_true(vim.tbl_contains(ps[1], 'name=^' .. run.name(ROOT, 'ty') .. '$'))
+      assert.equals(0, #notifications)
+    end)
+
+    it('warns and force-removes a container that survived the client', function()
+      place_binary()
+      stub_system('c0ffee\n')
+      stub_lsp()
+      lsp.attach(cfg(), APP, ROOT, 'ty')
+
+      lsp.detach('ty')
+
+      local removed = vim.tbl_filter(function(argv)
+        return argv[2] == 'rm'
+      end, calls.system)
+      assert.same({ 'docker', 'rm', '-f', run.name(ROOT, 'ty') }, removed[1])
+      assert.equals(vim.log.levels.WARN, notifications[1].level)
+      assert.is_truthy(notifications[1].msg:find('stdin EOF', 1, true))
+    end)
+
+    it('is safe for a server that was never attached', function()
+      stub_system()
+      stub_lsp()
+
+      lsp.detach('ty')
+
+      assert.same({ name = 'ty', enable = false }, calls.enable[1])
+      assert.same({}, calls.system)
+    end)
+  end)
+end)

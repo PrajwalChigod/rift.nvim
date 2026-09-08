@@ -64,21 +64,6 @@ function M.env(app, key)
   return found
 end
 
---- Host dir bind-mounted read-only at `/opt/rift`. A probe reads nothing
---- from it, but `run.argv` always mounts it, so it needs a real path.
---- Callers that already resolved it (the orchestrator) pass `opts.bin_mount`.
----@param app table
----@return string
-local function default_bin_mount(app)
-  local platform = (app.platform or ''):gsub('/', '-')
-  if platform == '' then
-    platform = 'unknown'
-  end
-  local dir = run.cache_dir() .. '/bin/' .. platform
-  vim.fn.mkdir(dir, 'p')
-  return dir
-end
-
 --- Run `entrypoint args...` in a one-shot tooling container cloned from
 --- `app` and return its stdout.
 ---
@@ -103,7 +88,8 @@ function M.probe(cfg, app, root, entrypoint, args, opts)
     entrypoint = entrypoint,
     args = args or {},
     name = opts.name or run.name(root, 'probe-' .. vim.fs.basename(entrypoint)),
-    bin_mount = opts.bin_mount or default_bin_mount(app),
+    -- A probe reads nothing from `/opt/rift`, but `run.argv` always mounts it.
+    bin_mount = opts.bin_mount or run.bin_mount(app),
   })
 
   local stdout, code, stderr = docker.exec(argv, { timeout = opts.timeout or PROBE_TIMEOUT_MS })
