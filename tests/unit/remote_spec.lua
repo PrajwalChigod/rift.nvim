@@ -1,0 +1,258 @@
+local remote = require('rift.remote')
+local run = require('rift.run')
+
+local IMAGE = 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+local SITE = '/usr/local/lib/python3.11/site-packages/requests/api.py'
+
+local function scratch()
+  local dir = vim.fn.tempname()
+  vim.fn.mkdir(dir, 'p')
+  return dir
+end
+
+describe('rift.remote', function()
+  local cache, host_project, original_cache_dir, original_system, calls
+  local notifications, original_notify
+  local app, cfg
+
+  --- Stub `vim.system` for `docker cp`: when `content` is given the copy
+  --- succeeds and writes it to the destination, otherwise it exits 1 as
+  --- docker does for a path the container does not have.
+  ---@param content string[]?
+  local function stub_docker(content)
+    vim.system = function(argv, ...)
+      -- Neovim probes for its Python provider on the first `filetype=python`;
+      -- only docker calls are this module's business.
+      if argv[1] ~= 'docker' then
+        return original_system(argv, ...)
+      end
+      calls[#calls + 1] = argv
+      local code, stderr = 1, 'Error: No such container:path\n'
+      if content and argv[2] == 'cp' then
+        vim.fn.writefile(content, argv[#argv])
+        code, stderr = 0, ''
+      end
+      return {
+        wait = function()
+          return { code = code, stdout = '', stderr = stderr }
+        end,
+      }
+    end
+  end
+
+  --- Open `file` the way `gd` does, and return the buffer Neovim made.
+  ---@param file string
+  ---@return integer
+  local function open(file)
+    vim.cmd.edit(vim.fn.fnameescape(file))
+    return vim.api.nvim_get_current_buf()
+  end
+
+  before_each(function()
+    cache = scratch()
+    host_project = scratch()
+    original_cache_dir = run.cache_dir
+    run.cache_dir = function()
+      return cache
+    end
+
+    calls = {}
+    original_system = vim.system
+
+    notifications = {}
+    original_notify = vim.notify
+    vim.notify = function(msg, level)
+      notifications[#notifications + 1] = { msg = msg, level = level }
+    end
+
+    cfg = { docker = { bin = 'docker', args = {} } }
+    app = {
+      id = '3f2a9c1b7e44',
+      name = 'myapp-app-1',
+      image = IMAGE,
+      mounts = {
+        { type = 'bind', source = host_project, destination = '/app', rw = true },
+      },
+    }
+
+    remote.setup(cfg, app, host_project)
+  end)
+
+  after_each(function()
+    remote.teardown()
+    vim.system = original_system
+    vim.notify = original_notify
+    run.cache_dir = original_cache_dir
+    vim.cmd('silent! %bwipeout!')
+    vim.fn.delete(cache, 'rf')
+    vim.fn.delete(host_project, 'rf')
+  end)
+
+  describe('the three-way decision', function()
+    it('leaves a genuinely new local file alone', function()
+      stub_docker()
+
+      local buf = open(host_project .. '/newfile.py')
+
+      assert.same({}, calls)
+      assert.equals('', vim.bo[buf].buftype)
+      assert.is_true(vim.bo[buf].modifiable)
+      assert.is_nil(vim.b[buf].rift_remote)
+    end)
+
+    it('redirects a path under an app mount to the host file', function()
+      stub_docker()
+      vim.fn.writefile({ 'on the host' }, host_project .. '/main.py')
+
+      local placeholder = open('/app/main.py')
+      vim.wait(1000, function()
+        return vim.api.nvim_buf_get_name(0) ~= '/app/main.py'
+      end, 10)
+
+      -- macOS resolves /var to /private/var when Neovim expands the name
+      assert.equals(vim.uv.fs_realpath(host_project) .. '/main.py', vim.api.nvim_buf_get_name(0))
+      assert.same({ 'on the host' }, vim.api.nvim_buf_get_lines(0, 0, -1, false))
+      assert.same({}, calls)
+      assert.is_false(vim.api.nvim_buf_is_valid(placeholder))
+    end)
+
+    it('fetches a container-only path and makes it read-only', function()
+      stub_docker({ 'def get(url):', '    pass' })
+
+      local buf = open(SITE)
+
+      assert.same({
+        'docker',
+        'cp',
+        '-L',
+        app.id .. ':' .. SITE,
+        cache .. '/files/sha256-' .. IMAGE:sub(8) .. SITE,
+      }, calls[1])
+      assert.same({ 'def get(url):', '    pass' }, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+      assert.equals('python', vim.bo[buf].filetype)
+      assert.equals('acwrite', vim.bo[buf].buftype)
+      assert.is_false(vim.bo[buf].modifiable)
+      assert.is_true(vim.bo[buf].readonly)
+      assert.is_false(vim.bo[buf].modified)
+      assert.same({ container = app.id, path = SITE }, vim.b[buf].rift_remote)
+    end)
+
+    it('keeps the container path as the buffer name, for the second hop', function()
+      stub_docker({ 'x = 1' })
+
+      local buf = open(SITE)
+
+      assert.equals(SITE, vim.api.nvim_buf_get_name(buf))
+    end)
+
+    it('leaves the buffer empty when the container has no such file', function()
+      stub_docker()
+
+      local buf = open('/nowhere/at/all.py')
+
+      assert.equals(1, #calls)
+      assert.same({ '' }, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+      assert.equals('', vim.bo[buf].buftype)
+      assert.is_true(vim.bo[buf].modifiable)
+      assert.same({}, notifications)
+    end)
+
+    it('does nothing once torn down', function()
+      remote.teardown()
+      stub_docker({ 'x = 1' })
+
+      local buf = open(SITE)
+
+      assert.same({}, calls)
+      assert.equals('', vim.bo[buf].buftype)
+    end)
+  end)
+
+  describe('fetch()', function()
+    it('caches under the image ID and does not call docker twice', function()
+      stub_docker({ 'first' })
+
+      local lines = remote.fetch(cfg, app, SITE)
+      assert.same({ 'first' }, lines)
+      assert.equals(1, #calls)
+
+      -- the second read is local, even if the container is long gone
+      stub_docker()
+      calls = {}
+      assert.same({ 'first' }, remote.fetch(cfg, app, SITE))
+      assert.same({}, calls)
+    end)
+
+    it('a second visit to a fetched buffer makes no docker call', function()
+      stub_docker({ 'x = 1' })
+      open(SITE)
+      vim.cmd('silent! %bwipeout!')
+
+      calls = {}
+      local buf = open(SITE)
+
+      assert.same({}, calls)
+      assert.same({ 'x = 1' }, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+    end)
+
+    it('returns nil when docker cp fails, without notifying', function()
+      stub_docker()
+
+      assert.is_nil(remote.fetch(cfg, app, SITE))
+      assert.same({}, notifications)
+    end)
+
+    it('does not cache a directory copy', function()
+      vim.system = function(argv, ...)
+        if argv[1] ~= 'docker' then
+          return original_system(argv, ...)
+        end
+        calls[#calls + 1] = argv
+        vim.fn.mkdir(argv[#argv], 'p')
+        return {
+          wait = function()
+            return { code = 0, stdout = '', stderr = '' }
+          end,
+        }
+      end
+
+      assert.is_nil(remote.fetch(cfg, app, '/usr/local/lib'))
+      assert.equals(0, vim.fn.isdirectory(remote.cache_path(app, '/usr/local/lib')))
+    end)
+  end)
+
+  describe('writing', function()
+    it('refuses a write and names the container', function()
+      stub_docker({ 'x = 1' })
+      open(SITE)
+
+      local ok = pcall(vim.cmd, 'write!')
+
+      assert.is_true(ok)
+      assert.equals(vim.log.levels.ERROR, notifications[1].level)
+      assert.is_truthy(notifications[1].msg:find('read-only', 1, true))
+      assert.is_truthy(notifications[1].msg:find('myapp-app-1', 1, true))
+    end)
+
+    it('stops a plain :w at readonly before anything is written', function()
+      stub_docker({ 'x = 1' })
+      open(SITE)
+
+      local ok, err = pcall(vim.cmd, 'write')
+
+      assert.is_false(ok)
+      assert.is_truthy(tostring(err):find('E45', 1, true))
+    end)
+
+    it('leaves every other buffer writable: BufWriteCmd is per-buffer', function()
+      stub_docker()
+      local file = host_project .. '/ok.py'
+      open(file)
+      vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'x = 1' })
+
+      assert.is_true(pcall(vim.cmd, 'write'))
+      assert.same({ 'x = 1' }, vim.fn.readfile(file))
+      assert.same({}, notifications)
+    end)
+  end)
+end)

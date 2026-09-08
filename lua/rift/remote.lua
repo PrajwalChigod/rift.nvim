@@ -1,0 +1,224 @@
+--- Out-of-mount files: reading dependency source that exists only inside
+--- the container.
+---
+--- `gd` on `requests.get` returns a path with no host counterpart. Rather
+--- than rewrite the message, let the path through: Neovim's `bufload` of a
+--- file that does not exist fires `BufNewFile`, and this is the one autocmd
+--- that answers it. The buffer keeps the container path as its name, so a
+--- further `gd` from inside sends a path the server already understands --
+--- the second hop is free rather than the hard case.
+local docker = require('rift.docker')
+local log = require('rift.log')
+local path = require('rift.path')
+local run = require('rift.run')
+
+local M = {}
+
+local AUGROUP = 'rift.remote'
+
+--- One binding per Neovim process in Phase 1; `session` owns its lifecycle.
+local state = {}
+
+--- Cache directory for one image's files. Keyed by **image ID**, because
+--- dependency files come out of image layers and are immutable for the life
+--- of that ID -- so there is no invalidation to do, only eviction when the
+--- image changes. The ID's `sha256:` prefix would put a colon in a path
+--- name; take it out.
+---@param app table from `container.inspect`
+---@return string
+function M.cache_dir(app)
+  return run.cache_dir() .. '/files/' .. (app.image or 'unknown'):gsub(':', '-')
+end
+
+--- Host cache path mirroring `p`'s absolute container path.
+---@param app table
+---@param p string absolute container path
+---@return string
+function M.cache_path(app, p)
+  return M.cache_dir(app) .. p
+end
+
+--- Read `p` out of the app container, through the host cache.
+---
+--- The source is the **app** container, not a tooling one: it is long-lived,
+--- its ID is known, `docker cp` works on it even when stopped, and it is the
+--- only place a runtime-installed dependency exists at all.
+---@param cfg table
+---@param app table
+---@param p string absolute container path
+---@return string[]? lines
+function M.fetch(cfg, app, p)
+  local cached = M.cache_path(app, p)
+  if vim.fn.filereadable(cached) == 1 then
+    return vim.fn.readfile(cached)
+  end
+
+  vim.fn.mkdir(vim.fs.dirname(cached), 'p')
+
+  -- `-L` follows symlinks: an editable install points at a file elsewhere in
+  -- the image, and the link target is what the developer wants to read.
+  local _, code, stderr = docker.run(cfg, { 'cp', '-L', app.id .. ':' .. p, cached })
+  if code ~= 0 then
+    log.debug(string.format('rift: docker cp %s failed: %s', p, vim.trim(stderr)))
+    return nil
+  end
+
+  local stat = vim.uv.fs_stat(cached)
+  if not stat or stat.type ~= 'file' then
+    -- A directory: `docker cp` happily copies one, but there is nothing to
+    -- show. Do not leave it in the cache shadowing a later fetch.
+    vim.fn.delete(cached, 'rf')
+    return nil
+  end
+
+  return vim.fn.readfile(cached)
+end
+
+--- Refuse a write to a container-backed buffer, and say why.
+---@param args table autocmd args
+local function on_write(args)
+  local remote = vim.b[args.buf].rift_remote
+  if not remote then
+    return
+  end
+  log.error(
+    string.format(
+      'rift: %s is read-only; it lives in container %s',
+      remote.path,
+      (state.app and state.app.name) or remote.container:sub(1, 12)
+    )
+  )
+end
+
+--- Claim writes for one container-backed buffer.
+---
+--- Scoped to the buffer, never `pattern = '*'`: a `BufWriteCmd` *replaces*
+--- the write, so a global one would quietly stop every ordinary file in the
+--- session from being saved.
+---@param buf integer
+local function guard_writes(buf)
+  vim.api.nvim_create_autocmd('BufWriteCmd', {
+    group = vim.api.nvim_create_augroup(AUGROUP, { clear = false }),
+    buffer = buf,
+    callback = on_write,
+  })
+end
+
+--- Turn `buf` into a read-only view of a container file.
+---
+--- `buftype` is `acwrite`, not `nowrite`: with `nowrite` a write fails with
+--- E382 and `BufWriteCmd` never runs, so the buffer could not explain
+--- itself. With `acwrite`, `:w` stops at `readonly` and `:w!` reaches the
+--- handler below.
+---@param buf integer
+---@param file string container path (already the buffer's name)
+---@param lines string[]
+---@param app table
+local function render(buf, file, lines, app)
+  vim.bo[buf].modifiable = true
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+
+  vim.bo[buf].buftype = 'acwrite'
+  vim.bo[buf].bufhidden = 'hide'
+  vim.bo[buf].swapfile = false
+  vim.bo[buf].modified = false
+  vim.bo[buf].modifiable = false
+  vim.bo[buf].readonly = true
+
+  vim.b[buf].rift_remote = { container = app.id, path = file }
+  guard_writes(buf)
+
+  -- The name is the container path, so the ordinary filetype rules apply --
+  -- and the filetype is what makes the second hop attach a client at all.
+  local ft = vim.filetype.match({ filename = file, buf = buf })
+  if ft then
+    vim.bo[buf].filetype = ft
+  end
+end
+
+--- Replace the placeholder buffer with the real host file.
+---@param buf integer
+---@param host string
+local function redirect(buf, host)
+  vim.schedule(function()
+    if not vim.api.nvim_buf_is_valid(buf) then
+      return
+    end
+    vim.cmd.edit(vim.fn.fnameescape(host))
+    if vim.api.nvim_buf_is_valid(buf) and vim.api.nvim_get_current_buf() ~= buf then
+      vim.api.nvim_buf_delete(buf, { force = true })
+    end
+  end)
+end
+
+--- The three-way decision, on a buffer Neovim just created for a path that
+--- does not exist on the host.
+---@param args table autocmd args
+local function on_new_file(args)
+  local file, buf = args.file, args.buf
+  if not state.app or file == '' or not vim.startswith(file, '/') then
+    return
+  end
+  if vim.bo[buf].buftype ~= '' or vim.api.nvim_buf_line_count(buf) > 1 then
+    return
+  end
+
+  -- 1. The parent directory is on the host: an ordinary new file.
+  if vim.uv.fs_stat(vim.fs.dirname(file)) then
+    return
+  end
+
+  -- 2. Under one of the app container's bind mounts. This is the residual
+  --    hole in path parity: a server that resolved a project file through
+  --    the app's own mount destination reports `/app/...`. The host has the
+  --    same file; send the developer there instead of fetching a copy.
+  local host = state.map and state.map:to_host(file)
+  if host then
+    log.debug(string.format('rift: redirected %s to %s', file, host))
+    redirect(buf, host)
+    return
+  end
+
+  -- 3. A container-only path: fetch it.
+  local lines = M.fetch(state.cfg, state.app, file)
+  if not lines then
+    -- 4. Not in the container either. The user is creating a file under a
+    --    directory that does not exist yet; leave the empty buffer alone.
+    log.debug('rift: no container file at ' .. file)
+    return
+  end
+
+  render(buf, file, lines, state.app)
+end
+
+--- Install the shim for one bound app container. Idempotent: re-setup
+--- replaces the previous binding's autocmds.
+---@param cfg table
+---@param app table from `container.inspect`
+---@param root string host project path
+function M.setup(cfg, app, root)
+  state = { cfg = cfg, app = app, root = root, map = path.new(app.mounts) }
+
+  local group = vim.api.nvim_create_augroup(AUGROUP, { clear = true })
+  vim.api.nvim_create_autocmd('BufNewFile', {
+    group = group,
+    pattern = '*',
+    callback = on_new_file,
+  })
+
+  -- Buffers fetched before a re-setup keep their guard, and its message.
+  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_valid(buf) and vim.b[buf].rift_remote then
+      guard_writes(buf)
+    end
+  end
+end
+
+--- Remove the shim. `:RiftDisconnect` calls this; buffers already fetched
+--- keep their content and stay read-only.
+function M.teardown()
+  pcall(vim.api.nvim_del_augroup_by_name, AUGROUP)
+  state = {}
+end
+
+return M

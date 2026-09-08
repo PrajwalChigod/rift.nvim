@@ -132,6 +132,17 @@ describe('rift.run', function()
       assert.is_false(has(argv, APP.image_ref))
     end)
 
+    it('drops --network container: for a stopped app, keeping --volumes-from', function()
+      local app = vim.tbl_extend('force', APP, { running = false })
+      local argv = run.argv(base_cfg(), base_spec({ app = app }))
+
+      assert.is_false(has(argv, '--network'))
+      assert.is_false(has(argv, 'container:' .. APP.id))
+      local i = index_of(argv, '--volumes-from')
+      assert.equals(APP.id, argv[i + 1])
+      assert.equals('--env-file', argv[i + 2])
+    end)
+
     it('omits --user when the app has no user', function()
       local app = vim.tbl_extend('force', APP, { user = '' })
       local argv = run.argv(base_cfg(), base_spec({ app = app }))

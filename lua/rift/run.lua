@@ -212,11 +212,18 @@ function M.argv(cfg, spec)
     spec.entrypoint,
     '--volumes-from',
     app.id,
-    '--network',
-    'container:' .. app.id,
-    '--env-file',
-    envfile,
   })
+
+  -- `--volumes-from` works on a stopped container; `--network container:`
+  -- does not (the daemon refuses to join a namespace that does not exist).
+  -- A stopped app still gives LSP its image, env and volumes, so drop only
+  -- the network share rather than failing outright. Compose DNS is gone
+  -- until it runs again; DAP attach was never possible against it anyway.
+  if app.running ~= false then
+    vim.list_extend(argv, { '--network', 'container:' .. app.id })
+  end
+
+  vim.list_extend(argv, { '--env-file', envfile })
 
   if app.user and app.user ~= '' then
     vim.list_extend(argv, { '--user', app.user })
