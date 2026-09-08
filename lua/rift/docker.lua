@@ -19,16 +19,16 @@ function M.argv(cfg, ...)
   return argv
 end
 
---- Run a docker command. Never throws, even if the binary is missing.
----@param cfg table
----@param args string[]
+--- Run an already-built argv. The single place `vim.system` is called for
+--- the container engine, so `run.argv` output (which carries its own
+--- `cfg.docker.bin`) goes through the same logging and never throws either.
+---@param argv string[]
 ---@param opts { timeout: integer?, cwd: string? }?
 ---@return string stdout
 ---@return integer code
 ---@return string stderr
-function M.run(cfg, args, opts)
+function M.exec(argv, opts)
   opts = opts or {}
-  local argv = M.argv(cfg, unpack(args))
   log.debug('rift.docker: ' .. table.concat(argv, ' '))
 
   local ok, result = pcall(function()
@@ -42,6 +42,17 @@ function M.run(cfg, args, opts)
   end
 
   return result.stdout or '', result.code, result.stderr or ''
+end
+
+--- Run a docker command. Never throws, even if the binary is missing.
+---@param cfg table
+---@param args string[]
+---@param opts { timeout: integer?, cwd: string? }?
+---@return string stdout
+---@return integer code
+---@return string stderr
+function M.run(cfg, args, opts)
+  return M.exec(M.argv(cfg, unpack(args)), opts)
 end
 
 --- Run a docker command and decode its stdout as JSON. Handles both a
