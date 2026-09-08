@@ -1,0 +1,306 @@
+local run = require('rift.run')
+
+local function scratch_dir()
+  local dir = vim.fn.tempname()
+  vim.fn.mkdir(dir, 'p')
+  return dir
+end
+
+local function has(argv, flag)
+  return vim.tbl_contains(argv, flag)
+end
+
+--- Index of the first occurrence of `flag` in `argv`, or nil.
+local function index_of(argv, flag)
+  for i, a in ipairs(argv) do
+    if a == flag then
+      return i
+    end
+  end
+  return nil
+end
+
+local function read_lines(path)
+  return vim.fn.readfile(path)
+end
+
+local APP = {
+  id = '3f2a9c1b7e44d8b6a1e2f3a4c5d6e7f8091a2b3c4d5e6f7a8b9c0d1e2f3a4b5c',
+  name = 'myapp-app-1',
+  image = 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+  image_ref = 'myapp:latest',
+  running = true,
+  user = '1000:1000',
+  env = {
+    'PATH=/usr/local/bin:/usr/bin:/bin',
+    'PYTHONUNBUFFERED=1',
+    'VIRTUAL_ENV=/opt/venv',
+  },
+  workdir = '/app',
+  mounts = {},
+}
+
+local PROJECT = '/Users/me/proj'
+local BIN = '/Users/me/.cache/nvim/rift/bin/linux-arm64'
+
+local function base_cfg()
+  return { docker = { bin = 'docker', args = {} }, run = { extra_args = {} } }
+end
+
+local function base_spec(overrides)
+  return vim.tbl_extend('force', {
+    app = APP,
+    project = PROJECT,
+    entrypoint = '/opt/rift/ty',
+    args = { 'server' },
+    name = 'rift-proj-ty-12345',
+    bin_mount = BIN,
+  }, overrides or {})
+end
+
+describe('rift.run', function()
+  local cache, original_cache_dir
+
+  before_each(function()
+    cache = scratch_dir()
+    original_cache_dir = run.cache_dir
+    run.cache_dir = function()
+      return cache
+    end
+  end)
+
+  after_each(function()
+    run.cache_dir = original_cache_dir
+    vim.fn.delete(cache, 'rf')
+  end)
+
+  describe('argv()', function()
+    it('produces the golden argv, in order', function()
+      local argv = run.argv(base_cfg(), base_spec())
+
+      assert.same({
+        'docker',
+        'run',
+        '--rm',
+        '-i',
+        '--init',
+        '--name',
+        'rift-proj-ty-12345',
+        '--label',
+        'rift.project=' .. PROJECT,
+        '--label',
+        'rift.session=' .. vim.fn.getpid(),
+        '--entrypoint',
+        '/opt/rift/ty',
+        '--volumes-from',
+        APP.id,
+        '--network',
+        'container:' .. APP.id,
+        '--env-file',
+        cache .. '/env/' .. APP.id,
+        '--user',
+        '1000:1000',
+        '-v',
+        PROJECT .. ':' .. PROJECT,
+        '-w',
+        PROJECT,
+        '-v',
+        BIN .. ':/opt/rift:ro',
+        APP.image,
+        'server',
+      }, argv)
+    end)
+
+    it('never passes -t, -d or -e; always passes -i and --init', function()
+      local argv = run.argv(base_cfg(), base_spec({ env = { SECRET = 'hunter2' } }))
+
+      assert.is_false(has(argv, '-t'))
+      assert.is_false(has(argv, '-it'))
+      assert.is_false(has(argv, '-d'))
+      assert.is_false(has(argv, '-e'))
+      assert.is_true(has(argv, '-i'))
+      assert.is_true(has(argv, '--init'))
+      assert.is_false(vim.tbl_contains(argv, function(a)
+        return a:find('hunter2', 1, true) ~= nil
+      end, { predicate = true }))
+    end)
+
+    it('uses the image ID, never the tag', function()
+      local argv = run.argv(base_cfg(), base_spec())
+
+      assert.is_true(has(argv, APP.image))
+      assert.is_false(has(argv, APP.image_ref))
+    end)
+
+    it('omits --user when the app has no user', function()
+      local app = vim.tbl_extend('force', APP, { user = '' })
+      local argv = run.argv(base_cfg(), base_spec({ app = app }))
+
+      assert.is_false(has(argv, '--user'))
+    end)
+
+    it('share_pid adds exactly --pid container:<id> and --cap-add SYS_PTRACE', function()
+      local without = run.argv(base_cfg(), base_spec())
+      local with = run.argv(base_cfg(), base_spec({ share_pid = true }))
+
+      assert.equals(#without + 4, #with)
+      local i = index_of(with, '--pid')
+      assert.is_not_nil(i)
+      assert.same({ '--pid', 'container:' .. APP.id, '--cap-add', 'SYS_PTRACE' }, {
+        with[i],
+        with[i + 1],
+        with[i + 2],
+        with[i + 3],
+      })
+      -- inserted after --user, before the project mount
+      assert.is_true(index_of(with, '--user') < i)
+      assert.is_true(i < index_of(with, '-v'))
+
+      -- removing those four gives back the original
+      local stripped = vim.list_slice(with, 1, i - 1)
+      vim.list_extend(stripped, vim.list_slice(with, i + 4))
+      assert.same(without, stripped)
+    end)
+
+    it('inserts cfg.run.extra_args verbatim just before the image', function()
+      local cfg = base_cfg()
+      cfg.run.extra_args = { '--gpus', 'all', '-v', '/data:/data' }
+      local argv = run.argv(cfg, base_spec())
+
+      local image_at = index_of(argv, APP.image)
+      assert.same(
+        { '--gpus', 'all', '-v', '/data:/data' },
+        vim.list_slice(argv, image_at - 4, image_at - 1)
+      )
+      assert.equals('server', argv[image_at + 1])
+    end)
+
+    it('honours cfg.docker.bin and cfg.docker.args', function()
+      local cfg = base_cfg()
+      cfg.docker.bin = 'podman'
+      cfg.docker.args = { '--remote' }
+      local argv = run.argv(cfg, base_spec())
+
+      assert.same({ 'podman', '--remote', 'run' }, vim.list_slice(argv, 1, 3))
+    end)
+
+    it('defaults args to empty', function()
+      local spec = base_spec()
+      spec.args = nil
+      local argv = run.argv(base_cfg(), spec)
+      assert.equals(APP.image, argv[#argv])
+    end)
+
+    it('errors on missing required spec fields', function()
+      for _, key in ipairs({ 'app', 'project', 'entrypoint', 'name', 'bin_mount' }) do
+        local spec = base_spec()
+        spec[key] = nil
+        assert.has_error(function()
+          run.argv(base_cfg(), spec)
+        end)
+      end
+    end)
+  end)
+
+  describe('envfile()', function()
+    it('writes app env under <cache>/env/<app.id> with mode 600', function()
+      local path = run.envfile(base_cfg(), APP)
+
+      assert.equals(cache .. '/env/' .. APP.id, path)
+      local stat = vim.uv.fs_stat(path)
+      assert.is_not_nil(stat)
+      assert.equals(tonumber('600', 8), bit.band(stat.mode, tonumber('777', 8)))
+    end)
+
+    it('prepends /opt/rift to the app PATH', function()
+      local path = run.envfile(base_cfg(), APP)
+      local lines = read_lines(path)
+
+      assert.is_true(vim.tbl_contains(lines, 'PATH=/opt/rift:/usr/local/bin:/usr/bin:/bin'))
+      local count = 0
+      for _, l in ipairs(lines) do
+        if vim.startswith(l, 'PATH=') then
+          count = count + 1
+        end
+      end
+      assert.equals(1, count)
+    end)
+
+    it('falls back to a default PATH when the app has none', function()
+      local app = vim.tbl_extend('force', APP, { env = { 'FOO=bar' } })
+      local lines = read_lines(run.envfile(base_cfg(), app))
+
+      assert.same({ 'FOO=bar', 'PATH=/opt/rift:/usr/local/bin:/usr/bin:/bin' }, lines)
+    end)
+
+    it('does not double-prefix /opt/rift on a second write', function()
+      local app = vim.tbl_extend('force', APP, { env = { 'PATH=/opt/rift:/usr/bin' } })
+      local lines = read_lines(run.envfile(base_cfg(), app))
+
+      assert.same({ 'PATH=/opt/rift:/usr/bin' }, lines)
+    end)
+
+    it('extra overrides app env by key, keeping the first position', function()
+      local lines = read_lines(run.envfile(base_cfg(), APP, {
+        VIRTUAL_ENV = '/venv2',
+        PYTHONUNBUFFERED = '0',
+        NEW = 'x',
+      }))
+
+      assert.same({
+        'PATH=/opt/rift:/usr/local/bin:/usr/bin:/bin',
+        'PYTHONUNBUFFERED=0',
+        'VIRTUAL_ENV=/venv2',
+        'NEW=x',
+      }, lines)
+    end)
+
+    it('keeps the last value when app env repeats a key', function()
+      local app = vim.tbl_extend('force', APP, { env = { 'A=1', 'B=2', 'A=3' } })
+      local lines = read_lines(run.envfile(base_cfg(), app))
+
+      assert.same({ 'A=3', 'B=2', 'PATH=/opt/rift:/usr/local/bin:/usr/bin:/bin' }, lines)
+    end)
+
+    it('preserves = inside values', function()
+      local app =
+        vim.tbl_extend('force', APP, { env = { 'DSN=postgres://u:p@h/db?sslmode=require' } })
+      local lines = read_lines(run.envfile(base_cfg(), app))
+
+      assert.equals('DSN=postgres://u:p@h/db?sslmode=require', lines[1])
+    end)
+
+    it('overwrites an existing file atomically (no temp file left behind)', function()
+      run.envfile(base_cfg(), APP)
+      run.envfile(base_cfg(), APP, { X = '1' })
+
+      local entries = vim.fn.readdir(cache .. '/env')
+      assert.same({ APP.id }, entries)
+    end)
+  end)
+
+  describe('name()', function()
+    it('is rift-<project basename>-<server>-<pid>', function()
+      assert.equals(
+        string.format('rift-proj-ty-%d', vim.fn.getpid()),
+        run.name('/Users/me/proj', 'ty')
+      )
+    end)
+
+    it('sanitises characters docker rejects', function()
+      local name = run.name('/Users/me/my proj@2', 'typescript-language-server')
+      assert.is_not_nil(name:match('^[%w][%w_.%-]*$'))
+      assert.equals(
+        string.format('rift-my-proj-2-typescript-language-server-%d', vim.fn.getpid()),
+        name
+      )
+    end)
+
+    it('strips a trailing slash from the project path', function()
+      assert.equals(
+        string.format('rift-proj-ty-%d', vim.fn.getpid()),
+        run.name('/Users/me/proj/', 'ty')
+      )
+    end)
+  end)
+end)

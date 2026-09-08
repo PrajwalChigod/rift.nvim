@@ -1,0 +1,228 @@
+--- The one place a `docker run` argv is assembled. Every phase (LSP, DAP,
+--- NeoTest) starts its server as PID 1 of a throwaway container cloned from
+--- the app container's inspect table; this module turns that clone spec into
+--- an argv and writes the env file it points at.
+local M = {}
+
+local RIFT_BIN = '/opt/rift'
+local DEFAULT_PATH = '/usr/local/bin:/usr/bin:/bin'
+
+--- Root of rift's host cache. A function so tests can redirect it.
+---@return string
+function M.cache_dir()
+  return vim.fn.stdpath('cache') .. '/rift'
+end
+
+--- Container name for `server` in `project`: `rift-<project>-<server>-<pid>`,
+--- restricted to `[a-zA-Z0-9_.-]` and starting alphanumerically, as docker
+--- requires.
+---@param project string host path of the project
+---@param server string
+---@return string
+function M.name(project, server)
+  local base = vim.fs.basename(vim.fs.normalize(project))
+  local function sanitise(s)
+    s = s:gsub('[^%w_.%-]', '-')
+    return s
+  end
+  local name = string.format('rift-%s-%s-%d', sanitise(base), sanitise(server), vim.fn.getpid())
+  if not name:match('^%w') then
+    name = 'r' .. name
+  end
+  return name
+end
+
+--- Split one `KEY=value` env line. A bare `KEY` (docker allows it, meaning
+--- "inherit from the client") has no value on the daemon side; treat it as
+--- empty so the file stays well-formed.
+---@param line string
+---@return string key
+---@return string value
+local function split_env(line)
+  local key, value = line:match('^([^=]*)=(.*)$')
+  if key then
+    return key, value
+  end
+  return line, ''
+end
+
+--- Merge env sources into an ordered `{ { key, value }, ... }` list.
+--- Later sources override earlier ones; a key keeps its first position so
+--- the file stays stable between connects.
+---@param app_env string[] `KEY=value` lines from `.Config.Env`
+---@param extra table<string, string>? adapter additions
+---@return { [1]: string, [2]: string }[]
+local function merge_env(app_env, extra)
+  local order, values = {}, {}
+  local function set(key, value)
+    if values[key] == nil then
+      order[#order + 1] = key
+    end
+    values[key] = value
+  end
+
+  for _, line in ipairs(app_env or {}) do
+    if line ~= '' and not vim.startswith(line, '#') then
+      set(split_env(line))
+    end
+  end
+
+  local extra_keys = vim.tbl_keys(extra or {})
+  table.sort(extra_keys)
+  for _, key in ipairs(extra_keys) do
+    set(key, tostring(extra[key]))
+  end
+
+  -- Cached binaries in /opt/rift must win over whatever the image ships.
+  local path = values.PATH
+  if path == nil or path == '' then
+    path = DEFAULT_PATH
+  end
+  if path ~= RIFT_BIN and not vim.startswith(path, RIFT_BIN .. ':') then
+    path = RIFT_BIN .. ':' .. path
+  end
+  set('PATH', path)
+
+  local merged = {}
+  for _, key in ipairs(order) do
+    merged[#merged + 1] = { key, values[key] }
+  end
+  return merged
+end
+
+--- Write `content` to `path` atomically with mode 600: the temp file is
+--- created 600, so the secrets in it are never world-readable, even briefly.
+---@param path string
+---@param content string
+---@return boolean ok
+---@return string? err
+local function write_private(path, content)
+  local tmp = string.format('%s.tmp.%d', path, vim.fn.getpid())
+  local fd, err = vim.uv.fs_open(tmp, 'w', 384) -- 0600
+  if not fd then
+    return false, err
+  end
+  local _, werr = vim.uv.fs_write(fd, content)
+  vim.uv.fs_close(fd)
+  if werr then
+    vim.uv.fs_unlink(tmp)
+    return false, werr
+  end
+  -- umask does not apply to fs_chmod, so this pins the mode regardless.
+  vim.uv.fs_chmod(tmp, 384)
+  local _, rerr = vim.uv.fs_rename(tmp, path)
+  if rerr then
+    vim.uv.fs_unlink(tmp)
+    return false, rerr
+  end
+  return true, nil
+end
+
+--- Write the env file for `app` (its `.Config.Env` plus `extra`) under the
+--- cache and return its path. Env never goes on argv: `.Config.Env` carries
+--- secrets and argv is visible in `ps`. `argv()` calls this; callers do not.
+---@param _cfg table unused today; reserved so the signature matches `argv`
+---@param app table from `container.inspect`
+---@param extra table<string, string>?
+---@return string path
+function M.envfile(_cfg, app, extra)
+  local dir = M.cache_dir() .. '/env'
+  vim.fn.mkdir(dir, 'p')
+  local path = dir .. '/' .. app.id
+
+  local lines = {}
+  for _, kv in ipairs(merge_env(app.env, extra)) do
+    lines[#lines + 1] = kv[1] .. '=' .. kv[2]
+  end
+
+  local ok, err = write_private(path, table.concat(lines, '\n') .. '\n')
+  if not ok then
+    error(string.format('rift: failed to write env file %s: %s', path, err))
+  end
+  return path
+end
+
+---@param spec table
+local function validate(spec)
+  for _, key in ipairs({ 'app', 'project', 'entrypoint', 'name', 'bin_mount' }) do
+    if spec[key] == nil or spec[key] == '' then
+      error('rift.run: spec.' .. key .. ' is required')
+    end
+  end
+  if type(spec.app.id) ~= 'string' or spec.app.id == '' then
+    error('rift.run: spec.app.id is required')
+  end
+  if type(spec.app.image) ~= 'string' or spec.app.image == '' then
+    error('rift.run: spec.app.image is required (the image ID from docker inspect)')
+  end
+end
+
+--- Build the `docker run` argv for a tooling container cloned from
+--- `spec.app`. Writes the env file as a side effect.
+---
+--- Never passes `-t` (a TTY corrupts protocol framing and merges stderr into
+--- stdout) and always passes `--init` (the server is PID 1 and needs a real
+--- init for signals and zombies).
+---@param cfg table from `config.load`
+---@param spec table
+---  `app` (from `container.inspect`), `project` (host path), `entrypoint`,
+---  `name` and `bin_mount` are required; `args` (string[]), `env`
+---  (table<string, string>) and `share_pid` (boolean, Phase 2) are optional.
+---@return string[] argv
+function M.argv(cfg, spec)
+  validate(spec)
+  local app = spec.app
+  local project = spec.project
+  local envfile = M.envfile(cfg, app, spec.env)
+
+  local argv = {
+    cfg.docker.bin,
+  }
+  vim.list_extend(argv, cfg.docker.args or {})
+  vim.list_extend(argv, {
+    'run',
+    '--rm',
+    '-i',
+    '--init',
+    '--name',
+    spec.name,
+    '--label',
+    'rift.project=' .. project,
+    '--label',
+    'rift.session=' .. vim.fn.getpid(),
+    '--entrypoint',
+    spec.entrypoint,
+    '--volumes-from',
+    app.id,
+    '--network',
+    'container:' .. app.id,
+    '--env-file',
+    envfile,
+  })
+
+  if app.user and app.user ~= '' then
+    vim.list_extend(argv, { '--user', app.user })
+  end
+
+  if spec.share_pid then
+    vim.list_extend(argv, { '--pid', 'container:' .. app.id, '--cap-add', 'SYS_PTRACE' })
+  end
+
+  vim.list_extend(argv, {
+    '-v',
+    project .. ':' .. project,
+    '-w',
+    project,
+    '-v',
+    spec.bin_mount .. ':' .. RIFT_BIN .. ':ro',
+  })
+
+  vim.list_extend(argv, vim.tbl_get(cfg, 'run', 'extra_args') or {})
+
+  argv[#argv + 1] = app.image
+  vim.list_extend(argv, spec.args or {})
+
+  return argv
+end
+
+return M
