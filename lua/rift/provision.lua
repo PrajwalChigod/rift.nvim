@@ -1,0 +1,273 @@
+--- Server artifacts: download once into the host cache, mount forever.
+---
+--- Tooling containers see `/opt/rift`, a read-only bind mount of
+--- `<cache>/bin/<os>-<arch>/`. Nothing is ever copied into a container and
+--- a rebuilt app container changes nothing here. This module owns the cache
+--- layout, the platform decision and the shared steps (fetch, extract,
+--- link); each delivery *kind* under `provision/` composes them.
+---
+--- Layout, per platform, all of it inside the mount:
+---   bin/<os>-<arch>/<name>              -> versions/<name>/<tag>/…/<name>
+---   bin/<os>-<arch>/versions/<name>/<tag>/
+--- plus `downloads/` (transient) beside `bin/`.
+local adapters = require('rift.adapters.lsp')
+local log = require('rift.log')
+local run = require('rift.run')
+
+local M = {}
+
+local RIFT_BIN = '/opt/rift'
+
+--- Platforms rift can deliver binaries for. Keyed by what `docker image
+--- inspect` reports. `arch_name` is the spelling most release assets use.
+local PLATFORMS = {
+  ['linux/arm64'] = { os = 'linux', arch = 'arm64', arch_name = 'aarch64' },
+  ['linux/amd64'] = { os = 'linux', arch = 'amd64', arch_name = 'x86_64' },
+}
+
+---@class rift.Platform
+---@field id string `linux/arm64`
+---@field os string
+---@field arch string docker spelling: `arm64`, `amd64`
+---@field arch_name string release-asset spelling: `aarch64`, `x86_64`
+
+--- The app **image's** platform, never the host's: an amd64 image under
+--- Rosetta on an M-series Mac needs x86_64 binaries.
+---@param app table from `container.inspect`
+---@return rift.Platform? platform
+---@return string? err
+function M.platform(app)
+  local id = app.platform
+  if not id or id == '' then
+    return nil, 'rift: the platform of image ' .. tostring(app.image) .. ' could not be read'
+  end
+  local p = PLATFORMS[id]
+  if not p then
+    return nil,
+      string.format(
+        'rift: no server binaries are available for platform %s '
+          .. '(supported: linux/arm64, linux/amd64)',
+        id
+      )
+  end
+  return vim.tbl_extend('force', { id = id }, p), nil
+end
+
+--- The `bin/<os>-<arch>` dir mounted at `/opt/rift` for this app.
+---@param app table
+---@return string? dir
+---@return string? err
+function M.bin_mount(app)
+  local _, err = M.platform(app)
+  if err then
+    return nil, err
+  end
+  return run.bin_mount(app), nil
+end
+
+--- Run a host tool (`curl`, `tar`, `unzip`). Never throws: a missing tool
+--- comes back as a non-zero code with the spawn error in `stderr`.
+---@param argv string[]
+---@param opts { timeout: integer?, cwd: string? }?
+---@return string stdout
+---@return integer code
+---@return string stderr
+function M.exec(argv, opts)
+  opts = opts or {}
+  log.debug('rift.provision: ' .. table.concat(argv, ' '))
+  local ok, result = pcall(function()
+    return vim
+      .system(argv, { text = true, timeout = opts.timeout or 120000, cwd = opts.cwd })
+      :wait()
+  end)
+  if not ok then
+    return '', 1, tostring(result)
+  end
+  return result.stdout or '', result.code, result.stderr or ''
+end
+
+--- Download `url` to `dest`. Fails on HTTP errors (`-f`) and on an empty
+--- file, which is what a redirect to an error page looks like.
+---@param url string
+---@param dest string
+---@return boolean ok
+---@return string? err
+function M.download(url, dest)
+  vim.fn.mkdir(vim.fs.dirname(dest), 'p')
+  local _, code, stderr = M.exec({ 'curl', '-fsSL', '--retry', '2', '-o', dest, url })
+  if code ~= 0 then
+    vim.fn.delete(dest)
+    return false, string.format('download failed (%s): %s', url, vim.trim(stderr))
+  end
+  local stat = vim.uv.fs_stat(dest)
+  if not stat or stat.size == 0 then
+    vim.fn.delete(dest)
+    return false, 'download was empty: ' .. url
+  end
+  return true, nil
+end
+
+local LATEST_TTL = 24 * 60 * 60
+
+--- The tag of `repo`'s latest GitHub release, cached for a day under
+--- `downloads/<repo>.latest` so an unauthenticated API budget lasts.
+---@param repo string `owner/name`
+---@param downloads string dir
+---@return string? tag
+---@return string? err
+function M.github_latest(repo, downloads)
+  local cache = downloads .. '/' .. repo .. '.latest'
+  local stat = vim.uv.fs_stat(cache)
+  if stat and os.time() - stat.mtime.sec < LATEST_TTL then
+    local tag = vim.trim(table.concat(vim.fn.readfile(cache), ''))
+    if tag ~= '' then
+      return tag, nil
+    end
+  end
+
+  local url = string.format('https://api.github.com/repos/%s/releases/latest', repo)
+  local stdout, code, stderr =
+    M.exec({ 'curl', '-fsSL', '-H', 'Accept: application/vnd.github+json', url })
+  if code ~= 0 then
+    return nil, string.format('release lookup failed (%s): %s', url, vim.trim(stderr))
+  end
+
+  local ok, decoded = pcall(vim.json.decode, stdout)
+  local tag = ok and type(decoded) == 'table' and decoded.tag_name or nil
+  if type(tag) ~= 'string' or tag == '' then
+    return nil, 'release lookup returned no tag_name: ' .. url
+  end
+
+  vim.fn.mkdir(vim.fs.dirname(cache), 'p')
+  vim.fn.writefile({ tag }, cache)
+  return tag, nil
+end
+
+--- Unpack `archive` into `dir`. One `vim.system` per step, never `sh -c`.
+---@param archive string
+---@param dir string
+---@param strip integer? leading path components to drop (tar only)
+---@return boolean ok
+---@return string? err
+function M.extract(archive, dir, strip)
+  vim.fn.mkdir(dir, 'p')
+  local argv
+  if archive:match('%.tar%.gz$') or archive:match('%.tgz$') then
+    argv = { 'tar', '-xzf', archive, '-C', dir }
+    if strip and strip > 0 then
+      argv[#argv + 1] = '--strip-components=' .. strip
+    end
+  elseif archive:match('%.zip$') then
+    argv = { 'unzip', '-q', '-o', archive, '-d', dir }
+  else
+    return false, 'not an archive: ' .. archive
+  end
+  local _, code, stderr = M.exec(argv)
+  if code ~= 0 then
+    return false, string.format('extracting %s failed: %s', archive, vim.trim(stderr))
+  end
+  return true, nil
+end
+
+--- Find a regular file called `name` at most `depth` levels under `dir`.
+--- Release tarballs put the binary either at the top or in one
+--- `<name>-<platform>/` directory; deeper than that is a different asset.
+---@param dir string
+---@param name string
+---@param depth integer
+---@return string? path
+function M.find_file(dir, name, depth)
+  for entry, kind in vim.fs.dir(dir, { depth = depth }) do
+    if kind == 'file' and vim.fs.basename(entry) == name then
+      return dir .. '/' .. entry
+    end
+  end
+  return nil
+end
+
+--- Point the symlink `link` at `target` atomically: a temp link is created
+--- beside it and renamed over, so a concurrent attach sees either the old
+--- binary or the new one, never a missing file.
+---
+--- `target` must be **relative** to the link's directory. The link is read
+--- inside the container, where the host cache path does not exist.
+---@param link string
+---@param target string relative
+---@return boolean ok
+---@return string? err
+function M.link(link, target)
+  local tmp =
+    string.format('%s/.%s.tmp.%d', vim.fs.dirname(link), vim.fs.basename(link), vim.fn.getpid())
+  vim.fn.delete(tmp)
+  local ok, err = vim.uv.fs_symlink(target, tmp)
+  if not ok then
+    return false, 'symlink failed: ' .. tostring(err)
+  end
+  local rok, rerr = vim.uv.fs_rename(tmp, link)
+  if not rok then
+    vim.fn.delete(tmp)
+    return false, 'symlink swap failed: ' .. tostring(rerr)
+  end
+  return true, nil
+end
+
+---@class rift.provision.Ctx
+---@field cfg table
+---@field app table
+---@field adapter rift.lsp.Adapter
+---@field descriptor table `adapter.provision`
+---@field platform rift.Platform
+---@field bin_dir string host dir mounted at `/opt/rift`
+---@field version string `"latest"` or a pinned tag
+---@field downloads string transient dir
+
+--- Make sure `adapter`'s artifact is in the cache for `app`'s platform and
+--- return its **in-container** path, `/opt/rift/<bin>`.
+---
+--- Called on every attach, so the hit path is a single `stat` and no
+--- network. Dispatches on `adapter.provision.kind` to `provision/<kind>.lua`.
+---@param cfg table
+---@param app table
+---@param adapter rift.lsp.Adapter
+---@param opts { version: string? }?
+---@return string? server_bin
+---@return string? err
+function M.ensure(cfg, app, adapter, opts)
+  opts = opts or {}
+  local desc = adapter.provision
+  if type(desc) ~= 'table' or not desc.kind or not desc.bin then
+    return nil, string.format('rift: adapter `%s` declares no provision', adapter.name)
+  end
+
+  local platform, perr = M.platform(app)
+  if not platform then
+    return nil, perr
+  end
+
+  local ok, kind = pcall(require, 'rift.provision.' .. desc.kind)
+  if not ok or type(kind) ~= 'table' or type(kind.ensure) ~= 'function' then
+    return nil, string.format('rift: unknown provision kind `%s` for `%s`', desc.kind, adapter.name)
+  end
+
+  local version = opts.version or adapters.overrides(cfg, adapter.name).version or 'latest'
+
+  local ctx = {
+    cfg = cfg,
+    app = app,
+    adapter = adapter,
+    descriptor = desc,
+    platform = platform,
+    bin_dir = run.bin_mount(app),
+    version = version,
+    downloads = run.cache_dir() .. '/downloads',
+  }
+
+  local host_bin, err = kind.ensure(ctx)
+  if not host_bin then
+    return nil, err
+  end
+
+  return RIFT_BIN .. '/' .. desc.bin, nil
+end
+
+return M

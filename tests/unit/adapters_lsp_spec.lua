@@ -327,7 +327,8 @@ describe('rift.lsp', function()
     assert.equals('python3', probes[1][index_of(probes[1], '--entrypoint') + 1])
   end)
 
-  it('refuses to attach when the binary is not in the cache', function()
+  it('refuses to attach when provisioning fails', function()
+    -- no binary in the cache, and the stubbed curl answers with nothing
     stub_system()
     stub_lsp()
 
@@ -336,9 +337,22 @@ describe('rift.lsp', function()
     assert.same({}, calls.config)
     assert.same({}, calls.enable)
     assert.equals(vim.log.levels.ERROR, notifications[#notifications].level)
-    assert.is_truthy(
-      notifications[#notifications].msg:find(cache .. '/bin/linux-arm64/ty', 1, true)
-    )
+    assert.is_truthy(notifications[#notifications].msg:find('ty', 1, true))
+  end)
+
+  it('refuses an unsupported image platform before touching the network', function()
+    stub_system()
+    stub_lsp()
+    local app = vim.tbl_extend('force', APP, { platform = 'linux/riscv64' })
+
+    assert.is_false(lsp.attach(cfg(), app, ROOT, 'ty'))
+
+    assert.same({}, calls.config)
+    assert.is_truthy(notifications[#notifications].msg:find('linux/riscv64', 1, true))
+    local curls = vim.tbl_filter(function(argv)
+      return argv[1] == 'curl'
+    end, calls.system)
+    assert.same({}, curls)
   end)
 
   it('refuses an unknown server without touching docker', function()

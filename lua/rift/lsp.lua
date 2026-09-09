@@ -10,6 +10,7 @@ local docker = require('rift.docker')
 local languages = require('rift.languages')
 local log = require('rift.log')
 local path = require('rift.path')
+local provision = require('rift.provision')
 local run = require('rift.run')
 
 local M = {}
@@ -150,19 +151,16 @@ function M.attach(cfg, app, root, server_name)
     return false
   end
 
-  local bin_mount = run.bin_mount(app)
-  local bin = adapter.provision.bin
-  if vim.fn.filereadable(bin_mount .. '/' .. bin) == 0 then
-    log.error(
-      string.format(
-        'rift: no `%s` binary at %s/%s for %s. Automatic provisioning is not '
-          .. 'enabled yet; place the binary there by hand for now.',
-        bin,
-        bin_mount,
-        bin,
-        app.platform or 'this image'
-      )
-    )
+  local bin_mount, merr = provision.bin_mount(app)
+  if not bin_mount then
+    log.error(merr)
+    return false
+  end
+
+  -- Cache hit on every attach but the first; a download otherwise.
+  local server_bin, perr = provision.ensure(cfg, app, adapter)
+  if not server_bin then
+    log.error(perr)
     return false
   end
 
@@ -172,7 +170,7 @@ function M.attach(cfg, app, root, server_name)
     app = app,
     root = root,
     resolved = resolved,
-    server_bin = '/opt/rift/' .. bin,
+    server_bin = server_bin,
     name = name,
     bin_mount = bin_mount,
   })
