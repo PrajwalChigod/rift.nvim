@@ -1,0 +1,621 @@
+--- The binding between this Neovim and one app container, plus the
+--- lifecycle that keeps it correct while the container is restarted,
+--- rebuilt, or left behind by a Neovim that was killed.
+---
+--- One binding per Neovim process in Phase 1: two bound roots in one Neovim
+--- is out of scope, so this is a single table rather than a map keyed by
+--- root. Binding a second root replaces the first.
+---
+--- Nothing here chooses a container. `:RiftInit` does that once, through
+--- `container.discover`; every later connect only re-resolves what
+--- `.rift.json` already names.
+local adapters = require('rift.adapters.lsp')
+local config = require('rift.config')
+local container = require('rift.container')
+local docker = require('rift.docker')
+local log = require('rift.log')
+local lsp = require('rift.lsp')
+local remote = require('rift.remote')
+local run = require('rift.run')
+
+local M = {}
+
+--- Marker files that stand in for `languages.enabled` when `.rift.json`
+--- does not list any. Order is fixed so a polyglot project attaches its
+--- servers in the same order every time. A language rift has no adapter for
+--- yet resolves to an empty server list and costs nothing.
+local MARKERS = {
+  { language = 'python', files = { 'pyproject.toml', 'setup.py', 'requirements.txt' } },
+  { language = 'go', files = { 'go.mod' } },
+  { language = 'javascript', files = { 'package.json' } },
+  { language = 'rust', files = { 'Cargo.toml' } },
+  { language = 'c', files = { 'CMakeLists.txt', 'compile_commands.json' } },
+}
+
+--- A server exiting non-zero usually means its app container went away, so
+--- one reconnect is worth trying. A server that is simply broken would
+--- otherwise be relaunched forever.
+local RETRY_WINDOW_MS = 60000
+local MAX_RETRIES = 3
+
+--- `{ cfg, app, root }` while bound, `nil` otherwise.
+local state = nil
+
+local function new_retry()
+  return { count = 0, first = 0, exhausted = false }
+end
+
+local retry = new_retry()
+local reconnect_timer = nil
+
+--- Debounce before reconnecting after a server exit. A restart takes several
+--- clients down at once and they should cost one reconnect between them.
+--- A function so tests can shorten it.
+---@return integer milliseconds
+function M.reconnect_delay()
+  return 2000
+end
+
+--- How long `disconnect` waits for tooling containers to go away on their
+--- own before forcing them. M0 measured 130 ms from stdin close to exit, so
+--- this is slack, not an expectation. A function so tests can shorten it.
+---@return integer milliseconds
+function M.shutdown_timeout()
+  return 5000
+end
+
+--- The current binding, or nil. Read by `:checkhealth` and the commands.
+---@return table? `{ cfg, app, root }`
+function M.current()
+  return state
+end
+
+--- Whether `pid` is alive on this host. Only `ESRCH` proves it is gone:
+--- `EPERM` means the process exists and belongs to somebody else, which is
+--- not a licence to remove its container.
+---@param pid integer
+---@return boolean
+local function pid_alive(pid)
+  local ok, res, err = pcall(vim.uv.kill, pid, 0)
+  if not ok then
+    return false
+  end
+  if res == 0 then
+    return true
+  end
+  return type(err) == 'string' and err:match('^EPERM') ~= nil
+end
+
+--- Rewrite the app's env file so the next `docker run` sees the container's
+--- current environment. Adapter additions go in when `lsp.attach` builds the
+--- argv; this is the baseline refresh for a session whose clients already
+--- run.
+---@param cfg table
+---@param app table
+local function refresh_env(cfg, app)
+  local ok, err = pcall(run.envfile, cfg, app)
+  if not ok then
+    log.warn(tostring(err))
+  end
+end
+
+--- Drop the host cache of files fetched out of an image that is no longer
+--- the one bound. Those files were immutable for that image ID and are dead
+--- weight once it changes.
+---@param image string?
+local function evict_file_cache(image)
+  if not image or image == '' then
+    return
+  end
+  -- `remote` owns the layout; ask it rather than rebuilding the path here.
+  local dir = remote.cache_dir({ image = image })
+  if vim.fn.isdirectory(dir) == 1 then
+    vim.fn.delete(dir, 'rf')
+    log.debug('rift: dropped cached container files for ' .. image)
+  end
+end
+
+--- Drop a reconnect that has not fired yet. Disconnecting must not leave a
+--- timer behind that would attach again a moment later.
+local function cancel_reconnect()
+  local timer = reconnect_timer
+  reconnect_timer = nil
+  if timer and not timer:is_closing() then
+    timer:stop()
+    timer:close()
+  end
+end
+
+--- Servers rift is about to stop on purpose, and until when. A stopped
+--- server exits 143, which is indistinguishable from a crash at the
+--- `on_exit` callback; without this a `docker compose restart` would spend
+--- a retry every time and a few of them would trip the cap. Entries are
+--- consumed by the exit they predict and expire if it never comes.
+local expected_exit = {}
+local EXPECTED_EXIT_MS = 10000
+
+--- Stop every client rift attached. `lsp.detach` closes stdin, which is what
+--- kills each tooling container.
+local function stop_clients()
+  for _, name in ipairs(lsp.attached_servers()) do
+    expected_exit[name] = vim.uv.now() + EXPECTED_EXIT_MS
+    lsp.detach(name)
+  end
+end
+
+--- Languages to attach servers for: `languages.enabled` from `.rift.json`
+--- if set, else inferred from marker files in the project root.
+---@param cfg table
+---@param root string
+---@return string[]
+function M.languages(cfg, root)
+  local enabled = vim.tbl_get(cfg, 'languages', 'enabled')
+  if vim.islist(enabled) and #enabled > 0 then
+    return vim.deepcopy(enabled)
+  end
+
+  local found = {}
+  for _, marker in ipairs(MARKERS) do
+    for _, file in ipairs(marker.files) do
+      if vim.fn.filereadable(root .. '/' .. file) == 1 then
+        found[#found + 1] = marker.language
+        break
+      end
+    end
+  end
+  return found
+end
+
+--- Take up a binding: install the out-of-mount shim and attach every server
+--- the enabled languages ask for.
+---@param cfg table
+---@param app table from `container.inspect`
+---@param root string host project path
+---@return integer attached
+function M.bind(cfg, app, root)
+  state = { cfg = cfg, app = app, root = root }
+  retry = new_retry()
+
+  remote.setup(cfg, app, root)
+
+  local attached = 0
+  for _, lang in ipairs(M.languages(cfg, root)) do
+    for _, server in ipairs(adapters.for_language(cfg, lang)) do
+      if lsp.attach(cfg, app, root, server) then
+        attached = attached + 1
+      end
+    end
+  end
+
+  log.debug(string.format('rift: bound %s to %s (%d servers)', root, app.name, attached))
+  return attached
+end
+
+--- Remove tooling containers left behind by a Neovim that died without
+--- closing its pipes. Targeted by label, so nothing else on the daemon is
+--- ever touched -- and never a container whose session pid is still alive:
+--- that is another Neovim working on the same project.
+---@param cfg table
+---@param root string
+---@return integer removed
+function M.reap(cfg, root)
+  local stdout, code = docker.run(cfg, {
+    'ps',
+    '--filter',
+    'label=rift.project=' .. root,
+    '--format',
+    '{{.ID}}\t{{.Label "rift.session"}}\t{{.Names}}',
+  })
+  if code ~= 0 then
+    return 0
+  end
+
+  local mine = vim.fn.getpid()
+  local removed = 0
+
+  for line in vim.gsplit(vim.trim(stdout), '\n', { plain = true, trimempty = true }) do
+    local fields = vim.split(line, '\t', { plain = true })
+    local id, session, name = fields[1], fields[2] or '', fields[3] or ''
+    local pid = tonumber(session)
+
+    if id and id ~= '' and pid ~= mine then
+      if pid and pid_alive(pid) then
+        log.debug(string.format('rift: leaving %s alone; session %d is still running', name, pid))
+      else
+        docker.run(cfg, { 'rm', '-f', id })
+        removed = removed + 1
+        log.info(
+          string.format('rift: removed stray container %s from dead session %s', name, session)
+        )
+      end
+    end
+  end
+
+  return removed
+end
+
+--- The everyday verb. Re-resolve the bound container, notice a restart or a
+--- rebuild, attach on the first call of a session, and clear away strays.
+--- Idempotent: calling it twice in a row does nothing the second time.
+---@param root string? defaults to the current buffer's project root
+---@return boolean ok
+function M.connect(root)
+  root = root or config.root()
+
+  local cfg = config.load(root)
+  if not cfg then
+    return false
+  end
+
+  local stored = cfg.container or {}
+  if not (stored.compose_service or stored.name or stored.id) then
+    log.error('rift: not initialised; run :RiftInit')
+    return false
+  end
+
+  local app, err = container.resolve(cfg, root)
+  if not app then
+    -- Leave the clients alone: a server that can no longer reach its
+    -- container exits on its own and comes back through `on_server_exit`.
+    log.error((err and err.message) or 'rift: could not resolve the bound container')
+    return false
+  end
+
+  -- A different root means the user moved to another project. Phase 1 holds
+  -- one binding, so the old one goes.
+  if state and state.root ~= root then
+    log.info('rift: rebinding from ' .. state.root .. ' to ' .. root)
+    stop_clients()
+    remote.teardown()
+    state = nil
+  end
+
+  local rebuilt = stored.image ~= nil and stored.image ~= app.image
+  local restarted = stored.id ~= nil and stored.id ~= app.id
+
+  if rebuilt then
+    -- Those files came out of layers the bound image no longer has.
+    evict_file_cache(stored.image)
+  end
+
+  refresh_env(cfg, app)
+
+  if state and (rebuilt or restarted) then
+    -- The tooling containers joined the old container's namespaces, which
+    -- are gone. `bind` below puts them back against the new one; a rebuild
+    -- also re-runs `provision.ensure`, a cache hit unless the platform moved.
+    log.info(
+      string.format(
+        'rift: container `%s` was %s; restarting servers',
+        app.name,
+        rebuilt and 'rebuilt' or 'restarted'
+      )
+    )
+    stop_clients()
+    state = nil
+  elseif rebuilt or restarted then
+    -- Nothing attached yet, so there is nothing to restart: the change
+    -- happened while this Neovim was not connected.
+    log.debug(string.format('rift: container `%s` changed since the last connect', app.name))
+  end
+
+  if state then
+    state.cfg, state.app = cfg, app
+    remote.setup(cfg, app, root)
+  else
+    M.bind(cfg, app, root)
+  end
+
+  if stored.id ~= app.id or stored.image ~= app.image or stored.name ~= app.name then
+    config.update(root, function(tbl)
+      tbl.container = tbl.container or {}
+      tbl.container.name = app.name
+      tbl.container.id = app.id
+      tbl.container.image = app.image
+    end)
+  end
+
+  M.reap(cfg, root)
+  return true
+end
+
+--- Containers rift started for this project and this Neovim, still running.
+---@param cfg table
+---@param root string
+---@return { id: string, name: string }[]
+local function own_containers(cfg, root)
+  local stdout, code = docker.run(cfg, {
+    'ps',
+    '--filter',
+    'label=rift.project=' .. root,
+    '--filter',
+    'label=rift.session=' .. vim.fn.getpid(),
+    '--format',
+    '{{.ID}}\t{{.Names}}',
+  })
+  if code ~= 0 then
+    return {}
+  end
+
+  local out = {}
+  for line in vim.gsplit(vim.trim(stdout), '\n', { plain = true, trimempty = true }) do
+    local fields = vim.split(line, '\t', { plain = true })
+    if fields[1] and fields[1] ~= '' then
+      out[#out + 1] = { id = fields[1], name = fields[2] or fields[1] }
+    end
+  end
+  return out
+end
+
+--- Stop every rift client, make sure their containers are really gone and
+--- drop the binding. Not needed on a normal quit -- closing stdin does the
+--- same thing without rift running any code.
+---@param root string?
+---@param opts { forget: boolean? }?
+function M.disconnect(root, opts)
+  opts = opts or {}
+  root = root or (state and state.root) or config.root()
+  -- Prefer the bound cfg: it is the one whose `docker.bin` started the
+  -- containers, and it works even if `.rift.json` has since been broken.
+  local cfg = (state and state.cfg) or config.load(root)
+  local bound = state ~= nil
+
+  cancel_reconnect()
+  stop_clients()
+
+  -- Only a session that bound something can have containers of its own, so
+  -- an unbound `:RiftDisconnect` (a stray keypress, or `!` to drop a
+  -- binding) makes no docker call at all.
+  if bound and cfg then
+    vim.wait(M.shutdown_timeout(), function()
+      return #own_containers(cfg, root) == 0
+    end, 250)
+
+    for _, c in ipairs(own_containers(cfg, root)) do
+      log.warn(
+        string.format(
+          'rift: %s outlived its client; removing it. The server did not exit on stdin EOF.',
+          c.name
+        )
+      )
+      docker.run(cfg, { 'rm', '-f', c.id })
+    end
+  end
+
+  remote.teardown()
+  state = nil
+  retry = new_retry()
+
+  if opts.forget then
+    local written = config.update(root, function(tbl)
+      tbl.container = nil
+    end)
+    if written then
+      log.info('rift: unbound; run :RiftInit to bind again')
+    end
+  end
+end
+
+--- A server died. Schedule one reconnect so a container that was restarted
+--- underneath us is noticed and the client relaunched.
+---@param name string
+---@param code integer
+---@param signal integer
+function M.on_server_exit(name, code, signal)
+  if not state then
+    return
+  end
+
+  local deadline = expected_exit[name]
+  expected_exit[name] = nil
+  if deadline and vim.uv.now() <= deadline then
+    log.debug('rift: ' .. name .. ' exited because rift stopped it')
+    return
+  end
+
+  if reconnect_timer then
+    log.debug('rift: reconnect already pending, ignoring exit of ' .. name)
+    return
+  end
+
+  local now = vim.uv.now()
+  if retry.count > 0 and (now - retry.first) > RETRY_WINDOW_MS then
+    retry = new_retry()
+  end
+
+  if retry.exhausted then
+    return
+  end
+
+  if retry.count >= MAX_RETRIES then
+    retry.exhausted = true
+    log.error(
+      string.format(
+        'rift: %s exited %d times in %d seconds (last: code %d, signal %d); not restarting it '
+          .. 'again. See :LspLog and %s, then :RiftConnect once it is fixed.',
+        name,
+        MAX_RETRIES,
+        RETRY_WINDOW_MS / 1000,
+        code,
+        signal,
+        log.path()
+      )
+    )
+    return
+  end
+
+  if retry.count == 0 then
+    retry.first = now
+  end
+  retry.count = retry.count + 1
+
+  local target = state.root
+  reconnect_timer = vim.defer_fn(function()
+    reconnect_timer = nil
+    M.connect(target)
+  end, M.reconnect_delay())
+end
+
+--- Label a discovery candidate for the picker. Candidates arrive as either
+--- `docker compose ps` entries or full inspect tables, depending on which
+--- discovery step produced them.
+---@param c table
+---@return string
+local function candidate_label(c)
+  local name = c.name or c.Name or c.id or c.ID or '?'
+  local parts = {}
+  local service = c.Service or vim.tbl_get(c, 'compose', 'service')
+  local image = c.image_ref or c.Image
+  for _, part in ipairs({ service, image }) do
+    if type(part) == 'string' and part ~= '' then
+      parts[#parts + 1] = part
+    end
+  end
+  if #parts == 0 then
+    return name
+  end
+  return string.format('%s (%s)', name, table.concat(parts, ', '))
+end
+
+---@param c table
+---@return string?
+local function candidate_ref(c)
+  return c.ID or c.id or c.Name or c.name
+end
+
+--- Write the binding, warn about what the developer will hit next, connect.
+--- Takes no `cfg`: both `config.update` and `connect` read the file back,
+--- and by then it names the container this just bound.
+---@param app table
+---@param root string
+local function adopt(app, root)
+  local written = config.update(root, function(tbl)
+    tbl.container = {
+      name = app.name,
+      id = app.id,
+      image = app.image,
+    }
+    if app.compose then
+      -- Prefer the service: `docker compose up` recreates containers, so the
+      -- id changes and the name may too, while the service never does.
+      tbl.container.compose_service = app.compose.service
+    end
+  end)
+  if not written then
+    return
+  end
+
+  config.ensure_excluded(root)
+
+  if not container.project_mount(app, root) then
+    log.warn(
+      string.format(
+        'rift: container `%s` has no bind mount covering %s. LSP still works against the '
+          .. "image's dependencies, but the container cannot see your edits.",
+        app.name,
+        root
+      )
+    )
+  end
+
+  local share_warning = container.shareable(root)
+  if share_warning then
+    log.warn(share_warning)
+  end
+
+  log.info(string.format('rift: bound this project to container `%s`', app.name))
+  M.connect(root)
+end
+
+--- Inspect `ref` and adopt it, reporting a failure the way discovery would.
+---@param cfg table
+---@param root string
+---@param ref string
+local function adopt_ref(cfg, root, ref)
+  -- Always a fresh inspect, even for a candidate that already carries one:
+  -- `:RiftInit` runs once per project and one code path is worth the call.
+  local app, err = container.inspect(cfg, ref)
+  if not app then
+    log.error(string.format('rift: container `%s` not found: %s', ref, tostring(err)))
+    return
+  end
+  adopt(app, root)
+end
+
+--- `:RiftInit [name]`. The only command that chooses a container.
+---@param name string? explicit container name or id; discovery when absent
+function M.init(name)
+  local root = config.root()
+  local cfg = config.load(root)
+  if not cfg then
+    return
+  end
+
+  if name and name ~= '' then
+    adopt_ref(cfg, root, name)
+    return
+  end
+
+  local app, err = container.discover(cfg, root)
+  if app then
+    adopt(app, root)
+    return
+  end
+
+  if err and err.kind == 'ambiguous' and err.candidates then
+    local items = err.candidates
+    vim.ui.select(items, {
+      prompt = 'rift: bind this project to which container?',
+      format_item = candidate_label,
+    }, function(choice)
+      if not choice then
+        return
+      end
+      local ref = candidate_ref(choice)
+      if not ref then
+        log.error('rift: that candidate has no container id to bind to')
+        return
+      end
+      adopt_ref(cfg, root, ref)
+    end)
+    return
+  end
+
+  log.error((err and err.message) or 'rift: no container found for this project')
+end
+
+--- Completion for `:RiftInit`: running containers, minus rift's own tooling
+--- containers, which are never something to bind to.
+---@param arg_lead string
+---@return string[]
+function M.complete(arg_lead)
+  local cfg = config.load(config.root())
+  if not cfg then
+    return {}
+  end
+
+  local stdout, code = docker.run(cfg, {
+    'ps',
+    '--format',
+    '{{.Names}}\t{{.Label "rift.project"}}',
+  }, { timeout = 3000 })
+  if code ~= 0 then
+    return {}
+  end
+
+  local names = {}
+  for line in vim.gsplit(vim.trim(stdout), '\n', { plain = true, trimempty = true }) do
+    local fields = vim.split(line, '\t', { plain = true })
+    local name, rift_label = fields[1], fields[2] or ''
+    if name and name ~= '' and rift_label == '' then
+      if arg_lead == '' or vim.startswith(name, arg_lead) then
+        names[#names + 1] = name
+      end
+    end
+  end
+
+  table.sort(names)
+  return names
+end
+
+return M

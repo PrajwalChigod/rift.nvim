@@ -1,0 +1,633 @@
+local config = require('rift.config')
+local container = require('rift.container')
+local docker = require('rift.docker')
+local lsp = require('rift.lsp')
+local remote = require('rift.remote')
+local run = require('rift.run')
+local session = require('rift.session')
+
+local IMAGE = 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+local IMAGE2 = 'sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+
+--- A pid that is certainly not running: above every platform's pid_max.
+local DEAD_PID = 4000000
+
+local function scratch()
+  local dir = vim.fn.tempname()
+  vim.fn.mkdir(dir, 'p')
+  return dir
+end
+
+local function app_table(over)
+  return vim.tbl_extend('force', {
+    id = 'aaa111aaa111',
+    name = 'myapp-app-1',
+    image = IMAGE,
+    image_ref = 'myapp:latest',
+    running = true,
+    user = '',
+    env = { 'PATH=/usr/local/bin:/usr/bin:/bin' },
+    workdir = '/app',
+    mounts = {},
+    platform = 'linux/arm64',
+  }, over or {})
+end
+
+describe('rift.session', function()
+  local root, cache
+  local originals = {}
+  local docker_calls, attached, detached, notifications
+  local resolved_app, resolve_err
+
+  --- Canned `docker ps` output for the reaper and for `disconnect`, keyed by
+  --- the subcommand under test. Anything not listed exits 0 with no output.
+  local ps_output
+
+  local function stub_docker()
+    docker.run = function(_, args)
+      docker_calls[#docker_calls + 1] = args
+      local key = args[1]
+      if key == 'ps' then
+        return (ps_output or ''), 0, ''
+      end
+      return '', 0, ''
+    end
+  end
+
+  local function write_config(tbl)
+    assert.is_true(config.save(root, tbl))
+  end
+
+  local function bound_config(over)
+    return vim.tbl_deep_extend('force', {
+      version = 1,
+      docker = { bin = 'docker', args = {} },
+      run = { extra_args = {} },
+      container = { name = 'myapp-app-1', id = 'aaa111aaa111', image = IMAGE },
+    }, over or {})
+  end
+
+  before_each(function()
+    root = scratch()
+    cache = scratch()
+    docker_calls, attached, detached, notifications = {}, {}, {}, {}
+    ps_output = ''
+    resolved_app, resolve_err = app_table(), nil
+
+    originals = {
+      docker_run = docker.run,
+      resolve = container.resolve,
+      inspect = container.inspect,
+      discover = container.discover,
+      attach = lsp.attach,
+      detach = lsp.detach,
+      attached_servers = lsp.attached_servers,
+      remote_setup = remote.setup,
+      remote_teardown = remote.teardown,
+      envfile = run.envfile,
+      cache_dir = run.cache_dir,
+      notify = vim.notify,
+      config_root = config.root,
+      reconnect_delay = session.reconnect_delay,
+      shutdown_timeout = session.shutdown_timeout,
+      connect = session.connect,
+      select = vim.ui.select,
+    }
+
+    stub_docker()
+
+    -- `:RiftInit` and completion resolve the root themselves; point them at
+    -- the scratch project rather than at rift's own checkout.
+    config.root = function()
+      return root
+    end
+
+    container.resolve = function()
+      return resolved_app, resolve_err
+    end
+
+    lsp.attach = function(_, _, _, server)
+      attached[#attached + 1] = server
+      return true
+    end
+    lsp.detach = function(server)
+      detached[#detached + 1] = server
+    end
+    lsp.attached_servers = function()
+      -- Every server attached and not yet detached, in attach order.
+      local live = {}
+      for _, name in ipairs(attached) do
+        if not vim.tbl_contains(detached, name) then
+          live[#live + 1] = name
+        end
+      end
+      return live
+    end
+
+    remote.setup = function() end
+    remote.teardown = function() end
+
+    run.envfile = function()
+      return cache .. '/env/stub'
+    end
+    run.cache_dir = function()
+      return cache
+    end
+
+    vim.notify = function(msg, level)
+      notifications[#notifications + 1] = { msg = msg, level = level }
+    end
+
+    session.shutdown_timeout = function()
+      return 100
+    end
+  end)
+
+  after_each(function()
+    -- Drop the module-level binding so the next test starts unbound.
+    session.disconnect(root)
+
+    docker.run = originals.docker_run
+    container.resolve = originals.resolve
+    container.inspect = originals.inspect
+    container.discover = originals.discover
+    lsp.attach = originals.attach
+    lsp.detach = originals.detach
+    lsp.attached_servers = originals.attached_servers
+    remote.setup = originals.remote_setup
+    remote.teardown = originals.remote_teardown
+    run.envfile = originals.envfile
+    run.cache_dir = originals.cache_dir
+    vim.notify = originals.notify
+    config.root = originals.config_root
+    session.reconnect_delay = originals.reconnect_delay
+    session.shutdown_timeout = originals.shutdown_timeout
+    session.connect = originals.connect
+    vim.ui.select = originals.select
+
+    vim.fn.delete(root, 'rf')
+    vim.fn.delete(cache, 'rf')
+  end)
+
+  --- Every notification whose message contains `needle`.
+  ---@param needle string
+  ---@return table[]
+  local function notified(needle)
+    return vim.tbl_filter(function(n)
+      return n.msg:find(needle, 1, true) ~= nil
+    end, notifications)
+  end
+
+  --- Every docker call whose argv starts with `sub`.
+  ---@param sub string
+  ---@return table[]
+  local function docker_calls_for(sub)
+    return vim.tbl_filter(function(args)
+      return args[1] == sub
+    end, docker_calls)
+  end
+
+  describe('connect()', function()
+    it('refuses without a binding and never reaches docker', function()
+      write_config({ version = 1 })
+      local resolves = 0
+      container.resolve = function()
+        resolves = resolves + 1
+        return resolved_app, nil
+      end
+
+      assert.is_false(session.connect(root))
+      assert.equals(0, resolves)
+      assert.same({}, docker_calls)
+      assert.equals(1, #notified('not initialised; run :RiftInit'))
+    end)
+
+    it('attaches the inferred language servers on the first connect', function()
+      write_config(bound_config())
+      vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
+
+      assert.is_true(session.connect(root))
+      assert.same({ 'ty' }, attached)
+    end)
+
+    it('is a no-op the second time', function()
+      write_config(bound_config())
+      vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
+
+      assert.is_true(session.connect(root))
+      assert.is_true(session.connect(root))
+
+      assert.same({ 'ty' }, attached)
+      assert.same({}, detached)
+    end)
+
+    it('attaches nothing when no marker file names a language', function()
+      write_config(bound_config())
+
+      assert.is_true(session.connect(root))
+      assert.same({}, attached)
+    end)
+
+    it('restarts the servers when the container id changed', function()
+      write_config(bound_config())
+      vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
+      assert.is_true(session.connect(root))
+
+      resolved_app = app_table({ id = 'bbb222bbb222' })
+      assert.is_true(session.connect(root))
+
+      assert.same({ 'ty' }, detached)
+      assert.same({ 'ty', 'ty' }, attached)
+      assert.equals(1, #notified('was restarted'))
+      -- and the new id is persisted for the next Neovim
+      assert.equals('bbb222bbb222', config.load(root).container.id)
+    end)
+
+    it('restarts the servers and drops the file cache when the image changed', function()
+      write_config(bound_config())
+      vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
+      assert.is_true(session.connect(root))
+
+      local old_files = remote.cache_dir({ image = IMAGE })
+      vim.fn.mkdir(old_files .. '/usr/lib', 'p')
+      vim.fn.writefile({ 'stale' }, old_files .. '/usr/lib/x.py')
+
+      resolved_app = app_table({ id = 'ccc333ccc333', image = IMAGE2 })
+      assert.is_true(session.connect(root))
+
+      assert.same({ 'ty' }, detached)
+      assert.same({ 'ty', 'ty' }, attached)
+      assert.equals(0, vim.fn.isdirectory(old_files))
+      assert.equals(1, #notified('was rebuilt'))
+    end)
+
+    it('keeps a file cache that still matches the bound image', function()
+      write_config(bound_config())
+      assert.is_true(session.connect(root))
+
+      local files = remote.cache_dir({ image = IMAGE })
+      vim.fn.mkdir(files, 'p')
+
+      assert.is_true(session.connect(root))
+      assert.equals(1, vim.fn.isdirectory(files))
+    end)
+
+    it('leaves the clients alone when the container cannot be resolved', function()
+      write_config(bound_config())
+      vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
+      assert.is_true(session.connect(root))
+
+      resolved_app, resolve_err = nil, { kind = 'none', message = 'rift: container gone' }
+      assert.is_false(session.connect(root))
+
+      assert.same({}, detached)
+      assert.equals(1, #notified('rift: container gone'))
+    end)
+
+    it('does not rewrite .rift.json when nothing moved', function()
+      write_config(bound_config({ languages = { enabled = {} } }))
+      assert.is_true(session.connect(root))
+
+      local before = vim.fn.getftime(config.path(root))
+      local mtime_before = vim.fn.readfile(config.path(root))
+      assert.is_true(session.connect(root))
+
+      assert.same(mtime_before, vim.fn.readfile(config.path(root)))
+      assert.equals(before, vim.fn.getftime(config.path(root)))
+    end)
+  end)
+
+  describe('languages()', function()
+    it('takes the configured list verbatim', function()
+      local cfg = bound_config({ languages = { enabled = { 'go', 'python' } } })
+      assert.same({ 'go', 'python' }, session.languages(cfg, root))
+    end)
+
+    it('infers from marker files, in a fixed order', function()
+      vim.fn.writefile({ 'module x' }, root .. '/go.mod')
+      vim.fn.writefile({ '{}' }, root .. '/package.json')
+      vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
+
+      assert.same({ 'python', 'go', 'javascript' }, session.languages(bound_config(), root))
+    end)
+
+    it('counts a language once however many of its markers are present', function()
+      vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
+      vim.fn.writefile({ 'requests' }, root .. '/requirements.txt')
+
+      assert.same({ 'python' }, session.languages(bound_config(), root))
+    end)
+  end)
+
+  describe('reap()', function()
+    it('removes containers from dead sessions and spares the live ones', function()
+      ps_output = table.concat({
+        'c0ffee01\t' .. vim.fn.getpid() .. '\trift-proj-ty-' .. vim.fn.getpid(),
+        'c0ffee02\t' .. DEAD_PID .. '\trift-proj-ty-' .. DEAD_PID,
+        'c0ffee03\t1\trift-proj-gopls-1',
+      }, '\n')
+
+      assert.equals(1, session.reap(bound_config(), root))
+
+      local removals = docker_calls_for('rm')
+      assert.equals(1, #removals)
+      assert.same({ 'rm', '-f', 'c0ffee02' }, removals[1])
+      assert.equals(1, #notified('removed stray container'))
+    end)
+
+    it('filters by this project, so another project is never touched', function()
+      session.reap(bound_config(), root)
+
+      local ps = docker_calls_for('ps')[1]
+      assert.is_truthy(vim.tbl_contains(ps, 'label=rift.project=' .. root))
+    end)
+
+    it('removes nothing when docker fails', function()
+      docker.run = function(_, args)
+        docker_calls[#docker_calls + 1] = args
+        return '', 1, 'Cannot connect to the Docker daemon'
+      end
+
+      assert.equals(0, session.reap(bound_config(), root))
+      assert.same({}, docker_calls_for('rm'))
+    end)
+  end)
+
+  describe('disconnect()', function()
+    it('detaches every attached server', function()
+      write_config(bound_config({ languages = { enabled = { 'python' } } }))
+      assert.is_true(session.connect(root))
+
+      session.disconnect(root)
+      assert.same({ 'ty' }, detached)
+      assert.is_nil(session.current())
+    end)
+
+    it('force-removes a container that outlived its client', function()
+      write_config(bound_config())
+      assert.is_true(session.connect(root))
+      ps_output = 'dead1\trift-proj-ty-1'
+
+      session.disconnect(root)
+
+      local removals = docker_calls_for('rm')
+      assert.equals(1, #removals)
+      assert.same({ 'rm', '-f', 'dead1' }, removals[1])
+      assert.equals(1, #notified('outlived its client'))
+    end)
+
+    it('makes no docker call when this Neovim bound nothing', function()
+      write_config(bound_config())
+
+      session.disconnect(root)
+      assert.same({}, docker_calls)
+    end)
+
+    it('still forgets the binding when nothing was connected', function()
+      write_config(bound_config())
+
+      session.disconnect(root, { forget = true })
+      assert.is_nil(config.load(root).container)
+    end)
+
+    it('leaves .rift.json alone without a bang', function()
+      write_config(bound_config({ languages = { enabled = { 'python' } } }))
+      assert.is_true(session.connect(root))
+
+      session.disconnect(root)
+      assert.equals('myapp-app-1', config.load(root).container.name)
+    end)
+
+    it('forgets the binding with a bang, keeping every other key', function()
+      write_config(bound_config({ languages = { enabled = { 'python' } } }))
+      assert.is_true(session.connect(root))
+
+      session.disconnect(root, { forget = true })
+
+      local cfg = config.load(root)
+      assert.is_nil(cfg.container)
+      assert.same({ 'python' }, cfg.languages.enabled)
+      assert.equals(1, cfg.version)
+      assert.equals(1, #notified('unbound; run :RiftInit'))
+    end)
+  end)
+
+  describe('on_server_exit()', function()
+    local connects
+
+    before_each(function()
+      connects = {}
+      session.reconnect_delay = function()
+        return 10
+      end
+      session.connect = function(target)
+        connects[#connects + 1] = target
+        return true
+      end
+      session.bind(bound_config(), app_table(), root)
+    end)
+
+    --- Fire one exit and let its debounce elapse.
+    local function exit_and_settle()
+      session.on_server_exit('ty', 1, 0)
+      vim.wait(200, function()
+        return false
+      end, 20)
+    end
+
+    it('reconnects once, however many servers went down together', function()
+      session.on_server_exit('ty', 1, 0)
+      session.on_server_exit('pyright', 1, 0)
+      session.on_server_exit('gopls', 1, 0)
+
+      vim.wait(200, function()
+        return #connects > 0
+      end, 10)
+      vim.wait(100, function()
+        return false
+      end, 20)
+
+      assert.same({ root }, connects)
+    end)
+
+    it('gives up after three reconnects in the window and says where to look', function()
+      exit_and_settle()
+      exit_and_settle()
+      exit_and_settle()
+      assert.equals(3, #connects)
+
+      exit_and_settle()
+      assert.equals(3, #connects)
+      assert.equals(1, #notified('not restarting it again'))
+
+      -- and stays quiet rather than repeating itself on the next exit
+      exit_and_settle()
+      assert.equals(3, #connects)
+      assert.equals(1, #notified('not restarting it again'))
+    end)
+
+    it('ignores the exit of a server rift stopped on purpose', function()
+      -- A restart takes the client down with SIGTERM, which looks exactly
+      -- like a crash from `on_exit`. It must not spend a retry.
+      write_config(bound_config())
+      vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
+      session.connect = originals.connect
+
+      session.disconnect(root)
+      assert.is_true(session.connect(root))
+      assert.same({ 'ty' }, attached)
+
+      resolved_app = app_table({ id = 'bbb222bbb222' })
+      assert.is_true(session.connect(root))
+      assert.same({ 'ty' }, detached)
+
+      session.connect = function(target)
+        connects[#connects + 1] = target
+        return true
+      end
+      exit_and_settle()
+
+      assert.same({}, connects)
+    end)
+
+    it('does nothing once disconnected', function()
+      session.disconnect(root)
+      exit_and_settle()
+      assert.same({}, connects)
+    end)
+  end)
+
+  describe('init()', function()
+    it('writes the binding, preferring the compose service over the name', function()
+      write_config({ version = 1 })
+      container.discover = function()
+        return app_table({ compose = { project = 'myapp', service = 'app' } }), nil
+      end
+      session.connect = function()
+        return true
+      end
+
+      session.init()
+
+      local cfg = config.load(root).container
+      assert.equals('app', cfg.compose_service)
+      assert.equals('myapp-app-1', cfg.name)
+      assert.equals('aaa111aaa111', cfg.id)
+      assert.equals(IMAGE, cfg.image)
+    end)
+
+    it('warns when the container has no bind mount covering the project', function()
+      write_config({ version = 1 })
+      container.discover = function()
+        return app_table(), nil
+      end
+      session.connect = function()
+        return true
+      end
+
+      session.init()
+      assert.equals(1, #notified('cannot see your edits'))
+    end)
+
+    it('does not warn when a bind mount covers the project', function()
+      write_config({ version = 1 })
+      container.discover = function()
+        return app_table({
+          mounts = { { type = 'bind', source = root, destination = '/app', rw = true } },
+        }),
+          nil
+      end
+      session.connect = function()
+        return true
+      end
+
+      session.init()
+      assert.same({}, notified('cannot see your edits'))
+    end)
+
+    it('offers a picker when discovery is ambiguous, and binds the choice', function()
+      write_config({ version = 1 })
+      local items
+      container.discover = function()
+        return nil,
+          {
+            kind = 'ambiguous',
+            message = 'rift: multiple running compose services; pick one',
+            candidates = {
+              {
+                ID = 'aaa111aaa111',
+                Name = 'myapp-app-1',
+                Service = 'app',
+                Image = 'myapp:latest',
+              },
+              { ID = 'ddd444ddd444', Name = 'myapp-db-1', Service = 'db', Image = 'postgres:16' },
+            },
+          }
+      end
+      container.inspect = function(_, ref)
+        return app_table({ id = ref, name = 'myapp-db-1' }), nil
+      end
+      session.connect = function()
+        return true
+      end
+
+      vim.ui.select = function(candidates, opts, on_choice)
+        items = vim.tbl_map(opts.format_item, candidates)
+        on_choice(candidates[2])
+      end
+
+      session.init()
+
+      assert.same({ 'myapp-app-1 (app, myapp:latest)', 'myapp-db-1 (db, postgres:16)' }, items)
+      assert.equals('ddd444ddd444', config.load(root).container.id)
+    end)
+
+    it('writes nothing when the picker is cancelled', function()
+      write_config({ version = 1 })
+      container.discover = function()
+        return nil, { kind = 'ambiguous', message = 'pick one', candidates = { { ID = 'a' } } }
+      end
+      vim.ui.select = function(_, _, on_choice)
+        on_choice(nil)
+      end
+
+      session.init()
+      assert.is_nil(config.load(root).container)
+    end)
+
+    it('reports a discovery failure and writes nothing', function()
+      write_config({ version = 1 })
+      container.discover = function()
+        return nil, { kind = 'none', message = 'rift: no running container mounts this project' }
+      end
+
+      session.init()
+      assert.equals(1, #notified('no running container mounts'))
+      assert.is_nil(config.load(root).container)
+    end)
+  end)
+
+  describe('complete()', function()
+    it("lists running containers, minus rift's own tooling containers", function()
+      ps_output = table.concat({
+        'myapp-app-1\t',
+        'myapp-db-1\t',
+        'rift-proj-ty-42\t/Users/me/proj',
+      }, '\n')
+
+      assert.same({ 'myapp-app-1', 'myapp-db-1' }, session.complete(''))
+    end)
+
+    it('filters by what has been typed', function()
+      ps_output = 'myapp-app-1\t\nmyapp-db-1\t\nother-1\t'
+      assert.same({ 'myapp-app-1', 'myapp-db-1' }, session.complete('myapp'))
+    end)
+
+    it('returns nothing when docker is unreachable', function()
+      docker.run = function()
+        return '', 1, 'Cannot connect to the Docker daemon'
+      end
+      assert.same({}, session.complete(''))
+    end)
+  end)
+end)

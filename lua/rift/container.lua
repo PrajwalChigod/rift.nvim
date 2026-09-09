@@ -315,6 +315,21 @@ local function discover_bind_mount(cfg, root)
   return candidates[1], nil
 end
 
+--- Re-resolve the container `.rift.json` already names: discovery's
+--- priority-1 step on its own, with the compose service looked up again
+--- because `docker compose up` gives it a new id.
+---
+--- `session.connect` calls this rather than `discover`. It must never
+--- *choose* a container -- only find the one it was told about -- and this
+--- is the only step that cannot pick something new.
+---@param cfg table
+---@param root string
+---@return table? app
+---@return table? err
+function M.resolve(cfg, root)
+  return discover_explicit(cfg, root)
+end
+
 --- Resolve the app container bound to `root`, in priority order: explicit
 --- `.rift.json` binding, compose auto-detect, bind-mount fallback.
 ---@param cfg table
