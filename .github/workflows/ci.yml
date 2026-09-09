@@ -40,6 +40,17 @@ jobs:
         run: make test-unit
         env:
           PLENARY_DIR: ${{ runner.temp }}/plenary.nvim
+      - name: Run health checks
+        # Health output is not asserted here; this only proves the checks run
+        # to completion on an unbound project instead of throwing.
+        run: |
+          cd "$(mktemp -d)"
+          out=$(nvim --headless --clean --cmd "set rtp+=$GITHUB_WORKSPACE" \
+            -c 'checkhealth rift rift.lsp' -c '%p' -c 'qa!' 2>&1)
+          echo "$out"
+          if echo "$out" | grep -qE 'Failed to run healthcheck|stack traceback'; then
+            exit 1
+          fi
 
   docs:
     runs-on: ubuntu-latest

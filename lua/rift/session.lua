@@ -191,14 +191,25 @@ function M.bind(cfg, app, root)
   return attached
 end
 
---- Remove tooling containers left behind by a Neovim that died without
---- closing its pipes. Targeted by label, so nothing else on the daemon is
---- ever touched -- and never a container whose session pid is still alive:
---- that is another Neovim working on the same project.
+---@class rift.session.Container
+---@field id string
+---@field name string
+---@field session string the `rift.session` label, verbatim
+---@field pid integer? the label as a number, when it is one
+---@field alive boolean whether that Neovim is still running
+---@field mine boolean whether that Neovim is this one
+
+--- Every tooling container running for this project, whoever started it,
+--- with the Neovim session each belongs to. Found by label, so nothing else
+--- on the daemon is ever considered.
+---
+--- `reap` removes the ones whose Neovim is gone; `:checkhealth rift` counts
+--- them without touching anything. Both need the same three facts, and the
+--- pid liveness rule (see `pid_alive`) is subtle enough to have one home.
 ---@param cfg table
 ---@param root string
----@return integer removed
-function M.reap(cfg, root)
+---@return rift.session.Container[]
+function M.containers(cfg, root)
   local stdout, code = docker.run(cfg, {
     'ps',
     '--filter',
@@ -207,27 +218,58 @@ function M.reap(cfg, root)
     '{{.ID}}\t{{.Label "rift.session"}}\t{{.Names}}',
   })
   if code ~= 0 then
-    return 0
+    return {}
   end
 
   local mine = vim.fn.getpid()
-  local removed = 0
+  local out = {}
 
   for line in vim.gsplit(vim.trim(stdout), '\n', { plain = true, trimempty = true }) do
     local fields = vim.split(line, '\t', { plain = true })
-    local id, session, name = fields[1], fields[2] or '', fields[3] or ''
-    local pid = tonumber(session)
+    local id, label, name = fields[1], fields[2] or '', fields[3] or ''
+    local pid = tonumber(label)
 
-    if id and id ~= '' and pid ~= mine then
-      if pid and pid_alive(pid) then
-        log.debug(string.format('rift: leaving %s alone; session %d is still running', name, pid))
-      else
-        docker.run(cfg, { 'rm', '-f', id })
-        removed = removed + 1
-        log.info(
-          string.format('rift: removed stray container %s from dead session %s', name, session)
+    if id and id ~= '' then
+      out[#out + 1] = {
+        id = id,
+        name = name,
+        session = label,
+        pid = pid,
+        mine = pid == mine,
+        -- An unlabelled or unparseable session is treated as dead: rift wrote
+        -- the label, so a container carrying the project label without one is
+        -- not something a live session is using.
+        alive = pid ~= nil and pid_alive(pid),
+      }
+    end
+  end
+
+  return out
+end
+
+--- Remove tooling containers left behind by a Neovim that died without
+--- closing its pipes. Targeted by label, so nothing else on the daemon is
+--- ever touched -- and never a container whose session pid is still alive:
+--- that is another Neovim working on the same project.
+---@param cfg table
+---@param root string
+---@return integer removed
+function M.reap(cfg, root)
+  local removed = 0
+
+  for _, c in ipairs(M.containers(cfg, root)) do
+    if c.alive then
+      if not c.mine then
+        log.debug(
+          string.format('rift: leaving %s alone; session %s is still running', c.name, c.session)
         )
       end
+    else
+      docker.run(cfg, { 'rm', '-f', c.id })
+      removed = removed + 1
+      log.info(
+        string.format('rift: removed stray container %s from dead session %s', c.name, c.session)
+      )
     end
   end
 

@@ -1,0 +1,574 @@
+local adapters_ty = require('rift.adapters.lsp.ty')
+local config = require('rift.config')
+local container = require('rift.container')
+local docker = require('rift.docker')
+local health = require('rift.health')
+local languages = require('rift.languages')
+local lsp = require('rift.lsp')
+local lsp_health = require('rift.lsp.health')
+local run = require('rift.run')
+
+local IMAGE = 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+
+--- A pid that is certainly not running: above every platform's pid_max.
+local DEAD_PID = 4000000
+
+local function scratch()
+  local dir = vim.fn.tempname()
+  vim.fn.mkdir(dir, 'p')
+  return dir
+end
+
+local function app_table(over)
+  return vim.tbl_extend('force', {
+    id = 'aaa111aaa111',
+    name = 'myapp-app-1',
+    image = IMAGE,
+    image_ref = 'myapp:latest',
+    running = true,
+    user = '',
+    env = {},
+    workdir = '/app',
+    mounts = {},
+    platform = 'linux/arm64',
+  }, over or {})
+end
+
+describe('rift.health', function()
+  local root, cache, report, docker_calls, docker_responses, resolved_app, resolve_err
+  local originals = {}
+
+  --- Every line the check emitted, in order. `vim.health`'s functions are
+  --- replaced field by field rather than the table itself: the modules under
+  --- test captured the table at require time.
+  local function stub_health()
+    local function push(level)
+      return function(msg, advice)
+        report[#report + 1] = { level = level, msg = msg, advice = advice }
+      end
+    end
+    vim.health.start = push('start')
+    vim.health.ok = push('ok')
+    vim.health.info = push('info')
+    vim.health.warn = push('warn')
+    vim.health.error = push('error')
+  end
+
+  --- Lines of one level, or every line but the section header.
+  ---@param level string?
+  ---@return table[]
+  local function lines(level)
+    return vim.tbl_filter(function(line)
+      return level and line.level == level or (not level and line.level ~= 'start')
+    end, report)
+  end
+
+  --- Lines whose message matches `pattern`, at any level.
+  local function matching(pattern)
+    return vim.tbl_filter(function(line)
+      return line.msg:match(pattern) ~= nil
+    end, report)
+  end
+
+  local function bound_config(over)
+    return vim.tbl_deep_extend('force', {
+      version = 1,
+      docker = { bin = 'docker', args = {} },
+      run = { extra_args = {} },
+      languages = { enabled = { 'python' } },
+      container = { name = 'myapp-app-1', id = 'aaa111aaa111', image = IMAGE },
+    }, over or {})
+  end
+
+  before_each(function()
+    root, cache = scratch(), scratch()
+    report, docker_calls = {}, {}
+    resolved_app, resolve_err = app_table(), nil
+    docker_responses = {
+      version = { '27.3.1', 0 },
+      info = { '/usr/bin/docker-init', 0 },
+      ps = { '', 0 },
+    }
+
+    originals = {
+      health = {
+        start = vim.health.start,
+        ok = vim.health.ok,
+        info = vim.health.info,
+        warn = vim.health.warn,
+        error = vim.health.error,
+      },
+      docker_run = docker.run,
+      resolve = container.resolve,
+      probe = languages.probe,
+      cache_dir = run.cache_dir,
+      config_root = config.root,
+      settings_files = health.settings_files,
+      attached = lsp.attached,
+      requires = adapters_ty.requires,
+    }
+
+    stub_health()
+
+    docker.run = function(_, args)
+      docker_calls[#docker_calls + 1] = args
+      local response = docker_responses[args[1]] or { '', 0 }
+      return response[1] or '', response[2] or 0, response[3] or ''
+    end
+
+    container.resolve = function()
+      return resolved_app, resolve_err
+    end
+
+    run.cache_dir = function()
+      return cache
+    end
+
+    config.root = function()
+      return root
+    end
+
+    -- No Docker Desktop settings unless a test writes one.
+    health.settings_files = function()
+      return { root .. '/settings-store.json' }
+    end
+
+    lsp.attached = {}
+  end)
+
+  after_each(function()
+    for name, fn in pairs(originals.health) do
+      vim.health[name] = fn
+    end
+    docker.run = originals.docker_run
+    container.resolve = originals.resolve
+    languages.probe = originals.probe
+    run.cache_dir = originals.cache_dir
+    config.root = originals.config_root
+    health.settings_files = originals.settings_files
+    lsp.attached = originals.attached
+    adapters_ty.requires = originals.requires
+  end)
+
+  describe('synchronized_dirs()', function()
+    it('reads a list of host paths', function()
+      local dirs = health.synchronized_dirs('{"SynchronizedDirectories":["/Users/me/proj"]}')
+      assert.same({ '/Users/me/proj' }, dirs)
+    end)
+
+    it('reads objects naming the host side, whichever key they use', function()
+      local dirs = health.synchronized_dirs([[
+        {"SynchronizedDirectories":[{"host":"/Users/me/a"},{"path":"/Users/me/b"}]}
+      ]])
+      assert.same({ '/Users/me/a', '/Users/me/b' }, dirs)
+    end)
+
+    it('reads a wrapper object with paths', function()
+      local dirs = health.synchronized_dirs('{"SynchronizedDirectories":{"paths":["/Users/me/c"]}}')
+      assert.same({ '/Users/me/c' }, dirs)
+    end)
+
+    it('is empty for a settings file that says nothing about shares', function()
+      assert.same({}, health.synchronized_dirs('{"AutoStart":true}'))
+    end)
+
+    it('is empty rather than throwing on a document it cannot read', function()
+      assert.same({}, health.synchronized_dirs('not json at all'))
+      assert.same({}, health.synchronized_dirs('[]'))
+    end)
+  end)
+
+  describe('covering()', function()
+    it('matches the directory itself and anything under it', function()
+      assert.equals('/Users/me', health.covering({ '/Users/me' }, '/Users/me'))
+      assert.equals('/Users/me', health.covering({ '/Users/me' }, '/Users/me/proj'))
+    end)
+
+    it('does not match a sibling that merely shares a prefix', function()
+      assert.is_nil(health.covering({ '/Users/me/proj' }, '/Users/me/proj2'))
+    end)
+
+    it('is nil when nothing is shared', function()
+      assert.is_nil(health.covering({}, '/Users/me/proj'))
+    end)
+  end)
+
+  describe('check()', function()
+    it('stops at an unreachable daemon, with one red line naming it', function()
+      assert.is_true(config.save(root, bound_config()))
+      docker_responses.version = { '', 1, 'Cannot connect to the Docker daemon' }
+
+      health.check()
+
+      assert.equals(1, #lines())
+      assert.equals(1, #lines('error'))
+      assert.equals(1, #matching('Cannot connect to the Docker daemon'))
+      assert.equals(1, #matching('`docker version` failed'))
+      assert.same(
+        {},
+        vim.tbl_filter(function(call)
+          return call[1] ~= 'version'
+        end, docker_calls)
+      )
+    end)
+
+    it('reports an unbound project in a handful of lines, none red', function()
+      health.check()
+
+      assert.is_true(#lines() >= 3 and #lines() <= 4)
+      assert.same({}, lines('error'))
+      assert.same({}, lines('warn'))
+      assert.equals(1, #matching('not bound; run :RiftInit'))
+    end)
+
+    it('treats a .rift.json that names no container as unbound', function()
+      assert.is_true(config.save(root, { version = 1, languages = { enabled = { 'python' } } }))
+
+      health.check()
+
+      assert.same({}, lines('error'))
+      assert.equals(1, #matching('not bound; run :RiftInit'))
+    end)
+
+    it('reports an unparseable .rift.json and resolves nothing after it', function()
+      vim.fn.writefile({ '{ this is not json' }, config.path(root))
+      container.resolve = function()
+        error('resolve must not run for a file that does not parse')
+      end
+
+      health.check()
+
+      assert.equals(1, #matching('is not valid JSON'))
+      assert.equals(1, #lines('error'))
+    end)
+
+    it('warns when the daemon reports no init binary', function()
+      docker_responses.info = { '', 0 }
+
+      health.check()
+
+      assert.equals(1, #matching('no init binary'))
+    end)
+
+    it('reports the bound container, its mount and no strays', function()
+      assert.is_true(config.save(root, bound_config()))
+      resolved_app = app_table({
+        mounts = { { type = 'bind', source = root, destination = '/app', rw = true } },
+      })
+
+      health.check()
+
+      assert.same({}, lines('error'))
+      assert.equals(1, #matching('bound to `myapp%-app%-1`'))
+      assert.equals(1, #matching('mounts the project at /app'))
+      assert.equals(1, #matching('no stray tooling containers'))
+    end)
+
+    it('warns about a stopped container without calling it an error', function()
+      assert.is_true(config.save(root, bound_config()))
+      resolved_app = app_table({ running = false })
+
+      health.check()
+
+      assert.same({}, lines('error'))
+      assert.equals(1, #matching('is stopped'))
+    end)
+
+    it('warns when no bind mount covers the project', function()
+      assert.is_true(config.save(root, bound_config()))
+
+      health.check()
+
+      assert.equals(1, #matching('no bind mount covering'))
+    end)
+
+    it('is red when the bound container cannot be resolved', function()
+      assert.is_true(config.save(root, bound_config()))
+      resolved_app = nil
+      resolve_err = { kind = 'none', message = 'rift: container `myapp-app-1` not found' }
+
+      health.check()
+
+      assert.equals(1, #lines('error'))
+      assert.equals(1, #matching('not found'))
+    end)
+
+    it('counts strays from dead sessions and removes nothing', function()
+      assert.is_true(config.save(root, bound_config()))
+      docker_responses.ps = {
+        table.concat({
+          'c0ffee01\t' .. vim.fn.getpid() .. '\trift-proj-ty-' .. vim.fn.getpid(),
+          'c0ffee02\t' .. DEAD_PID .. '\trift-proj-ty-' .. DEAD_PID,
+        }, '\n'),
+        0,
+      }
+
+      health.check()
+
+      assert.equals(1, #matching('1 tooling container%(s%) left behind'))
+      assert.same(
+        {},
+        vim.tbl_filter(function(call)
+          return call[1] == 'rm'
+        end, docker_calls)
+      )
+    end)
+
+    it('names a synchronized file share the project sits on', function()
+      assert.is_true(config.save(root, bound_config()))
+      vim.fn.writefile({
+        vim.json.encode({ SynchronizedDirectories = { vim.fs.normalize(root) } }),
+      }, root .. '/settings-store.json')
+
+      health.check()
+
+      if vim.fn.has('linux') == 1 then
+        assert.same({}, matching('synchronized file share'))
+      else
+        assert.equals(1, #matching('on the synchronized file share'))
+      end
+    end)
+  end)
+end)
+
+describe('rift.lsp.health', function()
+  local root, cache, report, docker_responses, resolved_app, resolve_err
+  local originals = {}
+
+  local function stub_health()
+    local function push(level)
+      return function(msg, advice)
+        report[#report + 1] = { level = level, msg = msg, advice = advice }
+      end
+    end
+    vim.health.start = push('start')
+    vim.health.ok = push('ok')
+    vim.health.info = push('info')
+    vim.health.warn = push('warn')
+    vim.health.error = push('error')
+  end
+
+  local function lines(level)
+    return vim.tbl_filter(function(line)
+      return level and line.level == level or (not level and line.level ~= 'start')
+    end, report)
+  end
+
+  local function matching(pattern)
+    return vim.tbl_filter(function(line)
+      return line.msg:match(pattern) ~= nil
+    end, report)
+  end
+
+  local function bound_config(over)
+    return vim.tbl_deep_extend('force', {
+      version = 1,
+      docker = { bin = 'docker', args = {} },
+      run = { extra_args = {} },
+      languages = { enabled = { 'python' } },
+      container = { name = 'myapp-app-1', id = 'aaa111aaa111', image = IMAGE },
+    }, over or {})
+  end
+
+  --- Put the `ty` artifact where `run.bin_mount` will look for it.
+  local function install_artifact()
+    local dir = cache .. '/bin/linux-arm64'
+    vim.fn.mkdir(dir, 'p')
+    vim.fn.writefile({ '' }, dir .. '/ty')
+  end
+
+  before_each(function()
+    root, cache = scratch(), scratch()
+    report = {}
+    resolved_app, resolve_err = app_table(), nil
+    docker_responses = { ps = { '', 0 } }
+
+    originals = {
+      health = {
+        start = vim.health.start,
+        ok = vim.health.ok,
+        info = vim.health.info,
+        warn = vim.health.warn,
+        error = vim.health.error,
+      },
+      docker_run = docker.run,
+      resolve = container.resolve,
+      probe = languages.probe,
+      cache_dir = run.cache_dir,
+      config_root = config.root,
+      attached = lsp.attached,
+      requires = adapters_ty.requires,
+    }
+
+    stub_health()
+
+    docker.run = function(_, args)
+      local response = docker_responses[args[1]] or { '', 0 }
+      return response[1] or '', response[2] or 0, response[3] or ''
+    end
+    container.resolve = function()
+      return resolved_app, resolve_err
+    end
+    run.cache_dir = function()
+      return cache
+    end
+    config.root = function()
+      return root
+    end
+    lsp.attached = {}
+
+    assert.is_true(config.save(root, bound_config()))
+  end)
+
+  after_each(function()
+    for name, fn in pairs(originals.health) do
+      vim.health[name] = fn
+    end
+    docker.run = originals.docker_run
+    container.resolve = originals.resolve
+    languages.probe = originals.probe
+    run.cache_dir = originals.cache_dir
+    config.root = originals.config_root
+    lsp.attached = originals.attached
+    adapters_ty.requires = originals.requires
+  end)
+
+  describe('owns_cmd()', function()
+    local cfg = { docker = { bin = 'docker', args = {} } }
+
+    it('recognises a rift docker run argv', function()
+      assert.is_true(lsp_health.owns_cmd(cfg, { 'docker', 'run', '--rm', '-i' }))
+    end)
+
+    it('accounts for docker.args between the binary and `run`', function()
+      local remote = { docker = { bin = 'docker', args = { '--context', 'colima' } } }
+      assert.is_true(
+        lsp_health.owns_cmd(remote, { 'docker', '--context', 'colima', 'run', '--rm' })
+      )
+      assert.is_false(lsp_health.owns_cmd(remote, { 'docker', 'run', '--rm' }))
+    end)
+
+    it('rejects another plugins cmd, a podman one, and a function', function()
+      assert.is_false(lsp_health.owns_cmd(cfg, { 'ty', 'server' }))
+      assert.is_false(lsp_health.owns_cmd(cfg, { 'podman', 'run' }))
+      assert.is_false(lsp_health.owns_cmd(cfg, { 'docker' }))
+      assert.is_false(lsp_health.owns_cmd(cfg, function() end))
+      assert.is_false(lsp_health.owns_cmd(cfg, nil))
+    end)
+  end)
+
+  describe('check()', function()
+    -- First, deliberately: `vim.lsp.config` entries cannot be removed once
+    -- set, so the tests below that register `ty` would leak into this one.
+    it('says a server is not registered before any connect', function()
+      assert.is_nil(vim.lsp.config['ty'])
+      install_artifact()
+
+      lsp_health.check()
+
+      assert.equals(1, #matching('ty: not registered yet'))
+    end)
+
+    it('reports the cached artifact for the images platform', function()
+      install_artifact()
+
+      lsp_health.check()
+
+      assert.equals(1, #matching('ty: .*/bin/linux%-arm64/ty present for linux/arm64'))
+      assert.same({}, lines('error'))
+    end)
+
+    it('is red when the artifact is not in the cache', function()
+      lsp_health.check()
+
+      assert.equals(1, #matching('no ty artifact for linux/arm64'))
+      assert.equals(1, #lines('error'))
+    end)
+
+    it('is red when the image has no binary the adapter requires', function()
+      install_artifact()
+      adapters_ty.requires = { { bin = 'go', why = 'gopls resolves dependencies via `go list`' } }
+      languages.probe = function()
+        return nil, 'missing'
+      end
+
+      lsp_health.check()
+
+      local reported = matching('`go` is not present in image')
+      assert.equals(1, #reported)
+      -- The adapter's own `why` is the advice, so the report says what the
+      -- binary is for rather than only that it is absent.
+      assert.is_truthy(
+        vim.tbl_contains(reported[1].advice, 'gopls resolves dependencies via `go list`')
+      )
+    end)
+
+    it('accepts a required binary that exits non-zero for --version', function()
+      install_artifact()
+      adapters_ty.requires = { { bin = 'go', why = 'because' } }
+      languages.probe = function()
+        return nil, 'flag provided but not defined: --version'
+      end
+
+      lsp_health.check()
+
+      assert.equals(1, #matching('`go` present in the image'))
+      assert.same({}, lines('error'))
+    end)
+
+    it('is not bound before :RiftInit', function()
+      assert.is_true(config.save(root, { version = 1 }))
+
+      lsp_health.check()
+
+      assert.equals(1, #matching('not bound; run :RiftInit'))
+      assert.same({}, lines('error'))
+    end)
+
+    it('warns when no language is enabled and none can be inferred', function()
+      assert.is_true(config.save(root, bound_config({ languages = { enabled = {} } })))
+
+      lsp_health.check()
+
+      assert.equals(1, #matching('no language detected'))
+    end)
+
+    it('is red when an attached clients tooling container is gone', function()
+      install_artifact()
+      lsp.attached = { ty = { container = 'rift-proj-ty-1', cfg = {}, root = root } }
+
+      lsp_health.check()
+
+      assert.equals(1, #matching('tooling container rift%-proj%-ty%-1 is gone'))
+    end)
+
+    it('is happy when the tooling container is in docker ps', function()
+      install_artifact()
+      lsp.attached = { ty = { container = 'rift-proj-ty-1', cfg = {}, root = root } }
+      docker_responses.ps = { 'c0ffee01\t' .. vim.fn.getpid() .. '\trift-proj-ty-1', 0 }
+
+      lsp_health.check()
+
+      assert.equals(1, #matching('tooling container rift%-proj%-ty%-1 is running'))
+      assert.same({}, lines('error'))
+    end)
+
+    it('recognises the config it wrote itself', function()
+      install_artifact()
+      vim.lsp.config('ty', { cmd = { 'docker', 'run', '--rm', '-i' } })
+
+      lsp_health.check()
+
+      assert.equals(1, #matching("ty: vim.lsp.config is rift's"))
+    end)
+
+    it('warns when another plugin owns the servers cmd', function()
+      install_artifact()
+      vim.lsp.config('ty', { cmd = { 'ty', 'server' } })
+
+      lsp_health.check()
+
+      assert.equals(1, #matching('another plugin has configured `ty`'))
+    end)
+  end)
+end)
