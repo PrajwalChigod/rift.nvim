@@ -1,3 +1,84 @@
 # rift.nvim
 
-Container aware tooling for NeoVim.
+Container-aware tooling for Neovim.
+
+When a project's dependencies are installed only inside a Docker container, a
+language server running on the host cannot see them — completions are missing
+and diagnostics are wrong. rift runs the server where the dependencies
+actually are: as PID 1 of its own throwaway container, cloned at `docker run`
+time from the container your project already uses. It needs no change to your
+Dockerfile, `docker-compose.yml` or `devcontainer.json`, and never writes
+anything into your container.
+
+```vim
+:RiftInit          " once per project: picks your container, writes .rift.json
+```
+
+Then open a file. The server attaches, resolving imports from the image, and
+`gd` works — on your own code and into your dependencies.
+
+## Requirements
+
+- Neovim 0.12+ (rift uses `vim.lsp.config`/`vim.lsp.enable` and never calls
+  nvim-lspconfig)
+- A `docker` CLI that can reach a daemon — Docker Desktop, colima, podman or a
+  remote engine
+- A container for the project. It need not bind-mount the project, and need
+  not be running.
+
+## Install
+
+With [lazy.nvim](https://github.com/folke/lazy.nvim):
+
+```lua
+{ 'PrajwalChigod/rift.nvim', opts = {} }
+```
+
+`setup()` is optional — the commands exist either way. It enables connecting
+automatically at startup for projects that are already bound.
+
+## Use
+
+| Command | |
+|---|---|
+| `:RiftInit [container]` | Bind this project to a container. Run once; it discovers via compose or bind mounts, and asks rather than guessing. |
+| `:RiftConnect` | The everyday verb. Idempotent, runs itself at startup, follows your container across restarts and rebuilds, cleans up strays. |
+| `:RiftDisconnect[!]` | Stop rift's servers. With `!`, forget the binding too. |
+
+`:checkhealth rift` and `:checkhealth rift.lsp` explain anything that is not
+working.
+
+## Footprint
+
+- **Host** — a cache under `stdpath('cache')/rift/`
+- **Project** — one `.rift.json`, which rift offers to add to
+  `.git/info/exclude` rather than the shared `.gitignore`
+- **Your container** — nothing. rift never writes into it, and never recreates
+  it.
+- **The repo** — nothing. No Dockerfile, Compose, `.dockerignore` or
+  `devcontainer.json` changes, so there is nothing for a reviewer to reject.
+
+One container per running server appears in `docker ps`, named
+`rift-<project>-<server>-<nvim-pid>`. It uses your app image's layers, so it
+costs almost no disk, and it dies when Neovim closes its stdin.
+
+## Servers
+
+| Language | Server |
+|---|---|
+| Python | [`ty`](https://github.com/astral-sh/ty) |
+
+More servers are being added. Each is delivered from a host cache and mounted
+read-only into the tooling container — nothing is ever installed into your
+image.
+
+## Compared with devcontainers
+
+devcontainer-based plugins own the container lifecycle: they build and start
+one from `devcontainer.json`. rift is the Neovim equivalent of VS Code's
+*Attach to Running Container* — it takes the container you already have and
+puts tooling next to it.
+
+## Documentation
+
+`:h rift.nvim`

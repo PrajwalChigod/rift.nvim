@@ -1,3 +1,4 @@
 .rift.json
 *.log
 .luarc.json
+doc/tags

@@ -1,15 +1,447 @@
-*rift.nvim.txt*    LSP/DAP/NeoTest access to Docker-only project dependencies
+*rift.nvim.txt*   LSP/DAP/NeoTest access to Docker-only project dependencies
+
+                                                                   *rift.nvim*
+
+  rift.nvim -- container-aware tooling for Neovim ~
 
 ==============================================================================
 CONTENTS                                                       *rift-contents*
 
-    1. Introduction ........................... |rift-introduction|
+    1. Introduction ......................... |rift-introduction|
+    2. Requirements ......................... |rift-requirements|
+    3. Setup ................................ |rift-setup|
+    4. Commands ............................. |rift-commands|
+    5. Configuration ........................ |rift-config|
+    6. How it works ......................... |rift-how-it-works|
+    7. Health ............................... |rift-health|
+    8. FAQ .................................. |rift-faq|
 
 ==============================================================================
 1. Introduction                                            *rift-introduction*
 
-rift.nvim gives Neovim's LSP (then DAP, then NeoTest) access to a project's
-dependencies when those dependencies exist only inside a running Docker
-container, with zero changes to committed project infrastructure.
+When a project's dependencies are installed only inside a Docker container,
+a language server running on the host cannot see them: completions are
+missing and diagnostics are wrong. rift runs the server where the
+dependencies actually are. Each server it manages runs as PID 1 of its own
+throwaway container, cloned at `docker run` time from the container the
+project already uses -- same image, same volumes, same environment, same
+network -- with the project bind-mounted at its host path, so every path the
+server reports back is one Neovim already understands.
 
+Nothing rift does lands in shared project infrastructure. It never edits
+your Dockerfile, `docker-compose.yml`, `.dockerignore` or
+`devcontainer.json`, never recreates your container, and never writes
+anything into it. Its entire footprint is a cache under
+`stdpath('cache')/rift/` and, in the project, a single gitignored
+`.rift.json`. See |rift-how-it-works|.
+
+Phase 1 covers LSP. DAP and NeoTest are built on the same mechanism and
+come later.
+
+==============================================================================
+2. Requirements                                            *rift-requirements*
+
+- Neovim 0.12 or newer. rift uses |vim.lsp.config()|, |vim.lsp.enable()|,
+  |vim.system()| and |vim.uv|, and calls nothing from nvim-lspconfig.
+- A `docker` CLI that can reach a daemon. Docker Desktop, colima, podman
+  and remote engines (`docker context`, `$DOCKER_HOST`) all work; point
+  rift at a different binary with `docker.bin` (see |rift-config|).
+- A container for this project. It does not have to bind-mount the
+  project -- the tooling container mounts it either way -- and it does not
+  have to be running: a stopped container still supplies its image,
+  environment and volumes, which is everything LSP needs.
+- On macOS and Windows, the project must be under one of Docker Desktop's
+  shared paths (`/Users` by default), or the project mount fails.
+  `:checkhealth rift` says so if it is not.
+
+==============================================================================
+3. Setup                                                          *rift-setup*
+
+rift works without any setup call: |:RiftInit|, |:RiftConnect| and
+|:RiftDisconnect| are always defined. Calling `setup()` adds connecting
+automatically at startup, and is where the two options live.
+
+>lua
+    require('rift').setup({
+      log_level = 'info',
+      auto_connect = true,
+    })
+<
+With lazy.nvim: >lua
+
+    { 'PrajwalChigod/rift.nvim', opts = {} }
+<
+rift makes no docker call at startup unless the project has a `.rift.json`
+naming a container, so it costs nothing in projects that do not use it.
+
+                                                                *rift-options*
+OPTIONS
+
+log_level                                                     *rift-log_level*
+        One of `'debug'`, `'info'`, `'warn'`, `'error'`. Default `'info'`.
+
+        How much rift says out loud. Errors and warnings always notify;
+        informational messages notify only at `'debug'` or `'info'`.
+        Everything, including debug, is always appended to the logfile at
+        `stdpath('log')/rift.log`, whatever this is set to.
+
+auto_connect                                               *rift-auto_connect*
+        boolean. Default `true`.
+
+        Run |:RiftConnect| once at |VimEnter| when the project already has
+        a `.rift.json` naming a container. It never discovers a container
+        on its own -- an unbound project stays unbound until you run
+        |:RiftInit|. Set to `false` to connect only by hand.
+
+==============================================================================
+4. Commands                                                    *rift-commands*
+
+                                                                   *:RiftInit*
+:RiftInit [container]
+        Bind this project to a container and connect. The only command
+        that chooses a container; run it once per project per machine.
+        Re-running it re-binds.
+
+        With an argument, that container name or id is used. Without one,
+        rift discovers, in this order:
+
+        1. the container `.rift.json` already names;
+        2. `docker compose ps`, if the project root has a
+           `docker-compose.yml` or `compose.yaml` -- bound automatically
+           when exactly one service is running;
+        3. running containers whose bind mounts cover the project.
+
+        Several candidates open a |vim.ui.select()| picker; rift never
+        guesses. The binding is written to `.rift.json` (see
+        |rift-rift.json|), which rift offers to add to
+        `.git/info/exclude`, and then |:RiftConnect| runs.
+
+                                                                *:RiftConnect*
+:RiftConnect
+        The everyday verb, and idempotent -- running it twice does nothing
+        the second time. It re-resolves the bound container, refreshes the
+        environment file, attaches any server that is not running,
+        restarts clients when the container id or image has changed, drops
+        the cache of fetched dependency files after a rebuild, and removes
+        tooling containers left behind by a Neovim that is gone.
+
+        It runs itself at startup when `auto_connect` is on. Run it by
+        hand after restarting your container, after a server dies, or to
+        clear strays. With no binding it stops and tells you to run
+        |:RiftInit|; it never discovers on its own.
+
+                                                             *:RiftDisconnect*
+:RiftDisconnect[!]
+        Stop every rift-managed client, wait for its tooling container to
+        exit, force-remove any that linger, and drop the binding from
+        memory. With `!`, also remove the `container` block from
+        `.rift.json`, so the next Neovim does not auto-connect.
+
+        Not needed on a normal quit: closing Neovim closes each server's
+        stdin, which is what kills its container.
+
+                                                             *rift-daily-flow*
+DAILY FLOW
+
+|:RiftInit| once, when you first work on the project. After that
+|:RiftConnect| runs itself at startup, servers attach when you open a
+matching buffer, and quitting Neovim cleans up. `docker compose up`
+replaced your container? Run |:RiftConnect| and the servers follow it.
+
+==============================================================================
+5. Configuration                                                 *rift-config*
+
+Two options go to `setup()` (|rift-options|). Everything else lives in
+`.rift.json` in the project root, because it is per-project and
+per-developer rather than per-Neovim.
+
+                                                              *rift-rift.json*
+.rift.json
+
+Written by |:RiftInit| and rarely edited by hand. It is not meant to be
+committed: it names one developer's container on one machine. rift offers
+to add it to `.git/info/exclude` -- not `.gitignore`, which is itself a
+tracked, shared file. Edits are preserved: |:RiftInit| reads the file,
+changes the `container` block and writes it back.
+
+>json
+    {
+      "version": 1,
+      "container": {
+        "compose_service": "app",
+        "name": "myapp-app-1",
+        "id": "3f2a9c1b7e44",
+        "image": "sha256:..."
+      },
+      "docker": {
+        "bin": "docker",
+        "args": []
+      },
+      "languages": {
+        "enabled": ["python"],
+        "python": { "interpreter": "auto" }
+      },
+      "adapters": {
+        "lsp": {
+          "python": "ty",
+          "overrides": {
+            "ty": { "version": "0.0.79", "settings": {} }
+          }
+        }
+      },
+      "run": {
+        "extra_args": []
+      }
+    }
+<
+version~
+        Schema version. Always `1` today.
+
+container.compose_service~
+        The compose service name, preferred over `name` when the project
+        uses compose: `docker compose up` recreates containers, so the id
+        and often the name change, while the service does not.
+
+container.name~
+        The container name, used when there is no compose service.
+
+container.id~
+container.image~
+        The container and image ids as of the last connect. rift compares
+        them on every |:RiftConnect|: a changed id means the container was
+        recreated, a changed image means it was rebuilt, and either
+        restarts the servers. Written by rift; do not maintain them.
+
+docker.bin~
+        The engine binary. Default `"docker"`. Set it to `"podman"`, or to
+        an absolute path, to use another engine; podman supports the
+        `--pid container:` and `--network container:` flags rift needs.
+
+docker.args~
+        Arguments inserted before every subcommand, e.g.
+        `["--context", "remote"]`. Default `[]`.
+
+languages.enabled~
+        Languages to attach servers for, e.g. `["python", "go"]`. When
+        absent or empty, rift infers them from marker files in the project
+        root: `pyproject.toml`, `setup.py` or `requirements.txt` for
+        Python, `go.mod` for Go, `package.json` for JavaScript,
+        `Cargo.toml` for Rust, `CMakeLists.txt` or `compile_commands.json`
+        for C.
+
+languages.python.interpreter~
+        Which interpreter in the image to introspect. `"auto"` (the
+        default) prefers `$VIRTUAL_ENV/bin/python` from the container's
+        own environment, then `python3`, then `python`. An explicit path
+        is taken verbatim and is the only candidate tried, so a typo is an
+        error rather than a silent fallback to a different interpreter.
+
+adapters.lsp.<language>~
+        The server, or list of servers, to attach for a language --
+        `"ty"`, or `["ty", "ruff"]`. Defaults to `ty` for Python. A
+        language with no entry and no default attaches nothing.
+
+adapters.lsp.overrides.<server>.settings~
+        Merged into the server's `settings` in |vim.lsp.config()|.
+
+adapters.lsp.overrides.<server>.version~
+        Pin the server release rift downloads, e.g. `"0.0.79"`. Without
+        it rift takes the latest release and caches that answer for a day.
+
+run.extra_args~
+        Extra flags spliced into every `docker run` rift builds, just
+        before the image, e.g. `["--gpus", "all"]` or an extra `-v`. The
+        only place a user can influence the argv.
+
+==============================================================================
+6. How it works                                            *rift-how-it-works*
+
+Every server rift manages runs as PID 1 of its own container, started with
+`docker run --rm -i` and attached to Neovim's stdio. That container is a
+runtime clone of your app container, assembled from `docker inspect`:
+
+    Same dependencies    the image id, not the tag, so it is exactly
+                         the layers your container is running
+    Same volumes         `--volumes-from`, which brings in named volumes,
+                         `node_modules` volumes, everything compose
+                         attached
+    Same environment     `--env-file`, regenerated on each connect with
+                         mode 600 -- never on the command line, where
+                         `ps` would show your secrets
+    Same network         `--network container:`, so service-name DNS and
+                         the app's netns are shared (skipped when the app
+                         container is stopped)
+    Same user            `--user`, from the image or container config
+    The server           a read-only bind mount of rift's host cache at
+                         `/opt/rift`, so nothing is ever copied into a
+                         container
+    The project          bind-mounted at its own host path
+
+That last line is the important one. Because the project is mounted at the
+same path the host uses, the server's idea of a project file and Neovim's
+are identical, and no URI has to be translated. `gd` on your own code just
+works.
+
+Files outside the mount -- your dependencies -- have no host path at all.
+Jumping to one opens a read-only buffer whose name is the container path,
+fetched with `docker cp` and cached under
+`stdpath('cache')/rift/files/<image-id>/`. Those files come out of
+immutable image layers, so the cache is valid for the life of the image
+and is dropped when the image changes. Jumping again from inside such a
+buffer works the same way.
+
+                                                             *rift-containers*
+WHAT YOU WILL SEE IN `docker ps`
+
+One container per running server, named
+`rift-<project>-<server>-<neovim-pid>` and labelled `rift.project` and
+`rift.session`. They use your app image's layers, so they cost almost no
+disk. They are created lazily when a matching buffer opens -- not by any
+command -- and they die when Neovim closes their stdin, which a normal
+quit does on its own.
+
+If Neovim is killed outright, the daemon may leave one running. rift finds
+strays by label and removes them on the next |:RiftConnect|;
+`:checkhealth rift` counts them.
+
+                                                                  *rift-cache*
+THE HOST CACHE
+
+Everything rift downloads or caches lives under `stdpath('cache')/rift/`:
+
+    bin/<os>-<arch>/     server binaries, mounted read-only at /opt/rift
+    files/<image-id>/    dependency files fetched out of the image
+    env/<container-id>   the environment file, mode 600
+    downloads/           release archives and the cached "latest" answer
+
+The architecture is the image's, not the host's: a `linux/amd64` image
+on Apple Silicon gets amd64 binaries. rift reads it from
+`docker image inspect`.
+
+==============================================================================
+7. Health                                                        *rift-health*
+
+Two scoped reports rather than one aggregate. `:checkhealth rift` answers
+"is the substrate there", `:checkhealth rift.lsp` answers "can this server
+run". Later phases add `rift.dap` and `rift.neotest` beside them.
+
+                                                           *:checkhealth-rift*
+:checkhealth rift~
+
+    docker daemon reachable
+            `docker version` succeeded. If it failed, start Docker
+            Desktop, or set `docker.bin` for podman, colima or a remote
+            engine.
+
+    `--init` available
+            The daemon reports an init binary. Without one, servers still
+            run but nothing reaps zombie processes inside the tooling
+            container.
+
+    .rift.json is valid
+            It parses. If it does not, fix it by hand or delete it and
+            run |:RiftInit|. "not bound" simply means you have not run
+            |:RiftInit| here yet.
+
+    bound to `<name>`
+            The container in `.rift.json` still resolves. A stopped
+            container is a warning, not an error: LSP works, DAP attach
+            (Phase 2) will not.
+
+    mounts the project
+            The app container has a bind mount covering the project. A
+            warning here does not affect LSP -- the tooling container
+            mounts the project itself -- but your container cannot see
+            your edits, which is what you will hit next.
+
+    shared paths / synchronized file shares (macOS)
+            The project is somewhere Docker Desktop can mount from, and
+            whether it is on a synchronized file share. See |rift-faq| on
+            indexing speed.
+
+    stray tooling containers
+            Containers left by a Neovim that is gone. |:RiftConnect|
+            removes them; this check only counts them.
+
+                                                       *:checkhealth-rift-lsp*
+:checkhealth rift.lsp~
+
+    One group per server rift would attach for this project:
+
+    artifact present
+            The server binary is in the cache for the image's platform.
+            If not, run |:RiftConnect| -- rift downloads it on the next
+            attach.
+
+    `<bin>` present in the image
+            What the adapter declared it needs from the image, checked
+            with a throwaway container. `gopls` needs the Go toolchain
+            because it shells out to `go list`; `ty` needs nothing. A
+            failure usually means you bound a runtime-only build stage,
+            and the fix is to bind the build or dev service instead:
+            `:RiftInit <service>`.
+
+    vim.lsp.config is rift's
+            Neovim's registered `cmd` for the server is the one rift
+            wrote. A warning means another plugin (or an `lsp/<server>.lua`
+            on your |'runtimepath'|) set `cmd` afterwards and Neovim will
+            spawn that instead, so no tooling container is ever created.
+
+    tooling container is running
+            For each attached client, the container it is talking to is
+            still there. "gone" means the server process died: read
+            the LSP log (|lsp-log|), then |:RiftConnect|.
+
+==============================================================================
+8. FAQ                                                              *rift-faq*
+
+Why is indexing slow?~
+
+The server reads your project through a bind mount, which on macOS is
+virtiofs. For a large repo the first index can be painful, and that is a
+property of the mount, not of rift. Docker Desktop's synchronized file
+shares (Settings -> Resources -> File sharing) replace virtiofs with a
+Mutagen-backed cache in the VM, matched by host path prefix, so rift's
+project mount benefits exactly as your app's does. It needs a paid
+subscription, and note that a `:consistent` mount option silently bypasses
+it. `:checkhealth rift` reports whether your project is on one.
+
+The server exits immediately.~
+
+Read the LSP log first (|lsp-log|, at `stdpath('state')/lsp.log`): rift
+sends the server's stderr there rather than discarding it. rift's own
+messages go to `stdpath('log')/rift.log`.
+
+Servers built on `vscode-languageserver` (pyright, vtsls,
+typescript-language-server) watch the client process id and exit when they
+cannot see it -- and the host pid is not in the container's pid
+namespace. Their adapters null `processId` out; `:checkhealth rift.lsp`
+verifies it. If you configured such a server yourself, that is the first
+thing to check.
+
+I see `rift-...` containers after a crash.~
+
+Tooling containers die when Neovim closes their stdin, which a normal quit
+does. If Neovim was killed outright the client dies but the daemon may
+leave the container running. Run |:RiftConnect|: it finds them by label,
+confirms the Neovim that owned them is gone, and removes them. Containers
+belonging to another Neovim that is still running are never touched.
+
+My image is distroless / has no shell.~
+
+That works. rift runs the server with `--entrypoint`, straight from the
+read-only `/opt/rift` mount, as a static binary. Nothing needs `sh`,
+`uname`, `chmod` or `cat` inside your image, and rift never writes into
+it.
+
+A dependency I installed in the running container is not resolved.~
+
+`pip install` inside a running container writes to that container's
+writable layer, which is not part of the image -- and the tooling
+container is built from the image. Anything on a volume is fine
+(`--volumes-from` brings it along); anything in the writable layer is not
+visible. Add the dependency to your image, or rebuild, and run
+|:RiftConnect|.
+
+==============================================================================
  vim:tw=78:ts=8:noet:ft=help:norl:
