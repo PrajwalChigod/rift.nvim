@@ -13,6 +13,10 @@ local DEFAULTS = {
   python = { 'ty' },
 }
 
+--- What this Neovim had enabled the first time each language was asked
+--- about. See `M.detect`.
+local detected = {}
+
 ---@class rift.lsp.Adapter
 ---@field name string
 ---@field languages string[] first entry is the language module to resolve
@@ -57,9 +61,74 @@ function M.get(name)
   return mod, nil
 end
 
---- Servers to attach for `lang`: `cfg.adapters.lsp[lang]` (a string or a
---- list) if set, else the default. Empty list for a language rift has no
---- default for.
+--- Every server rift has an adapter for that can serve `lang`.
+---
+--- Globbed rather than listed: an adapter file is its own registration,
+--- which is what keeps the rest of the rollout to one small file each.
+---@param lang string
+---@return string[] sorted, deduplicated
+function M.candidates(lang)
+  local seen, found = {}, {}
+
+  for _, file in ipairs(vim.api.nvim_get_runtime_file('lua/rift/adapters/lsp/*.lua', true)) do
+    local name = vim.fn.fnamemodify(file, ':t:r')
+    if name ~= 'init' and not seen[name] then
+      seen[name] = true
+      local adapter = M.get(name)
+      if adapter and vim.tbl_contains(adapter.languages or {}, lang) then
+        found[#found + 1] = name
+      end
+    end
+  end
+
+  table.sort(found)
+  return found
+end
+
+--- The servers for `lang` this Neovim already has enabled, however they were
+--- enabled -- `vim.lsp.enable()` in a config, or a plugin that calls it.
+---
+--- The signal is `vim.lsp.is_enabled`, never `vim.lsp.config[name]`:
+--- nvim-lspconfig ships an `lsp/<server>.lua` for hundreds of servers, so a
+--- config resolves for all of them and says nothing about what the user
+--- runs. Being enabled is a decision; having a config is not.
+---
+--- Memoised for the life of the session, because rift enables whatever it
+--- attaches: a second look would read rift's own choice back as the user's.
+--- `forget()` clears it.
+---@param lang string
+---@return string[]
+function M.detect(lang)
+  if not detected[lang] then
+    local enabled = {}
+    for _, name in ipairs(M.candidates(lang)) do
+      if vim.lsp.is_enabled(name) then
+        enabled[#enabled + 1] = name
+      end
+    end
+    detected[lang] = enabled
+  end
+
+  return vim.deepcopy(detected[lang])
+end
+
+--- Drop the memoised detection so the next look is fresh. `:RiftInit` and
+--- `:RiftDisconnect` call it: both are the user saying "work this out
+--- again", and a config that enables its servers lazily may have run since
+--- the last look.
+function M.forget()
+  detected = {}
+end
+
+--- Servers to attach for `lang`, in order of precedence:
+---
+--- 1. `cfg.adapters.lsp[lang]` -- what `.rift.json` says, a string or a list;
+--- 2. what this Neovim already has enabled for the language;
+--- 3. rift's own default.
+---
+--- Step 2 is why a pyright user does not silently get `ty`. rift runs the
+--- server they already chose, in a container, rather than choosing one for
+--- them. Empty list for a language with no adapter and no default.
 ---@param cfg table
 ---@param lang string
 ---@return string[]
@@ -71,6 +140,12 @@ function M.for_language(cfg, lang)
   if vim.islist(configured) and #configured > 0 then
     return vim.deepcopy(configured)
   end
+
+  local enabled = M.detect(lang)
+  if #enabled > 0 then
+    return enabled
+  end
+
   return vim.deepcopy(DEFAULTS[lang] or {})
 end
 

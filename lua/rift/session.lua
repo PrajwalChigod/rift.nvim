@@ -457,6 +457,7 @@ function M.disconnect(root, opts)
   end
 
   remote.teardown()
+  adapters.forget()
   state = nil
   retry = new_retry()
 
@@ -557,6 +558,64 @@ local function candidate_ref(c)
   return c.ID or c.id or c.Name or c.name
 end
 
+--- Settle which servers this project uses, when this Neovim already says.
+---
+--- `:RiftInit` is the one moment the answer can be trusted: it is typed by
+--- hand, so the user's config has run and `vim.lsp.is_enabled` means
+--- something. Recording it here makes the choice visible in `.rift.json`
+--- and stable from then on.
+---
+--- Only a positive detection is written, and never over an explicit entry.
+--- Falling back to rift's own default has to stay dynamic: a project bound
+--- today would otherwise pin `ty` for ever and never see the adapters that
+--- land later.
+---@param root string
+local function adopt_servers(root)
+  local cfg = config.load(root)
+  if not cfg then
+    return
+  end
+
+  -- Ordered, not keyed by language: `M.languages` has a fixed order and the
+  -- messages below should come out in it.
+  local chosen = {}
+  for _, lang in ipairs(M.languages(cfg, root)) do
+    if not vim.tbl_get(cfg, 'adapters', 'lsp', lang) then
+      local enabled = adapters.detect(lang)
+      if #enabled > 0 then
+        chosen[#chosen + 1] = { lang = lang, servers = enabled }
+      end
+    end
+  end
+
+  if #chosen == 0 then
+    return
+  end
+
+  local written = config.update(root, function(tbl)
+    tbl.adapters = tbl.adapters or {}
+    tbl.adapters.lsp = tbl.adapters.lsp or {}
+    for _, c in ipairs(chosen) do
+      tbl.adapters.lsp[c.lang] = c.servers
+    end
+  end)
+  if not written then
+    return
+  end
+
+  for _, c in ipairs(chosen) do
+    log.info(
+      string.format(
+        'rift: using %s for %s -- already enabled in this Neovim. rift now runs %s in a '
+          .. 'container for this project, not on the host. Recorded in .rift.json.',
+        table.concat(c.servers, ', '),
+        c.lang,
+        #c.servers > 1 and 'them' or 'it'
+      )
+    )
+  end
+end
+
 --- Write the binding, warn about what the developer will hit next, connect.
 --- Takes no `cfg`: both `config.update` and `connect` read the file back,
 --- and by then it names the container this just bound.
@@ -598,6 +657,8 @@ local function adopt(app, root)
   end
 
   log.info(string.format('rift: bound this project to container `%s`', app.name))
+
+  adopt_servers(root)
   M.connect(root)
 end
 
@@ -624,6 +685,8 @@ function M.init(name)
   if not cfg then
     return
   end
+
+  adapters.forget()
 
   if name and name ~= '' then
     adopt_ref(cfg, root, name)

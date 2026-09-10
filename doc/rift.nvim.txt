@@ -116,6 +116,13 @@ auto_connect                                               *rift-auto_connect*
         |rift-rift.json|), which rift offers to add to
         `.git/info/exclude`, and then |:RiftConnect| runs.
 
+        It also settles which language servers this project uses. If you
+        already have one of rift's servers enabled -- `vim.lsp.enable()`,
+        directly or through a plugin -- rift runs that one in a container
+        rather than choosing for you, records it in `.rift.json` and says
+        so. `:RiftInit` is the moment this can be trusted, because you
+        typed it and your config has run.
+
                                                                 *:RiftConnect*
 :RiftConnect
         The everyday verb, and idempotent -- running it twice does nothing
@@ -238,8 +245,18 @@ languages.python.interpreter~
 
 adapters.lsp.<language>~
         The server, or list of servers, to attach for a language --
-        `"ty"`, or `["ty", "ruff"]`. Defaults to `ty` for Python. A
-        language with no entry and no default attaches nothing.
+        `"ty"`, or `["ty", "ruff"]`. This entry always wins.
+
+        Without one, rift attaches the servers for that language you have
+        already enabled in Neovim, and falls back to its own default
+        (`ty` for Python) when you have enabled none of them. That
+        fallback stays dynamic: nothing is written to `.rift.json` unless
+        there was something real to detect, so a project bound today
+        still picks up the servers rift gains later.
+
+        |:RiftInit| records a detection when it finds one. If your LSP
+        config loads lazily and rift looked too early, `:RiftDisconnect`
+        followed by |:RiftConnect| makes it look again.
 
 adapters.lsp.overrides.<server>.settings~
         Merged into the server's `settings` in |vim.lsp.config()|.

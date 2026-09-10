@@ -42,6 +42,102 @@ local function index_of(argv, flag)
 end
 
 describe('rift.adapters.lsp', function()
+  local original_is_enabled
+  --- Which servers this Neovim is pretending to have enabled.
+  local enabled
+
+  before_each(function()
+    enabled = {}
+    original_is_enabled = vim.lsp.is_enabled
+    vim.lsp.is_enabled = function(name)
+      return enabled[name] == true
+    end
+    adapters.forget()
+  end)
+
+  after_each(function()
+    vim.lsp.is_enabled = original_is_enabled
+    adapters.forget()
+  end)
+
+  --- Put a second adapter for python on the runtimepath, so multi-candidate
+  --- behaviour is testable before a real one exists. Returns a teardown.
+  ---@return fun()
+  local function with_extra_adapter(name)
+    local dir = vim.fn.tempname()
+    local mod = dir .. '/lua/rift/adapters/lsp'
+    vim.fn.mkdir(mod, 'p')
+    vim.fn.writefile({
+      'return {',
+      "  name = '" .. name .. "',",
+      "  languages = { 'python' },",
+      "  filetypes = { 'python' },",
+      '  provision = {},',
+      '  requires = {},',
+      '  inject = function()',
+      '    return {}',
+      '  end,',
+      '}',
+    }, mod .. '/' .. name .. '.lua')
+
+    vim.opt.rtp:prepend(dir)
+    return function()
+      vim.opt.rtp:remove(dir)
+      package.loaded['rift.adapters.lsp.' .. name] = nil
+      vim.fn.delete(dir, 'rf')
+    end
+  end
+
+  describe('candidates()', function()
+    it('finds the adapters that serve a language', function()
+      assert.same({ 'ty' }, adapters.candidates('python'))
+    end)
+
+    it('picks up a new adapter file with no registration step', function()
+      local teardown = with_extra_adapter('fakepyright')
+      local found = adapters.candidates('python')
+      teardown()
+
+      assert.same({ 'fakepyright', 'ty' }, found)
+    end)
+
+    it('is empty for a language rift has no adapter for', function()
+      assert.same({}, adapters.candidates('cobol'))
+    end)
+  end)
+
+  describe('detect()', function()
+    it('reports only the candidates this Neovim has enabled', function()
+      local teardown = with_extra_adapter('fakepyright')
+      enabled.fakepyright = true
+
+      local found = adapters.detect('python')
+      teardown()
+
+      assert.same({ 'fakepyright' }, found)
+    end)
+
+    it('reports nothing when the user enabled none of them', function()
+      assert.same({}, adapters.detect('python'))
+    end)
+
+    it('does not count a server enabled after the first look', function()
+      -- rift enables what it attaches, so a second look would read its own
+      -- choice back as the user's.
+      assert.same({}, adapters.detect('python'))
+      enabled.ty = true
+      assert.same({}, adapters.detect('python'))
+    end)
+
+    it('looks again after forget()', function()
+      assert.same({}, adapters.detect('python'))
+      enabled.ty = true
+      adapters.forget()
+
+      assert.same({ 'ty' }, adapters.detect('python'))
+    end)
+  end)
+
   describe('get()', function()
     it('returns the ty adapter', function()
       local adapter, err = adapters.get('ty')
@@ -76,6 +172,26 @@ describe('rift.adapters.lsp', function()
     it('takes a configured list verbatim, so a linter can attach alongside', function()
       local conf = cfg({ adapters = { lsp = { python = { 'ty', 'ruff' } } } })
       assert.same({ 'ty', 'ruff' }, adapters.for_language(conf, 'python'))
+    end)
+
+    it('prefers a server the user already enabled over the default', function()
+      enabled.ty = true
+      local teardown = with_extra_adapter('fakepyright')
+      enabled.fakepyright = true
+      adapters.forget()
+
+      local servers = adapters.for_language(cfg(), 'python')
+      teardown()
+
+      -- both, because a checker and a linter are a normal pair
+      assert.same({ 'fakepyright', 'ty' }, servers)
+    end)
+
+    it('lets .rift.json override what the user enabled', function()
+      enabled.ty = true
+      local conf = cfg({ adapters = { lsp = { python = 'pyright' } } })
+
+      assert.same({ 'pyright' }, adapters.for_language(conf, 'python'))
     end)
 
     it('returns nothing for a language with no default', function()

@@ -37,6 +37,9 @@ describe('rift.session', function()
   local root, cache
   local originals = {}
   local docker_calls, attached, detached, notifications
+  --- Which servers this Neovim is pretending to have enabled, for the
+  --- detection `:RiftInit` does.
+  local enabled
   --- Servers whose client has gone away while rift still believes it owns
   --- them: the user stopped it by hand, or it crashed.
   local stopped
@@ -75,6 +78,7 @@ describe('rift.session', function()
     cache = scratch()
     docker_calls, attached, detached, notifications = {}, {}, {}, {}
     stopped = {}
+    enabled = {}
     ps_output = ''
     resolved_app, resolve_err = app_table(), nil
 
@@ -97,7 +101,12 @@ describe('rift.session', function()
       shutdown_timeout = session.shutdown_timeout,
       connect = session.connect,
       select = vim.ui.select,
+      is_enabled = vim.lsp.is_enabled,
     }
+
+    vim.lsp.is_enabled = function(name)
+      return enabled[name] == true
+    end
 
     stub_docker()
 
@@ -173,6 +182,7 @@ describe('rift.session', function()
     session.shutdown_timeout = originals.shutdown_timeout
     session.connect = originals.connect
     vim.ui.select = originals.select
+    vim.lsp.is_enabled = originals.is_enabled
 
     vim.fn.delete(root, 'rf')
     vim.fn.delete(cache, 'rf')
@@ -583,6 +593,57 @@ describe('rift.session', function()
       assert.equals('myapp-app-1', cfg.name)
       assert.equals('aaa111aaa111', cfg.id)
       assert.equals(IMAGE, cfg.image)
+    end)
+
+    it('records the server this Neovim already had enabled, and says so', function()
+      write_config({ version = 1 })
+      vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
+      enabled.ty = true
+      container.discover = function()
+        return app_table(), nil
+      end
+      session.connect = function()
+        return true
+      end
+
+      session.init()
+
+      assert.same({ 'ty' }, config.load(root).adapters.lsp.python)
+      assert.equals(1, #notified('already enabled in this Neovim'))
+    end)
+
+    it('writes no server block when the user enabled none of them', function()
+      -- The fallback to rift's own default stays dynamic on purpose: pinning
+      -- it here would hide every adapter that lands later.
+      write_config({ version = 1 })
+      vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
+      container.discover = function()
+        return app_table(), nil
+      end
+      session.connect = function()
+        return true
+      end
+
+      session.init()
+
+      assert.is_nil(vim.tbl_get(config.load(root), 'adapters', 'lsp', 'python'))
+      assert.equals(0, #notified('already enabled in this Neovim'))
+    end)
+
+    it('never writes over a server the user chose in .rift.json', function()
+      write_config({ version = 1, adapters = { lsp = { python = 'pyright' } } })
+      vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
+      enabled.ty = true
+      container.discover = function()
+        return app_table(), nil
+      end
+      session.connect = function()
+        return true
+      end
+
+      session.init()
+
+      assert.equals('pyright', config.load(root).adapters.lsp.python)
     end)
 
     it('warns when the container has no bind mount covering the project', function()
