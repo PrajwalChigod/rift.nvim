@@ -37,6 +37,9 @@ describe('rift.session', function()
   local root, cache
   local originals = {}
   local docker_calls, attached, detached, notifications
+  --- Servers whose client has gone away while rift still believes it owns
+  --- them: the user stopped it by hand, or it crashed.
+  local stopped
   local resolved_app, resolve_err
 
   --- Canned `docker ps` output for the reaper and for `disconnect`, keyed by
@@ -71,6 +74,7 @@ describe('rift.session', function()
     root = scratch()
     cache = scratch()
     docker_calls, attached, detached, notifications = {}, {}, {}, {}
+    stopped = {}
     ps_output = ''
     resolved_app, resolve_err = app_table(), nil
 
@@ -82,6 +86,7 @@ describe('rift.session', function()
       attach = lsp.attach,
       detach = lsp.detach,
       attached_servers = lsp.attached_servers,
+      is_running = lsp.is_running,
       remote_setup = remote.setup,
       remote_teardown = remote.teardown,
       envfile = run.envfile,
@@ -123,6 +128,9 @@ describe('rift.session', function()
       end
       return live
     end
+    lsp.is_running = function(server)
+      return vim.tbl_contains(lsp.attached_servers(), server) and not stopped[server]
+    end
 
     remote.setup = function() end
     remote.teardown = function() end
@@ -154,6 +162,7 @@ describe('rift.session', function()
     lsp.attach = originals.attach
     lsp.detach = originals.detach
     lsp.attached_servers = originals.attached_servers
+    lsp.is_running = originals.is_running
     remote.setup = originals.remote_setup
     remote.teardown = originals.remote_teardown
     run.envfile = originals.envfile
@@ -219,6 +228,21 @@ describe('rift.session', function()
 
       assert.same({ 'ty' }, attached)
       assert.same({}, detached)
+    end)
+
+    it('puts back a server whose client went away', function()
+      write_config(bound_config())
+      vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
+      assert.is_true(session.connect(root))
+
+      -- The user stopped it by hand. The binding stands and the container has
+      -- not moved, so the server goes back up and nothing else is touched.
+      stopped.ty = true
+      assert.is_true(session.connect(root))
+
+      assert.same({ 'ty', 'ty' }, attached)
+      assert.same({}, detached)
+      assert.equals(0, #notified('was restarted'))
     end)
 
     it('attaches nothing when no marker file names a language', function()
@@ -488,6 +512,51 @@ describe('rift.session', function()
       exit_and_settle()
 
       assert.same({}, connects)
+    end)
+
+    it('spends the budget on the reconnects it schedules for itself', function()
+      -- Those reconnects go through the real `connect`, which starts a fresh
+      -- budget for a `:RiftConnect` the user typed. Doing that for its own
+      -- reconnect would relaunch a server that fails on every launch for ever.
+      write_config(bound_config())
+      vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
+      session.connect = originals.connect
+      session.disconnect(root)
+      assert.is_true(session.connect(root))
+
+      -- Nothing ever comes up, so every reconnect re-attaches and the count
+      -- of attaches is the count of reconnects, plus the first connect.
+      stopped.ty = true
+      exit_and_settle()
+      exit_and_settle()
+      exit_and_settle()
+      exit_and_settle()
+
+      assert.equals(4, #attached)
+      assert.equals(1, #notified('not restarting it again'))
+    end)
+
+    it('starts a fresh budget when the user connects by hand', function()
+      write_config(bound_config())
+      vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
+      session.connect = originals.connect
+      session.disconnect(root)
+      assert.is_true(session.connect(root))
+
+      stopped.ty = true
+      exit_and_settle()
+      exit_and_settle()
+      exit_and_settle()
+      exit_and_settle()
+      assert.equals(4, #attached)
+
+      -- What the exhaustion message tells the user to do once they have
+      -- fixed it: the server comes back, and so does the budget.
+      assert.is_true(session.connect(root))
+      assert.equals(5, #attached)
+
+      exit_and_settle()
+      assert.equals(6, #attached)
     end)
 
     it('does nothing once disconnected', function()

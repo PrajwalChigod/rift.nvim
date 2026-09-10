@@ -237,6 +237,29 @@ function M.detach(server_name)
   end
 end
 
+--- Whether rift's client for `server_name` is up.
+---
+--- `attached` remembers what rift enabled, not what is running: a client the
+--- user stopped by hand, or one that died with its container, leaves the
+--- entry behind and no client. A client on its way out does not count --
+--- `vim.lsp.start` will not reuse one either, so anybody who needs a server
+--- for a buffer needs a new client, not that one.
+---@param server_name string
+---@return boolean
+function M.is_running(server_name)
+  if not M.attached[server_name] then
+    return false
+  end
+
+  for _, client in ipairs(vim.lsp.get_clients({ name = server_name })) do
+    if not client:is_stopped() then
+      return true
+    end
+  end
+
+  return false
+end
+
 --- Every server rift has attached this session.
 ---@return string[]
 function M.attached_servers()

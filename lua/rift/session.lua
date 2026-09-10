@@ -166,6 +166,29 @@ function M.languages(cfg, root)
   return found
 end
 
+--- Attach every server the enabled languages ask for that is not already
+--- running.
+---
+--- `bind` brings a session up with it, and `connect` puts back whatever has
+--- gone missing under a binding that still stands. A server whose client is
+--- up costs one `get_clients` call: only a missing one pays for the
+--- toolchain probe and the cache stat inside `lsp.attach`.
+---@param cfg table
+---@param app table from `container.inspect`
+---@param root string host project path
+---@return integer attached
+local function ensure_servers(cfg, app, root)
+  local attached = 0
+  for _, lang in ipairs(M.languages(cfg, root)) do
+    for _, server in ipairs(adapters.for_language(cfg, lang)) do
+      if not lsp.is_running(server) and lsp.attach(cfg, app, root, server) then
+        attached = attached + 1
+      end
+    end
+  end
+  return attached
+end
+
 --- Take up a binding: install the out-of-mount shim and attach every server
 --- the enabled languages ask for.
 ---@param cfg table
@@ -178,14 +201,7 @@ function M.bind(cfg, app, root)
 
   remote.setup(cfg, app, root)
 
-  local attached = 0
-  for _, lang in ipairs(M.languages(cfg, root)) do
-    for _, server in ipairs(adapters.for_language(cfg, lang)) do
-      if lsp.attach(cfg, app, root, server) then
-        attached = attached + 1
-      end
-    end
-  end
+  local attached = ensure_servers(cfg, app, root)
 
   log.debug(string.format('rift: bound %s to %s (%d servers)', root, app.name, attached))
   return attached
@@ -277,12 +293,15 @@ function M.reap(cfg, root)
 end
 
 --- The everyday verb. Re-resolve the bound container, notice a restart or a
---- rebuild, attach on the first call of a session, and clear away strays.
+--- rebuild, put back any server that is not running, and clear away strays.
 --- Idempotent: calling it twice in a row does nothing the second time.
 ---@param root string? defaults to the current buffer's project root
+---@param opts { retry: boolean? }? `retry` marks the reconnect
+---       `on_server_exit` schedules; every other caller is the user asking.
 ---@return boolean ok
-function M.connect(root)
+function M.connect(root, opts)
   root = root or config.root()
+  opts = opts or {}
 
   local cfg = config.load(root)
   if not cfg then
@@ -341,9 +360,22 @@ function M.connect(root)
     log.debug(string.format('rift: container `%s` changed since the last connect', app.name))
   end
 
+  -- A `:RiftConnect` the user typed is them saying "try again", which is what
+  -- the message on exhaustion tells them to do. The reconnect rift schedules
+  -- for itself must not clear the budget, or a server that fails on every
+  -- launch would be relaunched for ever.
+  if not opts.retry then
+    retry = new_retry()
+  end
+
   if state then
     state.cfg, state.app = cfg, app
     remote.setup(cfg, app, root)
+    -- The binding stands but a client may not: the user stopped it by hand,
+    -- or it died and `on_server_exit` scheduled this connect. The container
+    -- has not moved, so the session is otherwise good -- put back only what
+    -- is missing.
+    ensure_servers(cfg, app, root)
   else
     M.bind(cfg, app, root)
   end
@@ -494,7 +526,7 @@ function M.on_server_exit(name, code, signal)
   local target = state.root
   reconnect_timer = vim.defer_fn(function()
     reconnect_timer = nil
-    M.connect(target)
+    M.connect(target, { retry = true })
   end, M.reconnect_delay())
 end
 
