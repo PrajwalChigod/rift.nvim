@@ -16,7 +16,8 @@ local run = require('rift.run')
 
 local M = {}
 
-local RIFT_BIN = '/opt/rift'
+--- Where the host cache is mounted inside every tooling container.
+M.RIFT_BIN = '/opt/rift'
 
 --- Platforms rift can deliver binaries for. Keyed by what `docker image
 --- inspect` reports. `arch_name` is the spelling most release assets use.
@@ -157,6 +158,13 @@ function M.extract(archive, dir, strip)
     if strip and strip > 0 then
       argv[#argv + 1] = '--strip-components=' .. strip
     end
+  elseif archive:match('%.tar%.xz$') then
+    -- `-xf`, not `-xJf`: both GNU tar and the bsdtar on macOS detect xz from
+    -- the stream, and GNU tar still needs the `xz` binary either way.
+    argv = { 'tar', '-xf', archive, '-C', dir }
+    if strip and strip > 0 then
+      argv[#argv + 1] = '--strip-components=' .. strip
+    end
   elseif archive:match('%.zip$') then
     argv = { 'unzip', '-q', '-o', archive, '-d', dir }
   else
@@ -267,7 +275,7 @@ function M.ensure(cfg, app, adapter, opts)
     return nil, err
   end
 
-  return RIFT_BIN .. '/' .. desc.bin, nil
+  return M.RIFT_BIN .. '/' .. desc.bin, nil
 end
 
 return M

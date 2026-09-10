@@ -66,9 +66,10 @@ costs almost no disk, and it dies when Neovim closes its stdin.
 
 | Language | Server |
 |---|---|
-| Python | [`ty`](https://github.com/astral-sh/ty) |
+| Python | [`ty`](https://github.com/astral-sh/ty), [`pyright`](https://github.com/microsoft/pyright), [`basedpyright`](https://github.com/detachhead/basedpyright), [`ruff`](https://github.com/astral-sh/ruff) |
 
-More servers are being added. Each is delivered from a host cache and mounted
+`ruff` lints and formats rather than completing, so it attaches alongside a
+type checker rather than instead of one. More servers are being added. Each is delivered from a host cache and mounted
 read-only into the tooling container — nothing is ever installed into your
 image.
 

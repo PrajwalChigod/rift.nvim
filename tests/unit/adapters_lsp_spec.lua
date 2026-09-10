@@ -89,16 +89,43 @@ describe('rift.adapters.lsp', function()
   end
 
   describe('candidates()', function()
+    -- Asserted as properties, not as a census: the list grows with every
+    -- adapter that lands, and these should not need editing when it does.
     it('finds the adapters that serve a language', function()
-      assert.same({ 'ty' }, adapters.candidates('python'))
+      local found = adapters.candidates('python')
+
+      assert.is_true(#found > 0)
+      for _, name in ipairs({ 'ty', 'pyright' }) do
+        assert.is_true(vim.tbl_contains(found, name), name .. ' is not a python candidate')
+      end
+      for _, name in ipairs(found) do
+        local adapter = adapters.get(name)
+        assert.is_truthy(adapter, name .. ' is not loadable')
+        assert.is_true(
+          vim.tbl_contains(adapter.languages, 'python'),
+          name .. ' does not serve python'
+        )
+      end
+    end)
+
+    it('is sorted, so the attach order does not depend on the filesystem', function()
+      local found = adapters.candidates('python')
+      local sorted = vim.deepcopy(found)
+      table.sort(sorted)
+
+      assert.same(sorted, found)
     end)
 
     it('picks up a new adapter file with no registration step', function()
+      local before = adapters.candidates('python')
+      assert.is_false(vim.tbl_contains(before, 'fakepyright'))
+
       local teardown = with_extra_adapter('fakepyright')
       local found = adapters.candidates('python')
       teardown()
 
-      assert.same({ 'fakepyright', 'ty' }, found)
+      assert.is_true(vim.tbl_contains(found, 'fakepyright'), 'the new adapter was not discovered')
+      assert.equals(#before + 1, #found)
     end)
 
     it('is empty for a language rift has no adapter for', function()

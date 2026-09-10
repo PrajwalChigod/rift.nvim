@@ -9,6 +9,7 @@ local adapters = require('rift.adapters.lsp')
 local config = require('rift.config')
 local container = require('rift.container')
 local docker = require('rift.docker')
+local js_bundle = require('rift.provision.js_bundle')
 local languages = require('rift.languages')
 local lsp = require('rift.lsp')
 local provision = require('rift.provision')
@@ -59,12 +60,30 @@ local function check_artifact(app, adapter)
     return
   end
 
-  local host_path = run.bin_mount(app) .. '/' .. bin
+  local bin_dir = run.bin_mount(app)
+  local host_path = bin_dir .. '/' .. bin
   if vim.fn.filereadable(host_path) == 1 then
     health.ok(string.format('%s: %s present for %s', adapter.name, host_path, platform.id))
   else
     health.error(
       string.format('%s: no %s artifact for %s (%s)', adapter.name, bin, platform.id, host_path),
+      { 'run :RiftConnect -- rift downloads it on the next attach' }
+    )
+    return
+  end
+
+  -- A `js_bundle` has two halves and `bin` is only the runtime: a cache with
+  -- `node` in it but no bundle passes the check above and fails at attach.
+  if (adapter.provision or {}).kind ~= 'js_bundle' then
+    return
+  end
+
+  local entry = js_bundle.host_entry(bin_dir, adapter.provision)
+  if vim.fn.filereadable(entry) == 1 then
+    health.ok(string.format('%s: bundle present at %s', adapter.name, entry))
+  else
+    health.error(
+      string.format('%s: node is cached but the bundle is not (%s)', adapter.name, entry),
       { 'run :RiftConnect -- rift downloads it on the next attach' }
     )
   end

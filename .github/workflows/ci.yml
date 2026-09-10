@@ -65,20 +65,18 @@ jobs:
         run: git clone --depth 1 https://github.com/nvim-lua/plenary.nvim "$PLENARY_DIR"
         env:
           PLENARY_DIR: ${{ runner.temp }}/plenary.nvim
-      - name: Read the pinned ty version
-        id: ty
-        run: |
-          version=$(sed -n "s/^local TY_VERSION = '\(.*\)'$/\1/p" \
-            tests/integration/lsp_python_spec.lua)
-          test -n "$version"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-      - name: Restore the ty artifact cache
-        # Keyed on the pinned version so a run never depends on GitHub's
-        # release API, which is rate limited per runner IP.
+      - name: Restore the server artifact cache
+        # Keyed on the files that carry every pinned version -- ty, pyright
+        # and ruff in the specs, Node in the provisioning module -- so a pin
+        # change moves the key on its own. On a warm cache a run touches
+        # neither the npm registry nor GitHub's release API, which is rate
+        # limited per runner IP.
         uses: actions/cache@v4
         with:
           path: ~/.cache/nvim/rift/bin
-          key: rift-ty-${{ steps.ty.outputs.version }}-${{ runner.os }}-${{ runner.arch }}
+          key: >-
+            rift-servers-${{ runner.os }}-${{ runner.arch }}-${{
+            hashFiles('tests/integration/*.lua', 'lua/rift/provision/node.lua') }}
       - name: Start the app container
         run: tests/integration/setup.sh
       - name: Run integration tests

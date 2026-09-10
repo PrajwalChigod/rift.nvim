@@ -485,6 +485,37 @@ describe('rift.lsp.health', function()
       assert.equals(1, #lines('error'))
     end)
 
+    it('is red when a js bundle has its node but not its bundle', function()
+      -- `bin` is only the runtime for a js_bundle. A cache with node in it
+      -- and no bundle would otherwise look complete and fail at attach.
+      assert.is_true(
+        config.save(root, bound_config({ adapters = { lsp = { python = 'pyright' } } }))
+      )
+      local dir = cache .. '/bin/linux-arm64'
+      vim.fn.mkdir(dir, 'p')
+      vim.fn.writefile({ '' }, dir .. '/node')
+
+      lsp_health.check()
+
+      assert.equals(1, #matching('pyright: node is cached but the bundle is not'))
+      assert.equals(1, #lines('error'))
+    end)
+
+    it('is happy when both halves of a js bundle are cached', function()
+      assert.is_true(
+        config.save(root, bound_config({ adapters = { lsp = { python = 'pyright' } } }))
+      )
+      local dir = cache .. '/bin/linux-arm64'
+      vim.fn.mkdir(dir .. '/lib/js/pyright', 'p')
+      vim.fn.writefile({ '' }, dir .. '/node')
+      vim.fn.writefile({ '' }, dir .. '/lib/js/pyright/langserver.index.js')
+
+      lsp_health.check()
+
+      assert.equals(1, #matching('pyright: bundle present at'))
+      assert.same({}, lines('error'))
+    end)
+
     it('is red when the image has no binary the adapter requires', function()
       install_artifact()
       adapters_ty.requires = { { bin = 'go', why = 'gopls resolves dependencies via `go list`' } }
