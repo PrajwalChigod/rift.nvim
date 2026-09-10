@@ -1,0 +1,426 @@
+--- End-to-end suite against a real container: the behaviours no unit test can
+--- reach -- attach, diagnostics resolved from the image, path parity,
+--- out-of-mount navigation, the second hop, the file cache, container
+--- lifetime and restart detection.
+---
+--- Requires `tests/integration/setup.sh` to have run. Skipped unless
+--- `RIFT_INTEGRATION` is set; `make test-integration` sets it.
+---
+--- The tests share one bound session and run in order on purpose: a fresh
+--- `:RiftInit` per test would spend most of the suite's budget starting
+--- containers, and the lifetime and restart tests are about transitions
+--- between states, not about states in isolation.
+local config = require('rift.config')
+
+local CONTAINER = os.getenv('RIFT_IT_CONTAINER') or 'rift-it-app'
+local IMAGE = os.getenv('RIFT_IT_IMAGE') or 'rift-it-img'
+
+--- Pinned so CI neither depends on GitHub's release API on a warm cache nor
+--- breaks when a new ty ships. Bump deliberately.
+local TY_VERSION = '0.0.79'
+
+local TIMEOUT = 30000
+
+local enabled = os.getenv('RIFT_INTEGRATION')
+if not enabled or enabled == '' then
+  describe('rift integration', function()
+    pending('set RIFT_INTEGRATION=1 and run tests/integration/setup.sh first', function() end)
+  end)
+  return
+end
+
+--- Sleep while letting the event loop run. `vim.wait` with a predicate that
+--- blocks (a `vim.system():wait()`, say) deadlocks the loop, so every poll
+--- below calls docker *outside* the predicate and only sleeps inside it.
+---@param ms integer
+local function breathe(ms)
+  vim.wait(ms, function()
+    return false
+  end)
+end
+
+---@param ... string
+---@return string stdout
+---@return integer code
+local function sh(...)
+  local result = vim.system({ ... }, { text = true }):wait()
+  return vim.trim(result.stdout or ''), result.code
+end
+
+--- Poll `fn` until it is true, or fail the test naming what never happened.
+---@param what string
+---@param fn fun(): boolean
+local function wait_for(what, fn)
+  local deadline = vim.uv.now() + TIMEOUT
+  repeat
+    if fn() then
+      return
+    end
+    breathe(200)
+  until vim.uv.now() > deadline
+  error(string.format('timed out after %ds waiting for %s', TIMEOUT / 1000, what), 2)
+end
+
+---@return string
+local function fixture_dir()
+  local this = vim.fn.fnamemodify(debug.getinfo(1, 'S').source:sub(2), ':p')
+  return vim.fs.dirname(this) .. '/fixture'
+end
+
+local FIXTURE = fixture_dir()
+local MAIN = FIXTURE .. '/app/main.py'
+local INIT = FIXTURE .. '/app/__init__.py'
+
+--- Tooling containers rift has running for the fixture project.
+---@return string[]
+local function tooling_containers()
+  local stdout =
+    sh('docker', 'ps', '--filter', 'label=rift.project=' .. FIXTURE, '--format', '{{.Names}}')
+  return vim.split(stdout, '\n', { plain = true, trimempty = true })
+end
+
+---@return string id
+local function app_id()
+  return (sh('docker', 'inspect', '--format', '{{.Id}}', CONTAINER))
+end
+
+---@return table? client
+local function ty_client()
+  return vim.lsp.get_clients({ name = 'ty' })[1]
+end
+
+--- 0-indexed position of `needle` in `buf`, offset `column_offset` into it.
+---@param buf integer
+---@param needle string
+---@param column_offset integer?
+---@return table position
+local function position_of(buf, needle, column_offset)
+  for i, line in ipairs(vim.api.nvim_buf_get_lines(buf, 0, -1, false)) do
+    local col = line:find(needle, 1, true)
+    if col then
+      return { line = i - 1, character = col - 1 + (column_offset or 0) }
+    end
+  end
+  error(string.format('`%s` is not in %s', needle, vim.api.nvim_buf_get_name(buf)), 2)
+end
+
+--- The definition location for a position, over the wire.
+---@param buf integer
+---@param pos table
+---@return table? location
+local function definition(buf, pos)
+  local responses = vim.lsp.buf_request_sync(buf, 'textDocument/definition', {
+    textDocument = { uri = vim.uri_from_bufnr(buf) },
+    position = pos,
+  }, TIMEOUT)
+
+  for _, response in pairs(responses or {}) do
+    local result = response.result
+    if result and not vim.tbl_isempty(result) then
+      return vim.islist(result) and result[1] or result
+    end
+  end
+  return nil
+end
+
+---@param location table
+---@return string
+local function uri_of(location)
+  return location.uri or location.targetUri
+end
+
+--- Jump the way a user does, so the `BufNewFile` shim runs.
+---@param buf integer
+---@param needle string
+---@param column_offset integer?
+---@param what string
+---@return integer buffer
+local function jump_to_definition(buf, needle, column_offset, what)
+  local from = vim.api.nvim_buf_get_name(buf)
+  local pos = position_of(buf, needle, column_offset)
+  vim.api.nvim_set_current_buf(buf)
+  vim.api.nvim_win_set_cursor(0, { pos.line + 1, pos.character })
+  vim.lsp.buf.definition()
+
+  wait_for(what, function()
+    local name = vim.api.nvim_buf_get_name(0)
+    return name ~= from and name:match('site%-packages') ~= nil
+  end)
+  return vim.api.nvim_get_current_buf()
+end
+
+--- Checked once, at load: an assertion inside `before_each` would abort the
+--- file with a traceback instead of saying the one thing that needs saying.
+local app_running =
+  sh('docker', 'ps', '--filter', 'name=^' .. CONTAINER .. '$', '--format', '{{.Names}}')
+if app_running ~= CONTAINER then
+  describe('rift integration', function()
+    it('needs the fixture container', function()
+      error(
+        string.format('`%s` is not running -- run tests/integration/setup.sh first', CONTAINER),
+        0
+      )
+    end)
+  end)
+  return
+end
+
+describe('rift integration (python, ty)', function()
+  local main_buf
+  local prepared = false
+
+  --- Put the project in its pre-`:RiftInit` state: a `.rift.json` carrying
+  --- only the version and the ty pin. It doubles as the root marker -- without
+  --- it `config.root()` would walk up to rift's own checkout, since the
+  --- fixture has no `.git` of its own.
+  local function prepare()
+    if prepared then
+      return
+    end
+    prepared = true
+
+    assert.is_true(
+      config.save(FIXTURE, {
+        version = 1,
+        adapters = { lsp = { overrides = { ty = { version = TY_VERSION } } } },
+      }),
+      'could not write the fixture .rift.json'
+    )
+
+    -- The plenary busted child runs with --noplugin, and filetype detection
+    -- off means no FileType event and so no attach.
+    vim.cmd('filetype on')
+    vim.cmd('runtime plugin/rift.lua')
+
+    vim.cmd('edit ' .. vim.fn.fnameescape(MAIN))
+    main_buf = vim.api.nvim_get_current_buf()
+
+    assert.equals(
+      FIXTURE,
+      config.root(),
+      'the fixture must be its own project root, or rift binds the wrong directory'
+    )
+  end
+
+  --- Attach if nothing is attached: `:RiftInit` the first time, `:RiftConnect`
+  --- afterwards. `connect` puts back any server that is not running under a
+  --- binding that still stands, so a client an earlier test stopped comes
+  --- back without dropping the binding first.
+  local function ensure_attached()
+    prepare()
+    if ty_client() then
+      return
+    end
+
+    if (config.load(FIXTURE).container or {}).name then
+      vim.cmd('RiftConnect')
+    else
+      vim.cmd('RiftInit ' .. CONTAINER)
+    end
+
+    wait_for('the ty client to attach', function()
+      return ty_client() ~= nil
+    end)
+    wait_for('diagnostics to arrive', function()
+      return #vim.diagnostic.get(main_buf) > 0
+    end)
+  end
+
+  before_each(prepare)
+
+  it('binds the container and attaches a client', function()
+    ensure_attached()
+
+    local bound = config.load(FIXTURE).container
+    assert.is_truthy(bound, '.rift.json has no container block')
+    assert.equals(CONTAINER, bound.name)
+    assert.is_truthy(bound.id:match('^%x+$'), 'container id is not a hex id: ' .. bound.id)
+    assert.is_truthy(bound.image:match('^sha256:%x+$'), 'image is not a digest: ' .. bound.image)
+
+    local client = ty_client()
+    assert.is_truthy(client, 'no ty client attached')
+    assert.is_true(
+      vim.lsp.buf_is_attached(main_buf, client.id),
+      'the ty client is not attached to app/main.py'
+    )
+    assert.equals('docker', client.config.cmd[1], 'the client is not running through docker')
+  end)
+
+  it('reports the planted error and resolves the image-only dependency', function()
+    ensure_attached()
+
+    local messages = vim.tbl_map(function(d)
+      return d.message
+    end, vim.diagnostic.get(main_buf))
+
+    local planted = vim.tbl_filter(function(m)
+      return m:match('undefined_name') ~= nil
+    end, messages)
+    assert.equals(1, #planted, 'expected the planted error, got: ' .. vim.inspect(messages))
+
+    -- The point of the whole plugin: `requests` lives only in the image, so an
+    -- unresolved import here would mean the server is not next to it.
+    local unresolved = vim.tbl_filter(function(m)
+      return m:lower():match('unresolved%-import') or m:lower():match('cannot resolve')
+    end, messages)
+    assert.equals(0, #unresolved, 'dependency did not resolve: ' .. vim.inspect(unresolved))
+  end)
+
+  it('returns project definitions at the host path, untranslated', function()
+    ensure_attached()
+
+    local location = definition(main_buf, position_of(main_buf, 'greeting()'))
+    assert.is_truthy(location, 'no definition for greeting()')
+    assert.equals(
+      vim.uri_from_fname(INIT),
+      uri_of(location),
+      'the project URI came back translated; path parity is broken'
+    )
+  end)
+
+  it('opens an out-of-mount dependency file read-only', function()
+    ensure_attached()
+
+    -- +9 puts the cursor on `get` rather than on `requests`, so this resolves
+    -- to where the function is defined instead of the package __init__.
+    local buf = jump_to_definition(main_buf, 'requests.get', 9, 'requests/api.py to open')
+    local name = vim.api.nvim_buf_get_name(buf)
+
+    assert.is_truthy(name:match('/site%-packages/requests/api%.py$'), 'landed on ' .. name)
+    assert.equals(0, vim.fn.filereadable(name), 'that path exists on the host; nothing was fetched')
+    assert.is_true(vim.api.nvim_buf_line_count(buf) > 1, 'the fetched buffer is empty')
+    assert.is_true(vim.bo[buf].readonly, 'the fetched buffer is writable')
+    assert.is_false(vim.bo[buf].modifiable, 'the fetched buffer is modifiable')
+    assert.equals('python', vim.bo[buf].filetype)
+  end)
+
+  it('navigates again from inside a fetched buffer, and caches what it fetched', function()
+    ensure_attached()
+
+    local api = jump_to_definition(main_buf, 'requests.get', 9, 'requests/api.py to open')
+    local sessions = jump_to_definition(api, 'sessions.Session', 9, 'requests/sessions.py to open')
+    local name = vim.api.nvim_buf_get_name(sessions)
+
+    assert.is_truthy(name:match('/site%-packages/requests/sessions%.py$'), 'landed on ' .. name)
+
+    local app = require('rift.session').current().app
+    local cached = require('rift.remote').cache_path(app, name)
+    assert.equals(1, vim.fn.filereadable(cached), 'not cached host-side at ' .. cached)
+
+    vim.api.nvim_set_current_buf(main_buf)
+  end)
+
+  it('takes its tooling container down when the client stops', function()
+    ensure_attached()
+    assert.is_true(#tooling_containers() > 0, 'no tooling container to stop')
+
+    for _, client in ipairs(vim.lsp.get_clients({ name = 'ty' })) do
+      client:stop()
+    end
+
+    wait_for('the tooling containers to exit', function()
+      return #tooling_containers() == 0
+    end)
+  end)
+
+  it('brings a client stopped by hand back on :RiftConnect', function()
+    -- Runs on what the test above left: the client is gone and the binding
+    -- still stands, which is where a user lands after stopping a server.
+    assert.is_nil(ty_client(), 'the previous test left a client attached')
+
+    vim.cmd('RiftConnect')
+
+    wait_for('the ty client to come back', function()
+      return ty_client() ~= nil
+    end)
+    assert.is_true(
+      vim.lsp.buf_is_attached(main_buf, ty_client().id),
+      'the restored client did not attach to the buffer that was already open'
+    )
+    wait_for('diagnostics from the restored client', function()
+      return #vim.diagnostic.get(main_buf) > 0
+    end)
+  end)
+
+  it('treats a restart that keeps the container id as nothing to do', function()
+    ensure_attached()
+    local before = config.load(FIXTURE).container.id
+
+    -- `docker restart` reuses the container, so its id does not move and there
+    -- is nothing for rift to re-bind.
+    sh('docker', 'restart', CONTAINER)
+    vim.cmd('RiftConnect')
+
+    assert.equals(before, config.load(FIXTURE).container.id, 'a restart should not re-bind')
+  end)
+
+  it('re-binds and re-attaches when the container is replaced', function()
+    ensure_attached()
+    local before = config.load(FIXTURE).container.id
+    local old_client = ty_client().id
+
+    sh('docker', 'rm', '-f', CONTAINER)
+    local _, code = sh(
+      'docker',
+      'run',
+      '-d',
+      '--init',
+      '--name',
+      CONTAINER,
+      '-v',
+      FIXTURE .. ':/app',
+      '-w',
+      '/app',
+      IMAGE,
+      'sleep',
+      'infinity'
+    )
+    assert.equals(0, code, 'could not recreate the app container')
+    assert.is_not.equals(before, app_id(), 'the recreated container kept its id')
+
+    vim.cmd('RiftConnect')
+
+    wait_for('the binding to follow the new container', function()
+      return config.load(FIXTURE).container.id ~= before
+    end)
+
+    -- One client, and not the old one: the client rift is shutting down stays
+    -- in the list for a moment and would satisfy a bare "is anything attached"
+    -- check while proving nothing.
+    wait_for('the old client to go and a new one to take over', function()
+      local clients = vim.lsp.get_clients({ name = 'ty' })
+      return #clients == 1 and clients[1].id ~= old_client
+    end)
+
+    assert.is_true(
+      vim.lsp.buf_is_attached(main_buf, ty_client().id),
+      'the new client did not attach to the buffer that was already open'
+    )
+
+    -- Neovim drops a client's diagnostics when it stops, so with only the new
+    -- client left, whatever is on the buffer was published from the new
+    -- container. (Namespace filtering is not usable here: ty answers pull
+    -- diagnostics, whose namespace is not the client's push one.)
+    wait_for('diagnostics from the new container', function()
+      return #vim.diagnostic.get(main_buf) > 0
+    end)
+  end)
+
+  it('never writes into the app container', function()
+    ensure_attached()
+
+    local diff = sh('docker', 'diff', CONTAINER)
+    assert.is_nil(diff:match('/opt/rift'), 'rift wrote into the container: ' .. diff)
+    assert.is_nil(diff:match('/tmp/%.rift'), 'rift wrote into the container: ' .. diff)
+  end)
+
+  after_each(function()
+    -- Leave no fetched dependency buffers behind: they are filetype python and
+    -- would take part in the next test's attach.
+    for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+      if vim.api.nvim_buf_get_name(buf):match('site%-packages') then
+        pcall(vim.api.nvim_buf_delete, buf, { force = true })
+      end
+    end
+  end)
+end)
