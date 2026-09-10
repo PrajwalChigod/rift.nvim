@@ -52,6 +52,46 @@ jobs:
             exit 1
           fi
 
+  integration:
+    runs-on: ubuntu-latest
+    needs: lint
+    steps:
+      - uses: actions/checkout@v4
+      - uses: rhysd/action-setup-vim@v1
+        with:
+          neovim: true
+          version: stable
+      - name: Clone plenary.nvim
+        run: git clone --depth 1 https://github.com/nvim-lua/plenary.nvim "$PLENARY_DIR"
+        env:
+          PLENARY_DIR: ${{ runner.temp }}/plenary.nvim
+      - name: Read the pinned ty version
+        id: ty
+        run: |
+          version=$(sed -n "s/^local TY_VERSION = '\(.*\)'$/\1/p" \
+            tests/integration/lsp_python_spec.lua)
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Restore the ty artifact cache
+        # Keyed on the pinned version so a run never depends on GitHub's
+        # release API, which is rate limited per runner IP.
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/nvim/rift/bin
+          key: rift-ty-${{ steps.ty.outputs.version }}-${{ runner.os }}-${{ runner.arch }}
+      - name: Start the app container
+        run: tests/integration/setup.sh
+      - name: Run integration tests
+        run: make test-integration
+        env:
+          PLENARY_DIR: ${{ runner.temp }}/plenary.nvim
+      - name: Remove the fixture containers
+        if: always()
+        run: |
+          docker rm -f rift-it-app || true
+          strays=$(docker ps -aq --filter label=rift.project) || true
+          test -z "$strays" || docker rm -f $strays
+
   docs:
     runs-on: ubuntu-latest
     steps:
