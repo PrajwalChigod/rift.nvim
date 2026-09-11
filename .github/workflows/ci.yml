@@ -55,6 +55,7 @@ jobs:
   integration:
     runs-on: ubuntu-latest
     needs: lint
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: rhysd/action-setup-vim@v1
@@ -65,24 +66,38 @@ jobs:
         run: git clone --depth 1 https://github.com/nvim-lua/plenary.nvim "$PLENARY_DIR"
         env:
           PLENARY_DIR: ${{ runner.temp }}/plenary.nvim
-      - name: Restore the server artifact cache
+      - name: Compute the server artifact cache key
         # Keyed on the files that carry every pinned version -- ty, pyright
         # and ruff in the specs, Node in the provisioning module -- so a pin
         # change moves the key on its own. On a warm cache a run touches
         # neither the npm registry nor GitHub's release API, which is rate
-        # limited per runner IP.
-        uses: actions/cache@v4
+        # limited per runner IP. Defined once here because restore and save
+        # are separate steps and a key that drifts between them never hits.
+        run: >-
+          echo "SERVER_CACHE_KEY=rift-servers-${{ runner.os }}-${{ runner.arch }}-${{
+          hashFiles('tests/integration/*.lua', 'lua/rift/provision/node.lua') }}"
+          >> "$GITHUB_ENV"
+      - name: Restore the server artifact cache
+        id: server-cache
+        uses: actions/cache/restore@v4
         with:
           path: ~/.cache/nvim/rift/bin
-          key: >-
-            rift-servers-${{ runner.os }}-${{ runner.arch }}-${{
-            hashFiles('tests/integration/*.lua', 'lua/rift/provision/node.lua') }}
+          key: ${{ env.SERVER_CACHE_KEY }}
       - name: Start the app container
         run: tests/integration/setup.sh
       - name: Run integration tests
         run: make test-integration
         env:
           PLENARY_DIR: ${{ runner.temp }}/plenary.nvim
+      - name: Save the server artifact cache
+        # `actions/cache` skips its own save step when the job fails, so a
+        # cold-cache run that times out can never warm the cache it needed.
+        # Saving explicitly on `always()` breaks that loop.
+        if: always() && steps.server-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/nvim/rift/bin
+          key: ${{ env.SERVER_CACHE_KEY }}
       - name: Remove the fixture containers
         if: always()
         run: |

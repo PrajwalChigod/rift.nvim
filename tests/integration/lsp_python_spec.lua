@@ -71,11 +71,21 @@ local FIXTURE = fixture_dir()
 local MAIN = FIXTURE .. '/app/main.py'
 local INIT = FIXTURE .. '/app/__init__.py'
 
---- Tooling containers rift has running for the fixture project.
+--- Tooling containers rift has running for the fixture project *in this
+--- Neovim*. Scoped by session, not just by project: a container left behind
+--- by another run would otherwise make "they all exited" unprovable here.
 ---@return string[]
 local function tooling_containers()
-  local stdout =
-    sh('docker', 'ps', '--filter', 'label=rift.project=' .. FIXTURE, '--format', '{{.Names}}')
+  local stdout = sh(
+    'docker',
+    'ps',
+    '--filter',
+    'label=rift.project=' .. FIXTURE,
+    '--filter',
+    'label=rift.session=' .. vim.fn.getpid(),
+    '--format',
+    '{{.Names}}'
+  )
   return vim.split(stdout, '\n', { plain = true, trimempty = true })
 end
 
