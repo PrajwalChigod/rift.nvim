@@ -6,6 +6,7 @@
 --- `root_dir`, `filetypes` and `settings`; the user's `on_attach`, keymaps
 --- and capabilities keep working because `vim.lsp.config` merges.
 local adapters = require('rift.adapters.lsp')
+local container = require('rift.container')
 local docker = require('rift.docker')
 local languages = require('rift.languages')
 local log = require('rift.log')
@@ -126,6 +127,131 @@ local function on_exit(server_name)
   end
 end
 
+--- Preflight results for this session, keyed `<image id>\0<bin>`.
+---
+--- Keyed on the image rather than the container because that is what the
+--- answer depends on: a restart changes the container id and nothing else,
+--- and a rebuild changes the image, which retires the entry on its own. Two
+--- servers requiring the same `go` share one probe.
+local probed = {}
+
+--- Drop the memoised preflight results, so the next attach probes again.
+--- `:RiftInit` and `:RiftDisconnect` call it alongside `adapters.forget()`:
+--- both are the developer saying "work this out again".
+function M.forget()
+  probed = {}
+end
+
+--- Other compose services the developer could bind instead.
+---
+--- rift does not claim one of them *would* work -- proving that means
+--- probing every image, and the developer already knows which of their
+--- services is the build stage. Naming the alternatives is the useful half.
+---@param cfg table
+---@param app table
+---@param root string
+---@return string[] names
+local function sibling_services(cfg, app, root)
+  if not app.compose then
+    return {}
+  end
+
+  local services = container.services(cfg, root)
+  local others = {}
+  for _, svc in ipairs(services or {}) do
+    if type(svc.Service) == 'string' and svc.Service ~= app.compose.service then
+      others[#others + 1] = svc.Service
+    end
+  end
+
+  table.sort(others)
+  return others
+end
+
+--- The message for a `requires` entry the image does not satisfy.
+---@param server_name string
+---@param app table
+---@param entry { bin: string, why: string }
+---@param reason string `missing` or `not-executable`
+---@param siblings string[]
+---@return string
+local function requires_message(server_name, app, entry, reason, siblings)
+  local lines = {
+    string.format(
+      'rift: cannot attach %s for container `%s`',
+      server_name,
+      app.name ~= '' and app.name or app.id:sub(1, 12)
+    ),
+  }
+
+  if reason == 'not-executable' then
+    lines[#lines + 1] = string.format(
+      '  `%s` is present in image %s but is not executable.',
+      entry.bin,
+      app.image_ref or app.image
+    )
+  else
+    lines[#lines + 1] = string.format(
+      '  `%s` was not found in image %s. %s.',
+      entry.bin,
+      app.image_ref or app.image,
+      entry.why
+    )
+    lines[#lines + 1] = '  This looks like a runtime-only build stage.'
+  end
+
+  if #siblings > 0 then
+    lines[#lines + 1] =
+      string.format('  Other services in this compose project: %s', table.concat(siblings, ', '))
+    lines[#lines + 1] =
+      string.format('  Bind the one that has the toolchain instead:  :RiftInit %s', siblings[1])
+  end
+
+  return table.concat(lines, '\n')
+end
+
+--- Check everything `adapter.requires` says the image must already contain.
+---
+--- Docker answers before anything in the image runs -- 127 for an entrypoint
+--- that does not exist, 126 for one that is not executable -- so this needs
+--- no shell and works against a distroless image. Any other outcome,
+--- including a probe rift could not run at all, is treated as satisfied: a
+--- broken daemon is not evidence that a toolchain is missing, and failing
+--- the attach for it would turn one problem into two.
+---@param cfg table
+---@param app table
+---@param root string
+---@param adapter rift.lsp.Adapter
+---@return boolean ok
+---@return string? err
+local function preflight(cfg, app, root, adapter)
+  for _, entry in ipairs(adapter.requires or {}) do
+    local key = app.image .. '\0' .. entry.bin
+    local cached = probed[key]
+
+    if cached == nil then
+      local _, perr = languages.probe(cfg, app, root, entry.bin, { 'version' })
+      cached = { reason = (perr == 'missing' or perr == 'not-executable') and perr or nil }
+      probed[key] = cached
+      log.debug(
+        string.format(
+          'rift: preflight `%s` in %s: %s',
+          entry.bin,
+          app.image,
+          cached.reason or 'present'
+        )
+      )
+    end
+
+    if cached.reason then
+      return false,
+        requires_message(adapter.name, app, entry, cached.reason, sibling_services(cfg, app, root))
+    end
+  end
+
+  return true, nil
+end
+
 --- Attach `server_name` against the bound app container.
 ---@param cfg table from `config.load`
 ---@param app table from `container.inspect`
@@ -145,20 +271,31 @@ function M.attach(cfg, app, root, server_name)
     return false
   end
 
-  local resolved, lerr = languages.resolve(cfg, app, root, lang)
-  if not resolved then
-    log.error(lerr)
-    return false
-  end
-
+  -- Platform first: it is a pure lookup, and an unsupported one makes every
+  -- container below pointless.
   local bin_mount, merr = provision.bin_mount(app)
   if not bin_mount then
     log.error(merr)
     return false
   end
 
+  -- Before the language probe and well before provisioning: a gopls build
+  -- takes minutes, and there is no reason to spend them for an image that
+  -- cannot run gopls anyway.
+  local ok, rerr = preflight(cfg, app, root, adapter)
+  if not ok then
+    log.error(rerr)
+    return false
+  end
+
+  local resolved, lerr = languages.resolve(cfg, app, root, lang)
+  if not resolved then
+    log.error(lerr)
+    return false
+  end
+
   -- Cache hit on every attach but the first; a download otherwise.
-  local server_bin, perr = provision.ensure(cfg, app, adapter)
+  local server_bin, perr = provision.ensure(cfg, app, adapter, { root = root })
   if not server_bin then
     log.error(perr)
     return false

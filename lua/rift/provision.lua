@@ -226,6 +226,7 @@ end
 ---@field descriptor table `adapter.provision`
 ---@field platform rift.Platform
 ---@field bin_dir string host dir mounted at `/opt/rift`
+---@field root string host project path, for labelling a builder container
 ---@field version string `"latest"` or a pinned tag
 ---@field downloads string transient dir
 
@@ -237,7 +238,7 @@ end
 ---@param cfg table
 ---@param app table
 ---@param adapter rift.lsp.Adapter
----@param opts { version: string? }?
+---@param opts { version: string?, root: string? }?
 ---@return string? server_bin
 ---@return string? err
 function M.ensure(cfg, app, adapter, opts)
@@ -266,6 +267,10 @@ function M.ensure(cfg, app, adapter, opts)
     descriptor = desc,
     platform = platform,
     bin_dir = run.bin_mount(app),
+    -- Only `go_install` uses it, to label the container it starts for the
+    -- project that asked for the build. Falls back to the cache dir so a
+    -- kind that needs it is never handed nil.
+    root = opts.root or run.cache_dir(),
     version = version,
     downloads = run.cache_dir() .. '/downloads',
   }

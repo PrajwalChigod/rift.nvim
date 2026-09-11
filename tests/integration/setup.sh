@@ -8,6 +8,11 @@ fixture="$here/fixture"
 image="${RIFT_IT_IMAGE:-rift-it-img}"
 container="${RIFT_IT_CONTAINER:-rift-it-app}"
 
+go_image="${RIFT_IT_GO_IMAGE:-rift-it-go-img}"
+go_container="${RIFT_IT_GO_CONTAINER:-rift-it-go-app}"
+go_runtime_image="${RIFT_IT_GO_RUNTIME_IMAGE:-rift-it-go-runtime-img}"
+go_runtime_container="${RIFT_IT_GO_RUNTIME_CONTAINER:-rift-it-go-runtime}"
+
 docker build -q -t "$image" -f "$here/Dockerfile" "$here" >/dev/null
 docker rm -f "$container" >/dev/null 2>&1 || true
 
@@ -21,3 +26,19 @@ docker run -d --init --name "$container" \
   "$image" sleep infinity >/dev/null
 
 echo "$container is up (image $image)"
+
+# The Go pair: a dev image with the toolchain and the module cache, and a
+# runtime-only image with neither. The second exists to be refused.
+docker build -q -t "$go_image" -f "$here/Dockerfile.go" "$here/gofixture" >/dev/null
+docker build -q -t "$go_runtime_image" -f "$here/Dockerfile.go-runtime" "$here/gofixture" >/dev/null
+docker rm -f "$go_container" "$go_runtime_container" >/dev/null 2>&1 || true
+
+docker run -d --init --name "$go_container" \
+  -v "$here/gofixture:/src" -w /src \
+  "$go_image" sleep infinity >/dev/null
+
+docker run -d --init --name "$go_runtime_container" \
+  --entrypoint sleep "$go_runtime_image" infinity >/dev/null
+
+echo "$go_container is up (image $go_image)"
+echo "$go_runtime_container is up (image $go_runtime_image)"

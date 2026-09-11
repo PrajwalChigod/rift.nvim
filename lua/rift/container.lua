@@ -174,6 +174,21 @@ local function compose_ps(cfg, root)
   return decoded, nil
 end
 
+--- The compose services for this project, as `docker compose ps --all`
+--- reports them.
+---
+--- Exported for the `requires` preflight: when a server cannot attach
+--- because the image lacks a toolchain, the other services in the same
+--- compose project are the candidates worth naming, and it is the developer
+--- who knows which of them is their build stage.
+---@param cfg table
+---@param root string host project path
+---@return table[]? services
+---@return string? err
+function M.services(cfg, root)
+  return compose_ps(cfg, root)
+end
+
 ---@param services table[]
 ---@param service_name string
 ---@return table?

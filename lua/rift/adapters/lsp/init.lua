@@ -11,6 +11,7 @@ local M = {}
 --- A list because a language may attach several (a checker plus a linter).
 local DEFAULTS = {
   python = { 'ty' },
+  go = { 'gopls' },
 }
 
 --- What this Neovim had enabled the first time each language was asked

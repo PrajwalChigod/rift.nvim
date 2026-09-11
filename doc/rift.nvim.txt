@@ -249,7 +249,8 @@ adapters.lsp.<language>~
 
         Without one, rift attaches the servers for that language you have
         already enabled in Neovim, and falls back to its own default
-        (`ty` for Python) when you have enabled none of them. That
+        (`ty` for Python, `gopls` for Go) when you have enabled none of
+        them. That
         fallback stays dynamic: nothing is written to `.rift.json` unless
         there was something real to detect, so a project bound today
         still picks up the servers rift gains later.
@@ -262,8 +263,13 @@ adapters.lsp.overrides.<server>.settings~
         Merged into the server's `settings` in |vim.lsp.config()|.
 
 adapters.lsp.overrides.<server>.version~
-        Pin the server release rift downloads, e.g. `"0.0.79"`. Without
-        it rift takes the latest release and caches that answer for a day.
+        Pin the server version rift installs, e.g. `"0.0.79"` for `ty` or
+        `"v0.23.0"` for `gopls`. Without it rift takes the latest release
+        and caches that answer for a day.
+
+        Spell it the way the server's own source does: a GitHub release
+        tag for `ty` and `ruff`, an npm version for `pyright`, a Go
+        module version (leading `v`) for `gopls`.
 
 run.extra_args~
         Extra flags spliced into every `docker run` rift builds, just
@@ -446,10 +452,30 @@ belonging to another Neovim that is still running are never touched.
 
 My image is distroless / has no shell.~
 
-That works. rift runs the server with `--entrypoint`, straight from the
-read-only `/opt/rift` mount, as a static binary. Nothing needs `sh`,
-`uname`, `chmod` or `cat` inside your image, and rift never writes into
-it.
+That works for the server itself. rift runs it with `--entrypoint`,
+straight from the read-only `/opt/rift` mount, as a static binary.
+Nothing needs `sh`, `uname`, `chmod` or `cat` inside your image, and rift
+never writes into it.
+
+What a distroless image cannot do is satisfy a server that shells out to
+the language's own build tools. `gopls` runs `go list`, so it needs the
+Go toolchain in the image; `ty`, `ruff` and `pyright` need nothing. See
+the next entry.
+
+rift refuses to attach gopls.~
+
+`gopls` resolves dependencies by running `go list`, so the Go toolchain
+has to be in the image rift is cloning. The usual cause is binding the
+final stage of a multi-stage build, which carries the compiled binary and
+no toolchain at all.
+
+rift checks before it attaches -- and before it spends a minute building
+gopls -- rather than attaching a server that would report every import in
+the project as unresolvable. When the container comes from Compose, the
+message names the other services you could bind instead: >
+
+    :RiftInit builder
+<
 
 A dependency I installed in the running container is not resolved.~
 

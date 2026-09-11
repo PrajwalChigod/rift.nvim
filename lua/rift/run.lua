@@ -160,6 +160,89 @@ function M.envfile(_cfg, app, extra)
   return path
 end
 
+--- Build the argv for a one-shot **builder** container: an arbitrary image,
+--- run to produce an artifact for the host cache.
+---
+--- The second shape of container rift starts, and the reason it is here
+--- rather than in `provision/`: the rule is that no module outside this one
+--- assembles `docker run` flags, and a builder is still a `docker run`.
+---
+--- It is deliberately *not* a clone of the app container. It runs a
+--- different image, and inheriting the app's environment would be actively
+--- wrong -- a `GOFLAGS=-mod=vendor` meant for the app would break a build of
+--- a server that has nothing to do with it. So env goes on argv here
+--- (`-e K=V`) rather than through an env file: these are rift's own build
+--- variables, and nothing secret passes through them.
+---
+--- `--platform` is what makes the artifact match the *app image's*
+--- architecture rather than the host's, so a `linux/amd64` image on an
+--- M-series Mac gets an amd64 binary. Cross-compiling with `GOOS`/`GOARCH`
+--- instead would be faster, but `go install` refuses to write a
+--- cross-compiled binary to `GOBIN`, so the builder has to be the target
+--- platform itself.
+---
+--- Labelled like a tooling container so the stray reaper finds it if Neovim
+--- dies mid-build.
+---@param cfg table from `config.load`
+---@param spec table
+---  `image`, `entrypoint`, `project` and `name` are required; `platform`,
+---  `args` (string[]), `env` (table<string, string>) and `mounts`
+---  (`{ source, destination, readonly? }[]`) are optional.
+---@return string[] argv
+function M.builder_argv(cfg, spec)
+  for _, key in ipairs({ 'image', 'entrypoint', 'project', 'name' }) do
+    if spec[key] == nil or spec[key] == '' then
+      error('rift.run: builder spec.' .. key .. ' is required')
+    end
+  end
+
+  local argv = { cfg.docker.bin }
+  vim.list_extend(argv, cfg.docker.args or {})
+  vim.list_extend(argv, {
+    'run',
+    '--rm',
+    '--init',
+    '--name',
+    spec.name,
+    '--label',
+    'rift.project=' .. spec.project,
+    '--label',
+    'rift.session=' .. vim.fn.getpid(),
+  })
+
+  if spec.platform and spec.platform ~= '' then
+    vim.list_extend(argv, { '--platform', spec.platform })
+  end
+
+  -- The artifact must be owned by the user running Neovim: a root-owned
+  -- file in the cache is one the next step cannot chmod or replace.
+  local uid = vim.uv.getuid and vim.uv.getuid()
+  local gid = vim.uv.getgid and vim.uv.getgid()
+  if uid and gid then
+    vim.list_extend(argv, { '--user', string.format('%d:%d', uid, gid) })
+  end
+
+  local keys = vim.tbl_keys(spec.env or {})
+  table.sort(keys)
+  for _, key in ipairs(keys) do
+    vim.list_extend(argv, { '-e', key .. '=' .. tostring(spec.env[key]) })
+  end
+
+  for _, mount in ipairs(spec.mounts or {}) do
+    local bind = mount.source .. ':' .. mount.destination
+    if mount.readonly then
+      bind = bind .. ':ro'
+    end
+    vim.list_extend(argv, { '-v', bind })
+  end
+
+  vim.list_extend(argv, { '--entrypoint', spec.entrypoint })
+  argv[#argv + 1] = spec.image
+  vim.list_extend(argv, spec.args or {})
+
+  return argv
+end
+
 ---@param spec table
 local function validate(spec)
   for _, key in ipairs({ 'app', 'project', 'entrypoint', 'name', 'bin_mount' }) do

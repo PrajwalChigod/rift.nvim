@@ -1,0 +1,17 @@
+# The other half of the acceptance case: the classic multi-stage shape, whose
+# final image carries a compiled binary and no toolchain at all.
+#
+# gopls declares `go` in its `requires`, so rift must refuse to attach here
+# and say why, rather than attach a server that would report every import in
+# the project as unresolvable.
+FROM golang:1.25 AS build
+WORKDIR /build
+# A trivial program on purpose. This stage exists only to produce a binary
+# for the final image; the project's own `main.go` has a planted error and
+# would not compile.
+RUN printf 'package main\nfunc main() {}\n' > main.go \
+ && go mod init example.com/runtime \
+ && CGO_ENABLED=0 go build -o /app .
+
+FROM alpine:3.22
+COPY --from=build /app /app

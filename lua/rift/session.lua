@@ -458,6 +458,7 @@ function M.disconnect(root, opts)
 
   remote.teardown()
   adapters.forget()
+  lsp.forget()
   state = nil
   retry = new_retry()
 
@@ -687,6 +688,7 @@ function M.init(name)
   end
 
   adapters.forget()
+  lsp.forget()
 
   if name and name ~= '' then
     adopt_ref(cfg, root, name)

@@ -67,11 +67,18 @@ costs almost no disk, and it dies when Neovim closes its stdin.
 | Language | Server |
 |---|---|
 | Python | [`ty`](https://github.com/astral-sh/ty), [`pyright`](https://github.com/microsoft/pyright), [`basedpyright`](https://github.com/detachhead/basedpyright), [`ruff`](https://github.com/astral-sh/ruff) |
+| Go | [`gopls`](https://github.com/golang/tools/tree/master/gopls) |
 
 `ruff` lints and formats rather than completing, so it attaches alongside a
 type checker rather than instead of one. More servers are being added. Each is delivered from a host cache and mounted
 read-only into the tooling container — nothing is ever installed into your
 image.
+
+`gopls` is the first server that needs something from your image: it resolves
+dependencies by shelling out to `go list`, so the image must carry the Go
+toolchain. rift checks before attaching, and if you have bound the
+runtime-only stage of a multi-stage build it says so and names the other
+compose services you could bind instead.
 
 ## Compared with devcontainers
 
