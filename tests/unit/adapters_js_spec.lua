@@ -81,9 +81,9 @@ describe('rift.adapters.lsp javascript', function()
   end)
 
   describe('registration', function()
-    it('offers all three servers for javascript', function()
+    it('offers both servers for javascript', function()
       local candidates = adapters.candidates('javascript')
-      for _, name in ipairs({ 'tsc', 'vtsls', 'biome' }) do
+      for _, name in ipairs({ 'tsc', 'vtsls' }) do
         assert.is_true(vim.tbl_contains(candidates, name), name .. ' is not registered')
       end
     end)
@@ -142,22 +142,6 @@ describe('rift.adapters.lsp javascript', function()
       local params = { processId = 4242 }
       conf.before_init(params)
       assert.equals(vim.NIL, params.processId)
-    end)
-  end)
-
-  describe('biome', function()
-    it('runs lsp-proxy from the mount root', function()
-      local conf = inject('biome', '/opt/rift/biome')
-      assert.equals('lsp-proxy', conf.cmd[#conf.cmd])
-    end)
-
-    it('asks for the musl asset in the npm spelling of the arch', function()
-      local desc = assert(adapters.get('biome')).provision
-      assert.equals(
-        'biome-linux-arm64-musl',
-        desc.asset({ arch_npm = 'arm64', arch_name = 'aarch64' })
-      )
-      assert.equals('biome-linux-x64-musl', desc.asset({ arch_npm = 'x64', arch_name = 'x86_64' }))
     end)
   end)
 

@@ -237,6 +237,65 @@ describe('rift.languages.javascript', function()
       assert.equals('web_node_modules', javascript.node_modules(app, '/Users/me/web').volume)
     end)
 
+    it('finds a node_modules bind-mounted from elsewhere on the host', function()
+      -- `- ./nm-cache:/src/node_modules`. The host path is right there in
+      -- the mount table, so it needs no configuration from the developer.
+      local app = vim.tbl_extend('force', APP, {
+        mounts = {
+          { type = 'bind', source = '/Users/me/web', destination = '/src' },
+          { type = 'bind', source = '/Users/me/nm-cache', destination = '/src/node_modules' },
+        },
+      })
+
+      local nm = javascript.node_modules(app, '/Users/me/web')
+
+      assert.equals('/Users/me/nm-cache', nm.source)
+      assert.is_nil(nm.volume)
+    end)
+
+    it('mirrors the app read-only rather than granting itself more', function()
+      local app = vim.tbl_extend('force', APP, {
+        mounts = {
+          {
+            type = 'volume',
+            name = 'nm',
+            destination = '/app/node_modules',
+            rw = false,
+          },
+        },
+      })
+
+      assert.is_true(javascript.node_modules(app, '/Users/me/web').readonly)
+    end)
+
+    it('does not claim a parent node_modules when the project is a subdirectory', function()
+      -- A monorepo whose volume holds the *repo root* `node_modules`, with
+      -- rift rooted at one package. Mounting it at the package path would
+      -- put the wrong tree there and shadow a real per-package one.
+      local app = vim.tbl_extend('force', APP, {
+        workdir = '/src',
+        mounts = {
+          { type = 'bind', source = '/Users/me/repo', destination = '/src' },
+          { type = 'volume', name = 'nm', destination = '/src/node_modules' },
+        },
+      })
+
+      local nm = javascript.node_modules(app, '/Users/me/repo/packages/web')
+
+      assert.is_nil(nm.volume, 'claimed the repo-root node_modules for a package')
+    end)
+
+    it('still trusts the workdir when nothing bind-mounts the project', function()
+      -- The one case the mount table cannot answer: source baked into the
+      -- image, so the workdir is the only statement of where the project is.
+      local app = vim.tbl_extend('force', APP, {
+        workdir = '/src',
+        mounts = { { type = 'volume', name = 'nm', destination = '/src/node_modules' } },
+      })
+
+      assert.equals('nm', javascript.node_modules(app, '/Users/me/web').volume)
+    end)
+
     it('ignores a node_modules volume belonging to somewhere else', function()
       local app = vim.tbl_extend('force', APP, {
         mounts = {
@@ -291,8 +350,8 @@ describe('rift.languages.javascript', function()
       assert.same({ 'vtsls' }, servers)
     end)
 
-    it('never picks biome on its own: a linter is opted into', function()
-      assert.is_false(vim.tbl_contains(servers_for('7.0.2'), 'biome'))
+    it('picks exactly one checker, never a list', function()
+      assert.equals(1, #servers_for('7.0.2'))
     end)
 
     it('is overridden by an explicit .rift.json entry', function()
@@ -301,10 +360,10 @@ describe('rift.languages.javascript', function()
       adapters.forget()
 
       local c = cfg()
-      c.adapters = { lsp = { javascript = { 'vtsls', 'biome' } } }
+      c.adapters = { lsp = { javascript = { 'vtsls', 'tsc' } } }
 
       assert.same(
-        { 'vtsls', 'biome' },
+        { 'vtsls', 'tsc' },
         adapters.for_language(c, 'javascript', { app = APP, root = root })
       )
     end)
