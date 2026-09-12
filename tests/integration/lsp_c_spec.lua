@@ -161,7 +161,10 @@ describe('rift integration (c, clangd)', function()
     for _, file in ipairs({ 'main.c', 'util.c' }) do
       entries[#entries + 1] = {
         directory = FIXTURE,
-        command = 'cc -std=c11 -c ' .. file,
+        -- The `-D` is what makes this database detectable: `main.c` refuses
+        -- to compile without it, so a clangd that fell back to inferred flags
+        -- reports that refusal and the assertion below catches it.
+        command = 'cc -std=c11 -DRIFT_FROM_COMPILE_COMMANDS -c ' .. file,
         file = FIXTURE .. '/' .. file,
       }
     end
@@ -232,7 +235,7 @@ describe('rift integration (c, clangd)', function()
     assert.is_true(#builtins > 0, 'the bundled headers did not come with the binary')
   end)
 
-  it('reports the planted error, having read the compilation database', function()
+  it('takes its flags from the compilation database, and reports the planted error', function()
     ensure_attached()
 
     wait_for('diagnostics to arrive', function()
@@ -243,6 +246,19 @@ describe('rift integration (c, clangd)', function()
     local messages = vim.tbl_map(function(d)
       return d.message
     end, vim.diagnostic.get(main_buf))
+
+    -- The database was actually used. The planted error alone does not show
+    -- this: measured 2026-09-12, clangd reports it from inferred flags with
+    -- no database at all. What it cannot infer is the `-D`, so without the
+    -- database the `#error` guard in main.c fires and lands here.
+    local fallback = vim.tbl_filter(function(m)
+      return m:match('compile_commands%.json') ~= nil
+    end, messages)
+    assert.equals(
+      0,
+      #fallback,
+      'clangd did not take its flags from compile_commands.json: ' .. vim.inspect(fallback)
+    )
 
     local planted = vim.tbl_filter(function(m)
       return m:match('[Ii]ncompatible pointer to integer conversion') ~= nil

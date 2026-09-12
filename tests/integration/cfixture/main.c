@@ -4,6 +4,15 @@
 
 #include "util.h"
 
+/* Defined only by the `-D` in compile_commands.json, never by clangd's
+   fallback flags. Without it the suite cannot tell whether clangd read the
+   database: the planted error below is reported either way, because inferred
+   flags are enough to type-check this file. Measured 2026-09-12 against
+   clangd 22.1.6. */
+#ifndef RIFT_FROM_COMPILE_COMMANDS
+#error "rift: clangd did not take its flags from compile_commands.json"
+#endif
+
 int main(void) {
   /* `riftdep.h` exists only in the image, never on the host: resolving it is
      what proves clangd is reading the container, and `gd` onto it is what
