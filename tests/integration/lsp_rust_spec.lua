@@ -1,0 +1,284 @@
+--- End-to-end for rust-analyzer: a `.gz` release asset delivered to the host
+--- cache, a crate graph resolved through the image's own cargo, `gd` into a
+--- registry source that exists nowhere on the host, and the build directory
+--- staying out of the developer's project.
+---
+--- Requires `tests/integration/setup.sh` to have run. Skipped unless
+--- `RIFT_INTEGRATION` is set; `make test-integration` sets it.
+local config = require('rift.config')
+
+local CONTAINER = os.getenv('RIFT_IT_RUST_CONTAINER') or 'rift-it-rust-app'
+
+--- rust-analyzer downloads in one shot, but then loads the crate graph with
+--- `cargo metadata` and compiles the dependency for flycheck, all of it cold
+--- on a fresh build directory.
+local TIMEOUT = 600000
+
+local enabled = os.getenv('RIFT_INTEGRATION')
+if not enabled or enabled == '' then
+  describe('rift integration (rust)', function()
+    pending('set RIFT_INTEGRATION=1 and run tests/integration/setup.sh first', function() end)
+  end)
+  return
+end
+
+---@param ms integer
+local function breathe(ms)
+  vim.wait(ms, function()
+    return false
+  end)
+end
+
+---@param ... string
+---@return string stdout
+---@return integer code
+local function sh(...)
+  local result = vim.system({ ... }, { text = true }):wait()
+  return vim.trim(result.stdout or ''), result.code
+end
+
+---@param what string
+---@param fn fun(): boolean
+local function wait_for(what, fn)
+  local deadline = vim.uv.now() + TIMEOUT
+  repeat
+    if fn() then
+      return
+    end
+    breathe(500)
+  until vim.uv.now() > deadline
+  error(string.format('timed out after %ds waiting for %s', TIMEOUT / 1000, what), 2)
+end
+
+---@return string
+local function fixture_dir()
+  local this = vim.fn.fnamemodify(debug.getinfo(1, 'S').source:sub(2), ':p')
+  return vim.fs.dirname(this) .. '/rustfixture'
+end
+
+local FIXTURE = fixture_dir()
+local MAIN = FIXTURE .. '/src/main.rs'
+
+--- Scoped by session as well as project, so a container left behind by
+--- another run cannot decide this suite's assertions.
+---@return string[] names
+local function tooling_containers()
+  local stdout = sh(
+    'docker',
+    'ps',
+    '--filter',
+    'label=rift.project=' .. FIXTURE,
+    '--filter',
+    'label=rift.session=' .. vim.fn.getpid(),
+    '--format',
+    '{{.Names}}'
+  )
+  return vim.split(stdout, '\n', { plain = true, trimempty = true })
+end
+
+---@return table? client
+local function server()
+  return vim.lsp.get_clients({ name = 'rust_analyzer' })[1]
+end
+
+local running =
+  sh('docker', 'ps', '--filter', 'name=^' .. CONTAINER .. '$', '--format', '{{.Names}}')
+if running ~= CONTAINER then
+  describe('rift integration (rust)', function()
+    it('needs the fixture container', function()
+      error(
+        string.format('`%s` is not running -- run tests/integration/setup.sh first', CONTAINER),
+        0
+      )
+    end)
+  end)
+  return
+end
+
+describe('rift integration (rust, rust-analyzer)', function()
+  local main_buf
+  local prepared = false
+
+  --- The pre-`:RiftInit` state: an otherwise empty `.rift.json`, which
+  --- doubles as the root marker since the fixture has no `.git` of its own
+  --- and would otherwise resolve to rift's checkout.
+  local function prepare()
+    if prepared then
+      return
+    end
+    prepared = true
+
+    assert.is_true(config.save(FIXTURE, { version = 1 }), 'could not write the fixture .rift.json')
+
+    vim.cmd('filetype on')
+    vim.cmd('runtime plugin/rift.lua')
+
+    vim.cmd('edit ' .. vim.fn.fnameescape(MAIN))
+    main_buf = vim.api.nvim_get_current_buf()
+
+    assert.equals('rust', vim.bo[main_buf].filetype)
+    assert.equals(FIXTURE, config.root(), 'the fixture must be its own project root')
+  end
+
+  local function ensure_attached()
+    prepare()
+    if server() then
+      return
+    end
+
+    if (config.load(FIXTURE).container or {}).name then
+      vim.cmd('RiftConnect')
+    else
+      vim.cmd('RiftInit ' .. CONTAINER)
+    end
+
+    wait_for('the rust_analyzer client to attach', function()
+      return server() ~= nil
+    end)
+  end
+
+  before_each(prepare)
+
+  it('downloads the gzipped release into the host cache and attaches it', function()
+    ensure_attached()
+
+    local c = server()
+    assert.is_truthy(c, 'rust_analyzer did not attach')
+    assert.is_true(vim.lsp.buf_is_attached(main_buf, c.id), 'rust_analyzer is not on the buffer')
+    assert.equals('docker', c.config.cmd[1], 'rust_analyzer is not running through docker')
+    assert.is_true(
+      vim.tbl_contains(c.config.cmd, '/opt/rift/rust-analyzer'),
+      'rust_analyzer is not entered from the read-only mount'
+    )
+
+    -- The asset is a bare `.gz`, not a tarball: what proves the delivery
+    -- kind unpacked it correctly is an executable file at the mount path the
+    -- argv actually points at.
+    local bin_mount
+    for _, a in ipairs(c.config.cmd) do
+      bin_mount = a:match('^(.*):/opt/rift:ro$') or bin_mount
+    end
+    assert.is_truthy(bin_mount, 'no /opt/rift mount in the argv')
+    assert.equals(
+      1,
+      vim.fn.executable(bin_mount .. '/rust-analyzer'),
+      'rust-analyzer is not executable in the host cache at ' .. tostring(bin_mount)
+    )
+  end)
+
+  it("builds into rift's cache, never into the project", function()
+    ensure_attached()
+
+    local suffix = ':' .. require('rift.languages.rust').TARGET_DIR
+    local target
+    for _, a in ipairs(server().config.cmd) do
+      if vim.endswith(a, suffix) then
+        target = a:sub(1, #a - #suffix)
+      end
+    end
+    assert.is_truthy(target, 'no build directory mounted into the tooling container')
+    assert.is_nil(target:match('^' .. vim.pesc(FIXTURE)), 'the build directory is in the project')
+
+    -- rust-analyzer runs `cargo check` for diagnostics and `cargo metadata`
+    -- for the crate graph; both write. Wait until something has landed, then
+    -- assert it landed in rift's cache and not beside the source.
+    wait_for('cargo to write into the build directory', function()
+      return #vim.fn.glob(target .. '/*', false, true) > 0
+    end)
+    assert.equals(
+      0,
+      vim.fn.isdirectory(FIXTURE .. '/target'),
+      'rust-analyzer built into the project'
+    )
+  end)
+
+  it('reports the planted error and resolves the image-only dependency', function()
+    ensure_attached()
+
+    -- Nudge flycheck: rust-analyzer's own inference reports the mismatch, and
+    -- a save makes `cargo check` report it too, so whichever arrives first
+    -- satisfies this.
+    vim.api.nvim_buf_call(main_buf, function()
+      vim.cmd('silent write!')
+    end)
+
+    wait_for('diagnostics to arrive', function()
+      return #vim.diagnostic.get(main_buf) > 0
+    end)
+    breathe(3000)
+
+    local messages = vim.tbl_map(function(d)
+      return d.message
+    end, vim.diagnostic.get(main_buf))
+
+    local planted = vim.tbl_filter(function(m)
+      return m:match('u32') ~= nil and m:lower():match('mismatch') ~= nil
+    end, messages)
+    assert.is_true(#planted > 0, 'expected the planted type error, got: ' .. vim.inspect(messages))
+
+    -- `itoa` is in the image's cargo registry and nowhere on the host: an
+    -- unresolved import means the server is not running next to it.
+    local unresolved = vim.tbl_filter(function(m)
+      return m:match('unresolved') or m:match("can't find crate")
+    end, messages)
+    assert.equals(0, #unresolved, 'the dependency did not resolve: ' .. vim.inspect(unresolved))
+  end)
+
+  it('opens a registry source read-only through the shim', function()
+    ensure_attached()
+
+    local position
+    for i, line in ipairs(vim.api.nvim_buf_get_lines(main_buf, 0, -1, false)) do
+      local col = line:find('Buffer::new()', 1, true)
+      if col then
+        position = { line = i - 1, character = col + 1 }
+        break
+      end
+    end
+    assert.is_truthy(position, '`Buffer::new()` is not in the fixture')
+
+    local location
+    wait_for('a definition for itoa::Buffer', function()
+      local responses = vim.lsp.buf_request_sync(main_buf, 'textDocument/definition', {
+        textDocument = { uri = vim.uri_from_bufnr(main_buf) },
+        position = position,
+      }, 20000)
+      for _, response in pairs(responses or {}) do
+        local result = response.result
+        if result and not vim.tbl_isempty(result) then
+          location = vim.islist(result) and result[1] or result
+          return true
+        end
+      end
+      return false
+    end)
+
+    local uri = location.uri or location.targetUri
+    -- The registry lives in the image's layers, so the URI is a container
+    -- path with no host counterpart -- exactly the out-of-mount case.
+    assert.is_truthy(uri:match('/registry/src/'), 'expected a registry URI, got ' .. uri)
+
+    vim.lsp.util.show_document(location, 'utf-8', { focus = true })
+    local dep = vim.api.nvim_get_current_buf()
+
+    assert.equals(vim.uri_to_fname(uri), vim.api.nvim_buf_get_name(dep))
+    assert.is_true(vim.bo[dep].readonly, 'the fetched buffer is writable')
+    assert.is_false(vim.bo[dep].modifiable, 'the fetched buffer is modifiable')
+    assert.is_true(vim.api.nvim_buf_line_count(dep) > 1, 'the fetched buffer is empty')
+    assert.equals('rust', vim.bo[dep].filetype)
+
+    vim.api.nvim_set_current_buf(main_buf)
+  end)
+
+  it('takes the tooling container down when the client stops', function()
+    ensure_attached()
+
+    for _, c in ipairs(vim.lsp.get_clients({ name = 'rust_analyzer' })) do
+      c:stop()
+    end
+
+    wait_for('the tooling container to exit', function()
+      return #tooling_containers() == 0
+    end)
+  end)
+end)

@@ -1,0 +1,21 @@
+# A Rust dev image: the toolchain plus a populated cargo registry, and no
+# source of its own.
+#
+# The dependency is fetched **and built** on purpose. `cargo fetch` alone
+# leaves only the compressed `.crate` in `registry/cache/`; it is the build
+# that unpacks it into `registry/src/`, which is where rust-analyzer resolves
+# `itoa` from and where `gd` lands. The host has only `Cargo.lock` --
+# checksums, not code -- so an import that resolves proves the server is
+# reading the registry inside the image.
+FROM rust:1-slim
+
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+
+# A stub main, not the fixture's: the real one carries a planted type error
+# that would fail the image build. Everything worth keeping lands in
+# $CARGO_HOME, which the bind mount over /src does not shadow.
+RUN mkdir src \
+  && echo 'fn main() {}' > src/main.rs \
+  && cargo check --locked \
+  && rm -rf src target

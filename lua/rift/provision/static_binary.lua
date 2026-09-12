@@ -6,6 +6,10 @@
 --- `x86_64`), or a function of the platform for projects that spell it
 --- differently (`gopls` uses `arm64`/`amd64`).
 ---
+--- The asset may be a tarball (`.tar.gz`, `.tar.xz`, `.tgz`), a `.zip`, a
+--- bare gzipped executable (`.gz`), or the raw binary itself; each lands at
+--- the same place.
+---
 --- Prefer musl-static assets: they run identically on Alpine, Debian and
 --- `scratch`, so libc never has to be detected.
 local log = require('rift.log')
@@ -91,7 +95,12 @@ function M.ensure(ctx)
   vim.fn.mkdir(dir, 'p')
 
   local found
-  if archive:match('%.tar%.gz$') or archive:match('%.tgz$') or archive:match('%.zip$') then
+  if
+    archive:match('%.tar%.gz$')
+    or archive:match('%.tar%.xz$')
+    or archive:match('%.tgz$')
+    or archive:match('%.zip$')
+  then
     local xok, xerr = provision.extract(archive, dir, desc.strip)
     if not xok then
       vim.fn.delete(archive)
@@ -99,6 +108,18 @@ function M.ensure(ctx)
       return nil, 'rift: ' .. xerr
     end
     found = provision.find_file(dir, desc.bin, 2)
+  elseif archive:match('%.gz$') then
+    -- A bare gzipped executable rather than a tarball -- how rust-analyzer
+    -- publishes its server. There is exactly one file in it and it is the
+    -- binary, so it lands under the name the adapter asked for instead of
+    -- the asset's long triple-suffixed one.
+    found = dir .. '/' .. desc.bin
+    local gok, gerr = provision.gunzip(archive, found)
+    if not gok then
+      vim.fn.delete(archive)
+      log.error('rift: ' .. gerr)
+      return nil, 'rift: ' .. gerr
+    end
   else
     found = dir .. '/' .. desc.bin
     vim.uv.fs_rename(archive, found)

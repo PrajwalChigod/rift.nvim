@@ -249,8 +249,8 @@ adapters.lsp.<language>~
 
         Without one, rift attaches the servers for that language you have
         already enabled in Neovim, and falls back to its own default
-        (`ty` for Python, `gopls` for Go) when you have enabled none of
-        them. JavaScript and TypeScript are decided differently -- see
+        (`ty` for Python, `gopls` for Go, `rust_analyzer` for Rust) when
+        you have enabled none of them. JavaScript and TypeScript are decided differently -- see
         |rift-typescript| below. That
         fallback stays dynamic: nothing is written to `.rift.json` unless
         there was something real to detect, so a project bound today
@@ -269,8 +269,9 @@ adapters.lsp.overrides.<server>.version~
         and caches that answer for a day.
 
         Spell it the way the server's own source does: a GitHub release
-        tag for `ty` and `ruff`, an npm version for `pyright`, a Go
-        module version (leading `v`) for `gopls`.
+        tag for `ty` and `ruff`, a dated one (`"2026-09-07"`) for
+        `rust_analyzer`, an npm version for `pyright`, a Go module
+        version (leading `v`) for `gopls`.
 
         For `tsc` this is rarely what you want: rift already installs the
         exact TypeScript your project depends on. A pin here overrides
@@ -303,6 +304,31 @@ JavaScript and TypeScript~
         bind mount, rift mounts that volume a second time at your
         project's own path, so the server resolves imports where it
         looks for them. Nothing about your Compose file changes.
+
+                                                              *rift-rust*
+Rust~
+        `rust_analyzer` needs `cargo` in the image: it loads the crate
+        graph with `cargo metadata` and produces diagnostics by running
+        `cargo check`. rift preflights that and refuses to attach when
+        the image has no toolchain, the same way it does for `gopls`.
+
+        Because those runs *build*, rift gives cargo a build directory of
+        its own under `stdpath('cache')/rift/target/`, keyed by project
+        and image platform, and mounts it into the tooling container as
+        `CARGO_TARGET_DIR`. Nothing is written to your project's
+        `target/`, so a `cargo build` on the host and the server in the
+        container never overwrite each other's artifacts. The cache
+        outlives both the tooling container and a `docker compose down
+        -v`, so the cold check is paid once.
+
+        If your app container's environment already sets
+        `CARGO_TARGET_DIR`, rift leaves it alone and mounts nothing: you
+        have already said where your builds go.
+
+        One platform gap: the project publishes a musl build of the
+        server for x86_64 only. On arm64 rift installs the glibc build,
+        which cannot run in a musl image, so an arm64 Alpine image is the
+        one combination rift cannot serve.
 
 run.extra_args~
         Extra flags spliced into every `docker run` rift builds, just
@@ -432,7 +458,8 @@ run". Later phases add `rift.dap` and `rift.neotest` beside them.
     `<bin>` present in the image
             What the adapter declared it needs from the image, checked
             with a throwaway container. `gopls` needs the Go toolchain
-            because it shells out to `go list`; `ty` needs nothing. A
+            because it shells out to `go list`, and `rust_analyzer` needs
+            `cargo` for `cargo metadata`; `ty` needs nothing. A
             failure usually means you bound a runtime-only build stage,
             and the fix is to bind the build or dev service instead:
             `:RiftInit <service>`.
@@ -491,9 +518,10 @@ Nothing needs `sh`, `uname`, `chmod` or `cat` inside your image, and rift
 never writes into it.
 
 What a distroless image cannot do is satisfy a server that shells out to
-the language's own build tools. `gopls` runs `go list`, so it needs the
-Go toolchain in the image; `ty`, `ruff` and `pyright` need nothing. See
-the next entry.
+the language's own build tools. `gopls` runs `go list` and
+`rust_analyzer` runs `cargo metadata`, so each needs its toolchain in the
+image; `ty`, `ruff`, `pyright` and `tsc` need nothing. See the next
+entry.
 
 rift refuses to attach gopls.~
 

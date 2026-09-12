@@ -1,0 +1,10 @@
+[package]
+name = "riftfixture"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# One tiny crate with no dependencies of its own. It is fetched into the
+# image's cargo registry and never onto the host, so an import that resolves
+# proves rust-analyzer is reading the registry inside the image.
+itoa = "1"

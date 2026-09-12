@@ -304,6 +304,36 @@ describe('rift.provision', function()
       assert.is_truthy(err:find('did not contain a `ty` binary', 1, true))
     end)
 
+    it('delivers a bare gzipped executable under the name the adapter asked for', function()
+      -- rust-analyzer publishes its server this way: one compressed file,
+      -- no tarball around it, named for the target triple rather than the
+      -- binary.
+      local plain = fixtures .. '/rust-analyzer-aarch64-unknown-linux-gnu'
+      vim.fn.writefile({ '#!/bin/sh', 'echo ra' }, plain)
+      assert.equals(0, original_system({ 'gzip', '-f', plain }):wait().code)
+      stub_network({ tag = '2026-09-07', archive = plain .. '.gz' })
+
+      local bin, err = provision.ensure(cfg(), APP, {
+        name = 'rust_analyzer',
+        provision = {
+          kind = 'static_binary',
+          repo = 'rust-lang/rust-analyzer',
+          asset = 'rust-analyzer-%s-unknown-linux-gnu.gz',
+          bin = 'rust-analyzer',
+        },
+      })
+
+      assert.is_nil(err)
+      assert.equals('/opt/rift/rust-analyzer', bin)
+
+      local link = cache .. '/bin/linux-arm64/rust-analyzer'
+      assert.equals('versions/rust_analyzer/2026-09-07/rust-analyzer', vim.uv.fs_readlink(link))
+      assert.same({ '#!/bin/sh', 'echo ra' }, vim.fn.readfile(link))
+      assert.equals(1, vim.fn.executable(link))
+      -- The staged `.gz` must not survive beside the binary it produced.
+      assert.same({}, vim.fn.glob(cache .. '/bin/linux-arm64/versions/**/*.gz', false, true))
+    end)
+
     it('refuses an unknown kind and an adapter without provision', function()
       local bin, err = provision.ensure(cfg(), APP, {
         name = 'x',

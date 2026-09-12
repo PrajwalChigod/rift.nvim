@@ -13,6 +13,9 @@ go_container="${RIFT_IT_GO_CONTAINER:-rift-it-go-app}"
 go_runtime_image="${RIFT_IT_GO_RUNTIME_IMAGE:-rift-it-go-runtime-img}"
 go_runtime_container="${RIFT_IT_GO_RUNTIME_CONTAINER:-rift-it-go-runtime}"
 
+rust_image="${RIFT_IT_RUST_IMAGE:-rift-it-rust-img}"
+rust_container="${RIFT_IT_RUST_CONTAINER:-rift-it-rust-app}"
+
 js_image="${RIFT_IT_JS_IMAGE:-rift-it-js-img}"
 js_container="${RIFT_IT_JS_CONTAINER:-rift-it-js-app}"
 js_volume="${RIFT_IT_JS_VOLUME:-rift-it-js-node-modules}"
@@ -46,6 +49,19 @@ docker run -d --init --name "$go_runtime_container" \
 
 echo "$go_container is up (image $go_image)"
 echo "$go_runtime_container is up (image $go_runtime_image)"
+
+# The Rust service. Same shape as the Go dev container: the dependency lives
+# in the image's cargo registry and nowhere on the host, and the project is
+# mounted at a destination of its own so the tooling container has to mount it
+# a second time at the host path.
+docker build -q -t "$rust_image" -f "$here/Dockerfile.rust" "$here/rustfixture" >/dev/null
+docker rm -f "$rust_container" >/dev/null 2>&1 || true
+
+docker run -d --init --name "$rust_container" \
+  -v "$here/rustfixture:/src" -w /src \
+  "$rust_image" sleep infinity >/dev/null
+
+echo "$rust_container is up (image $rust_image)"
 
 # The JavaScript service, with `node_modules` on a **named volume** -- the
 # shape the whole JS suite exists to test. Docker populates an empty named

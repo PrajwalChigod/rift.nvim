@@ -18,6 +18,7 @@ local DEFAULTS = {
   python = { 'ty' },
   go = { 'gopls' },
   javascript = { 'vtsls' },
+  rust = { 'rust_analyzer' },
 }
 
 --- What this Neovim had enabled the first time each language was asked

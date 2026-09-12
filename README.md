@@ -69,6 +69,7 @@ costs almost no disk, and it dies when Neovim closes its stdin.
 | Python | [`ty`](https://github.com/astral-sh/ty), [`pyright`](https://github.com/microsoft/pyright), [`basedpyright`](https://github.com/detachhead/basedpyright), [`ruff`](https://github.com/astral-sh/ruff) |
 | Go | [`gopls`](https://github.com/golang/tools/tree/master/gopls) |
 | JavaScript / TypeScript | [`tsc`](https://www.typescriptlang.org/), [`vtsls`](https://github.com/yioneko/vtsls) |
+| Rust | [`rust-analyzer`](https://github.com/rust-lang/rust-analyzer) |
 
 `ruff` lints and formats rather than completing, so it attaches alongside a
 type checker rather than instead of one. More servers are being added. Each is delivered from a host cache and mounted
@@ -79,7 +80,14 @@ image.
 dependencies by shelling out to `go list`, so the image must carry the Go
 toolchain. rift checks before attaching, and if you have bound the
 runtime-only stage of a multi-stage build it says so and names the other
-compose services you could bind instead.
+compose services you could bind instead. `rust-analyzer` is checked the same
+way, for `cargo`.
+
+Rust also *writes*: `rust-analyzer` diagnoses by running `cargo check`. rift
+points it at a build directory in its own host cache rather than your
+project's `target/`, so a `cargo build` on the host and the server in the
+container never clobber each other's artifacts — and the cache survives a
+`docker compose down -v`, so the cold check is paid once.
 
 For JavaScript and TypeScript, rift picks the server from **the TypeScript
 your project depends on**, because with TypeScript 7 the server *is* the

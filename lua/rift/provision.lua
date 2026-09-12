@@ -181,6 +181,44 @@ function M.extract(archive, dir, strip)
   return true, nil
 end
 
+--- Decompress a plain `.gz` -- one compressed file, not a tarball -- to
+--- `dest`.
+---
+--- `gzip -d` derives its output name from its input and writes it beside it,
+--- and there is no shell here to redirect a stream, so the input is staged
+--- at `<dest>.gz` and the suffix is what gets dropped. rust-analyzer
+--- publishes its server this way.
+---@param archive string
+---@param dest string
+---@return boolean ok
+---@return string? err
+function M.gunzip(archive, dest)
+  vim.fn.mkdir(vim.fs.dirname(dest), 'p')
+  local staged = dest .. '.gz'
+  vim.fn.delete(dest)
+  vim.fn.delete(staged)
+
+  -- Same cache tree in the normal case, so a rename; a copy only if the
+  -- downloads dir turns out to be on another filesystem.
+  if not vim.uv.fs_rename(archive, staged) then
+    if not vim.uv.fs_copyfile(archive, staged) then
+      return false, 'could not stage ' .. archive .. ' for decompression'
+    end
+    vim.fn.delete(archive)
+  end
+
+  local _, code, stderr = M.exec({ 'gzip', '-d', '-f', staged })
+  if code ~= 0 then
+    vim.fn.delete(staged)
+    return false, string.format('decompressing %s failed: %s', archive, vim.trim(stderr))
+  end
+
+  if not vim.uv.fs_stat(dest) then
+    return false, 'gzip produced no ' .. dest
+  end
+  return true, nil
+end
+
 --- Find a regular file called `name` at most `depth` levels under `dir`.
 --- Release tarballs put the binary either at the top or in one
 --- `<name>-<platform>/` directory; deeper than that is a different asset.

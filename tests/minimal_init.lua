@@ -1,9 +1,19 @@
 -- Plenary bootstrap for headless test runs.
+--
+-- The runtimepath is replaced rather than appended to. `-u <file>` skips the
+-- user's `init.lua` but still leaves `~/.config/nvim` on the runtimepath and
+-- still sources its `plugin/` scripts, so a developer whose own config
+-- enables a server rift also manages ends up with two clients for it -- and
+-- the integration suite then asserts against whichever attached first. CI
+-- has no user config and would never show it. Start from `$VIMRUNTIME` and
+-- add only what the tests need.
 local plenary_dir = os.getenv('PLENARY_DIR')
   or vim.fn.expand('~/.local/share/nvim/lazy/plenary.nvim')
 local repo_root = vim.fn.getcwd()
 
-vim.opt.rtp:append(plenary_dir)
-vim.opt.rtp:append(repo_root)
+vim.opt.runtimepath = vim.env.VIMRUNTIME
+vim.opt.runtimepath:append(plenary_dir)
+vim.opt.runtimepath:append(repo_root)
+vim.opt.packpath = vim.env.VIMRUNTIME
 
 vim.cmd('runtime plugin/plenary.vim')
