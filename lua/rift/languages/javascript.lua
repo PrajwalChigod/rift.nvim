@@ -1,0 +1,246 @@
+--- JavaScript/TypeScript toolchain introspection.
+---
+--- This module carries a decision the other languages do not have to make.
+--- For Python and Go, rift picks the server and the project's toolchain is
+--- just context. For TypeScript the server **is** the compiler: `tsc --lsp`
+--- is TypeScript 7 itself. Running 7.0 against a project pinned to 5.6 would
+--- report diagnostics the project's own CI disagrees with, which is worse
+--- than attaching nothing. So the project's declared TypeScript decides both
+--- which server attaches and which version of it -- see `M.default_servers`.
+local languages = require('rift.languages')
+local log = require('rift.log')
+local path = require('rift.path')
+
+local M = {}
+
+M.name = 'javascript'
+
+--- The version the project depends on, read through the project's own
+--- resolution rules rather than by reading a lockfile: `require.resolve`
+--- answers with what would actually load, including a hoisted or pnpm-linked
+--- copy that no lockfile position would reveal.
+local PROBE = 'console.log(require("typescript/package.json").version)'
+
+--- Lockfiles, for messages only.
+local LOCKFILES = {
+  { file = 'pnpm-lock.yaml', name = 'pnpm' },
+  { file = 'yarn.lock', name = 'yarn' },
+  { file = 'bun.lockb', name = 'bun' },
+  { file = 'bun.lock', name = 'bun' },
+  { file = 'package-lock.json', name = 'npm' },
+}
+
+--- Major version of a `1.2.3` / `1.2.3-beta.1` string.
+---@param version string?
+---@return integer?
+function M.major(version)
+  if type(version) ~= 'string' then
+    return nil
+  end
+  local major = version:match('^%s*v?(%d+)%.')
+  return major and tonumber(major) or nil
+end
+
+---@param root string
+---@return string? name
+local function package_manager(root)
+  for _, lock in ipairs(LOCKFILES) do
+    if vim.fn.filereadable(root .. '/' .. lock.file) == 1 then
+      return lock.name
+    end
+  end
+  return nil
+end
+
+--- Where the project's `node_modules` actually is, from both sides.
+---
+--- Path parity mounts the project at its host path, but `node_modules` is
+--- very often a **named volume** instead of part of the bind mount -- it is
+--- the standard trick for keeping a Linux `node_modules` out of the host's.
+--- `--volumes-from` brings that volume into the tooling container at the
+--- *app's* path (`/app/node_modules`), which is not where a server rooted at
+--- the host path looks. The adapter mounts the same volume a second time at
+--- the host-path location; this is what tells it to.
+---@param app table from `container.inspect`
+---@param root string host project path
+---@return { host: boolean, volume: string?, source: string?,
+---           destination: string?, readonly: boolean? }
+function M.node_modules(app, root)
+  local info = { host = vim.fn.isdirectory(root .. '/node_modules') == 1 }
+  local map = path.new(app.mounts)
+
+  -- Whether any bind mount covers the project. It decides whether the
+  -- container's working directory is a trustworthy stand-in for the project
+  -- root: when the project *is* bind-mounted, the mount table answers
+  -- precisely and the workdir must not be allowed to override it.
+  local project_bound = map:to_container(root) ~= nil
+
+  for _, mount in ipairs(app.mounts or {}) do
+    local dest = mount.destination or ''
+    -- A named volume is referenced by name; a bind by its host path. Both
+    -- are things `docker run -v` accepts, and a `node_modules` bind-mounted
+    -- from elsewhere on the host needs the same second mount a volume does.
+    local source = (mount.type == 'volume' and mount.name)
+      or (mount.type == 'bind' and mount.source)
+      or nil
+
+    if source and vim.fs.basename(dest) == 'node_modules' then
+      -- Only the project's own. A path that merely ends in `node_modules`
+      -- may belong to a sibling service, so require that its parent is where
+      -- this project lives. The workdir is the fallback for the one case the
+      -- mount table cannot answer: a project with no bind mount at all,
+      -- where the source is baked into the image.
+      local parent = vim.fs.dirname(dest)
+      local belongs = map:to_host(parent) == root
+        or (not project_bound and parent == (app.workdir or ''))
+
+      if belongs then
+        info.volume = mount.type == 'volume' and mount.name or nil
+        info.source = mount.type == 'bind' and mount.source or nil
+        info.destination = dest
+        -- Mirror the app's access, never exceed it. Left unset rather than
+        -- false when read-write, so the mount table stays minimal.
+        info.readonly = mount.rw == false or nil
+      end
+    end
+  end
+
+  return info
+end
+
+--- The mounts a server needs on top of the runtime clone, as `run.argv`
+--- takes them. Computed here rather than in each adapter so the probe below
+--- and the servers see exactly the same `node_modules`.
+---@param nm table from `M.node_modules`
+---@param root string
+---@return table[]
+local function extra_mounts(nm, root)
+  if not (nm.volume or nm.source) then
+    return {}
+  end
+  return {
+    {
+      volume = nm.volume,
+      source = nm.source,
+      dst = root .. '/node_modules',
+      readonly = nm.readonly,
+    },
+  }
+end
+
+---@param cfg table
+---@param app table from `container.inspect`
+---@param root string host project path
+---@return table resolved partial: `env` and `info`
+function M.resolve(cfg, app, root)
+  local nm = M.node_modules(app, root)
+  local info = {
+    node_modules = nm,
+    -- Adapters pass this straight to `run.argv`.
+    extra_mounts = extra_mounts(nm, root),
+    package_manager = package_manager(root),
+    -- Host-side, and cheap: it decides what to do when there is no installed
+    -- TypeScript at all -- a TS project without one is a broken install, a
+    -- JS project without one is simply a JS project.
+    tsconfig = vim.fn.filereadable(root .. '/tsconfig.json') == 1,
+  }
+
+  -- The version the *container* sees, never the host's: with `node_modules`
+  -- on a volume there may be no host copy at all, and with one there is no
+  -- guarantee it was installed for Linux.
+  --
+  -- The probe needs the same extra mount the server will get, or it asks
+  -- about dependencies from a working directory where they are not: a
+  -- tooling container puts the project at its host path, and a volume
+  -- `node_modules` arrives at the *app's* path instead.
+  local stdout, err = languages.probe(
+    cfg,
+    app,
+    root,
+    'node',
+    { '-e', PROBE },
+    { extra_mounts = info.extra_mounts }
+  )
+
+  -- Whether `node` is in the image at all, which is a different fact from
+  -- whether it found a TypeScript. Docker answers 127/126 before anything in
+  -- the image runs, so this is the image's answer, not the project's -- and
+  -- the two lead to different servers. See `M.default_servers`.
+  info.node = not (err == 'missing' or err == 'not-executable')
+
+  if stdout then
+    info.typescript = vim.trim(stdout):match('^%d+%.%d+%.%S*')
+  end
+  if not info.typescript then
+    log.debug('rift: typescript probe found nothing: ' .. tostring(err or stdout))
+  end
+
+  return { env = {}, workdir = root, info = info }
+end
+
+--- Which servers to attach when `.rift.json` does not say and the developer
+--- has enabled none. This is the version rule.
+---
+--- Only ever a checker. A linter is something a project opts into alongside
+--- one, the way `ruff` is for Python, so it is named in `.rift.json` or
+--- enabled in Neovim rather than chosen here.
+---@param resolved rift.Resolved
+---@return string[]
+function M.default_servers(resolved)
+  local info = resolved.info or {}
+  local major = M.major(info.typescript)
+
+  if major and major >= 7 then
+    return { 'tsc' }
+  end
+
+  if major then
+    -- `--lsp` does not exist before TypeScript 7. vtsls loads the project's
+    -- own `tsserver.js`, so it stays correct for whatever version that is.
+    log.info(
+      string.format(
+        'rift: using vtsls for javascript -- this project is on TypeScript %s, '
+          .. 'and the native `tsc --lsp` server arrived in 7.',
+        info.typescript
+      )
+    )
+    return { 'vtsls' }
+  end
+
+  if info.node == false then
+    -- Nothing was learned, because the probe could not run. vtsls is the
+    -- honest choice: it brings its own Node on the mount, so it needs
+    -- nothing from an image that evidently has none, and it works whatever
+    -- TypeScript the project turns out to be on.
+    log.debug('rift: no `node` in the image; defaulting to vtsls, which needs none')
+    return { 'vtsls' }
+  end
+
+  if info.tsconfig then
+    -- Two different problems, and the advice for them is opposite. Saying
+    -- "install your dependencies" to someone who has installed them, and
+    -- whose `node_modules` rift simply could not find, sends them to fix the
+    -- wrong thing.
+    local nm = info.node_modules or {}
+    local message
+
+    if nm.volume or nm.source or nm.host then
+      message = 'rift: this project has a tsconfig.json and a node_modules, but no '
+        .. 'resolvable `typescript` in it; attaching vtsls with a cached copy.'
+    else
+      message = 'rift: this project has a tsconfig.json but rift found no node_modules '
+        .. 'for it, so it cannot tell which TypeScript you depend on; attaching vtsls '
+        .. 'with a cached copy. If your dependencies live somewhere rift did not look, '
+        .. 'add the mount with `run.extra_args` in .rift.json.'
+    end
+
+    log.warn(message)
+    return { 'vtsls' }
+  end
+
+  -- Plain JavaScript: nothing pins the semantics, so the newest checker is
+  -- the right one.
+  return { 'tsc' }
+end
+
+return M

@@ -140,6 +140,7 @@ local probed = {}
 --- both are the developer saying "work this out again".
 function M.forget()
   probed = {}
+  require('rift.languages').forget()
 end
 
 --- Other compose services the developer could bind instead.
@@ -294,8 +295,17 @@ function M.attach(cfg, app, root, server_name)
     return false
   end
 
+  -- An adapter may derive its version from the project rather than taking
+  -- the latest release: `tsc` *is* the TypeScript compiler, so the version
+  -- the project depends on is the only correct one. A pin in `.rift.json`
+  -- still wins over this inside `provision.ensure`.
+  local version
+  if type(adapter.version) == 'function' then
+    version = adapter.version(resolved)
+  end
+
   -- Cache hit on every attach but the first; a download otherwise.
-  local server_bin, perr = provision.ensure(cfg, app, adapter, { root = root })
+  local server_bin, perr = provision.ensure(cfg, app, adapter, { root = root, version = version })
   if not server_bin then
     log.error(perr)
     return false

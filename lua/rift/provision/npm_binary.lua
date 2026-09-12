@@ -1,0 +1,180 @@
+--- Delivery kind `npm_binary`: a native binary distributed through npm,
+--- delivered together with the data files it sits beside.
+---
+--- Descriptor:
+---   `{ kind = 'npm_binary',
+---      npm = '@typescript/typescript-linux-%s',  -- %s is the npm arch
+---      version_from = 'typescript',              -- wrapper package, for `latest`
+---      dir = 'ts',                               -- link name under the mount
+---      subdir = 'lib',                           -- package dir holding the binary
+---      bin = 'tsc' }`
+---
+--- Two things separate this from the kinds that already exist.
+---
+--- **npm, not GitHub releases.** TypeScript 7's compiler is a Go binary, but
+--- it ships as per-platform npm packages (`@typescript/typescript-linux-x64`
+--- and `-linux-arm64` -- exactly the platforms rift supports) rather than as
+--- release assets, so `static_binary` cannot fetch it.
+---
+--- **A directory, not a file.** The binary resolves its bundled `lib.d.ts`
+--- relative to itself and refuses to start without it:
+---
+---     panic: bundled: /opt/rift/lib.d.ts does not exist;
+---            this executable may be misplaced
+---
+--- so the package directory is what gets linked into the mount, and the
+--- entrypoint is `/opt/rift/<dir>/<bin>` rather than `/opt/rift/<bin>`.
+--- Nothing is installed into the app image; as with every other kind, the
+--- container only ever sees a read-only mount.
+local js_bundle = require('rift.provision.js_bundle')
+local log = require('rift.log')
+local provision = require('rift.provision')
+
+local M = {}
+
+--- The npm package for this platform.
+---@param desc table the descriptor
+---@param platform rift.Platform
+---@return string
+function M.package_name(desc, platform)
+  return string.format(desc.npm, platform.arch_npm)
+end
+
+--- The binary's path **inside the container**. The layout lives here rather
+--- than in the adapter, so a change to it is one edit.
+---@param desc table the descriptor
+---@return string
+function M.server_bin(desc)
+  return string.format('%s/%s/%s', provision.RIFT_BIN, desc.dir, desc.bin)
+end
+
+--- The same file on the **host**, under the directory mounted at `/opt/rift`.
+---@param bin_dir string
+---@param desc table
+---@return string
+function M.host_bin(bin_dir, desc)
+  return string.format('%s/%s/%s', bin_dir, desc.dir, desc.bin)
+end
+
+--- What must be in the cache for this kind to run, for `:checkhealth`.
+---@param bin_dir string
+---@param desc table
+---@return { path: string, what: string }[]
+function M.host_artifacts(bin_dir, desc)
+  return { { path = M.host_bin(bin_dir, desc), what = desc.bin } }
+end
+
+--- Point `<bin_dir>/<dir>` at the extracted package's `<subdir>`, relative to
+--- the mount root. The link is read inside the container, where the host
+--- cache path does not exist, so the target must stay relative.
+---@param ctx rift.provision.Ctx
+---@param version string
+---@return boolean ok
+---@return string? err
+local function install(ctx, version)
+  local desc = ctx.descriptor
+  local target = string.format('versions/%s/%s/%s', ctx.adapter.name, version, desc.subdir)
+  return provision.link(ctx.bin_dir .. '/' .. desc.dir, target)
+end
+
+--- Resolve the version to install.
+---
+--- `version_from` exists because the platform packages are not what anyone
+--- pins: a project depends on `typescript`, and the native binary for its
+--- platform is an optional dependency published in lockstep. So `latest` is
+--- asked of the wrapper package and the answer is used verbatim for the
+--- platform package.
+---@param ctx rift.provision.Ctx
+---@return string? version
+---@return string? err
+local function resolve_version(ctx)
+  local desc = ctx.descriptor
+  if ctx.version ~= 'latest' then
+    return ctx.version, nil
+  end
+
+  local version, _, err = js_bundle.resolve(desc.version_from or desc.npm, 'latest')
+  if not version then
+    return nil, err
+  end
+  return version, nil
+end
+
+---@param ctx rift.provision.Ctx
+---@return string? host_bin
+---@return string? err
+function M.ensure(ctx)
+  local desc, name = ctx.descriptor, ctx.adapter.name
+  local versions = ctx.bin_dir .. '/versions/' .. name
+  local link_bin = M.host_bin(ctx.bin_dir, desc)
+
+  for _, field in ipairs({ 'npm', 'dir', 'subdir', 'bin' }) do
+    if type(desc[field]) ~= 'string' then
+      return nil, string.format('rift: adapter `%s` declares an incomplete npm_binary', name)
+    end
+  end
+
+  -- Hot path: a single stat, no network.
+  if ctx.version == 'latest' then
+    if vim.fn.filereadable(link_bin) == 1 then
+      return link_bin, nil
+    end
+  else
+    local pinned = string.format('%s/%s/%s/%s', versions, ctx.version, desc.subdir, desc.bin)
+    if vim.fn.filereadable(pinned) == 1 then
+      local ok, err = install(ctx, ctx.version)
+      return ok and link_bin or nil, err and ('rift: ' .. err) or nil
+    end
+  end
+
+  local version, verr = resolve_version(ctx)
+  if not version then
+    return nil, 'rift: cannot resolve ' .. name .. ': ' .. verr
+  end
+
+  local pkg = M.package_name(desc, ctx.platform)
+  local _, tarball, rerr = js_bundle.resolve(pkg, version)
+  if not tarball then
+    return nil, 'rift: cannot resolve ' .. pkg .. ': ' .. rerr
+  end
+
+  log.info(string.format('rift: downloading %s %s for %s…', name, version, ctx.platform.id))
+
+  local archive = ctx.downloads .. '/' .. name .. '-' .. version .. '.tgz'
+  local ok, derr = provision.download(tarball, archive)
+  if not ok then
+    return nil, 'rift: ' .. derr
+  end
+
+  -- A fresh dir every time: a half-extracted one from an earlier failure
+  -- must not be mistaken for a complete install.
+  local dir = versions .. '/' .. version
+  vim.fn.delete(dir, 'rf')
+  vim.fn.mkdir(dir, 'p')
+
+  -- `strip = 1`: every npm tarball wraps its contents in `package/`.
+  local xok, xerr = provision.extract(archive, dir, 1)
+  vim.fn.delete(archive)
+  if not xok then
+    return nil, 'rift: ' .. xerr
+  end
+
+  local found = string.format('%s/%s/%s', dir, desc.subdir, desc.bin)
+  if not vim.uv.fs_stat(found) then
+    return nil,
+      string.format('rift: %s %s does not contain %s/%s', pkg, version, desc.subdir, desc.bin)
+  end
+
+  -- The container may run as a different user than the host.
+  vim.uv.fs_chmod(found, 493) -- 0755
+
+  local lok, lerr = install(ctx, version)
+  if not lok then
+    return nil, 'rift: ' .. lerr
+  end
+
+  log.info(string.format('rift: installed %s %s at %s', name, version, link_bin))
+  return link_bin, nil
+end
+
+return M

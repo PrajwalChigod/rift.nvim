@@ -7,8 +7,10 @@ local node = require('rift.provision.node')
 local remote = require('rift.remote')
 local run = require('rift.run')
 
-local ARM = { id = 'linux/arm64', os = 'linux', arch = 'arm64', arch_name = 'aarch64' }
-local AMD = { id = 'linux/amd64', os = 'linux', arch = 'amd64', arch_name = 'x86_64' }
+local ARM =
+  { id = 'linux/arm64', os = 'linux', arch = 'arm64', arch_name = 'aarch64', arch_npm = 'arm64' }
+local AMD =
+  { id = 'linux/amd64', os = 'linux', arch = 'amd64', arch_name = 'x86_64', arch_npm = 'x64' }
 
 local APP = {
   id = '3f2a9c1b7e44',

@@ -394,6 +394,10 @@ describe('rift.lsp', function()
   end
 
   before_each(function()
+    -- `lsp.forget()` also clears the memoised language resolutions, which
+    -- are per image for the session: without it a test that counts probes
+    -- counts zero, because an earlier test already asked.
+    lsp.forget()
     cache = vim.fn.tempname()
     vim.fn.mkdir(cache .. '/bin/linux-arm64', 'p')
     original_cache_dir = run.cache_dir

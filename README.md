@@ -68,6 +68,7 @@ costs almost no disk, and it dies when Neovim closes its stdin.
 |---|---|
 | Python | [`ty`](https://github.com/astral-sh/ty), [`pyright`](https://github.com/microsoft/pyright), [`basedpyright`](https://github.com/detachhead/basedpyright), [`ruff`](https://github.com/astral-sh/ruff) |
 | Go | [`gopls`](https://github.com/golang/tools/tree/master/gopls) |
+| JavaScript / TypeScript | [`tsc`](https://www.typescriptlang.org/), [`vtsls`](https://github.com/yioneko/vtsls) |
 
 `ruff` lints and formats rather than completing, so it attaches alongside a
 type checker rather than instead of one. More servers are being added. Each is delivered from a host cache and mounted
@@ -79,6 +80,18 @@ dependencies by shelling out to `go list`, so the image must carry the Go
 toolchain. rift checks before attaching, and if you have bound the
 runtime-only stage of a multi-stage build it says so and names the other
 compose services you could bind instead.
+
+For JavaScript and TypeScript, rift picks the server from **the TypeScript
+your project depends on**, because with TypeScript 7 the server *is* the
+compiler — `tsc --lsp` is a single static binary that needs no Node at all.
+A project on 7 or newer gets `tsc` at its own exact version; anything older
+gets `vtsls`, which loads the project's own `tsserver`. Running 7's compiler
+against a project pinned to 5.x would report diagnostics your CI disagrees
+with, which is why rift does not.
+
+A `node_modules` on a named volume works: rift mounts that volume a second
+time at your project's path, so the server resolves imports the same way the
+app container does.
 
 ## Compared with devcontainers
 

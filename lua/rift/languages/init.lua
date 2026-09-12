@@ -76,7 +76,7 @@ end
 ---@param root string host project path
 ---@param entrypoint string
 ---@param args string[]?
----@param opts { bin_mount: string?, timeout: integer?, name: string? }?
+---@param opts { bin_mount: string?, timeout: integer?, name: string?, extra_mounts: table[]? }?
 ---@return string? stdout
 ---@return string? err `"missing"` (127), `"not-executable"` (126), else stderr
 function M.probe(cfg, app, root, entrypoint, args, opts)
@@ -90,6 +90,10 @@ function M.probe(cfg, app, root, entrypoint, args, opts)
     name = opts.name or run.name(root, 'probe-' .. vim.fs.basename(entrypoint)),
     -- A probe reads nothing from `/opt/rift`, but `run.argv` always mounts it.
     bin_mount = opts.bin_mount or run.bin_mount(app),
+    -- A probe that asks about the project's dependencies has to see them
+    -- where the server will: JavaScript's `node_modules` is often on a
+    -- volume that only arrives through an extra mount.
+    extra_mounts = opts.extra_mounts,
   })
 
   local stdout, code, stderr = docker.exec(argv, { timeout = opts.timeout or PROBE_TIMEOUT_MS })
@@ -107,6 +111,21 @@ function M.probe(cfg, app, root, entrypoint, args, opts)
   return nil, (stderr ~= '' and stderr or ('probe exited ' .. code))
 end
 
+--- Resolutions for this session, keyed `<image id>\0<language>\0<root>`.
+---
+--- A probe costs a container, and `lsp.attach` runs once per *server*: with
+--- `ty` and `ruff` on one project that is the same `sys.path` question asked
+--- twice, and the JavaScript version rule asks a third time before it even
+--- picks a server. Keyed on the image because that is what the answer
+--- depends on -- a rebuild changes it and retires the entry by itself.
+local resolved_cache = {}
+
+--- Drop the memoised resolutions so the next attach probes again. Called
+--- alongside `adapters.forget()` and `lsp.forget()`.
+function M.forget()
+  resolved_cache = {}
+end
+
 --- Introspect `name`'s toolchain in `app` and return `resolved`, with the
 --- defaults every adapter can rely on filled in.
 ---@param cfg table
@@ -121,14 +140,48 @@ function M.resolve(cfg, app, root, name)
     return nil, err
   end
 
+  local key = table.concat({ tostring(app.image), name, root }, '\0')
+  if resolved_cache[key] then
+    return vim.deepcopy(resolved_cache[key]), nil
+  end
+
   local resolved = mod.resolve(cfg, app, root) or {}
 
-  return {
+  local out = {
     language = name,
     env = resolved.env or {},
     workdir = resolved.workdir or root,
     info = resolved.info or {},
   }
+  resolved_cache[key] = out
+  return vim.deepcopy(out), nil
+end
+
+--- The servers a language would attach by default, when the language itself
+--- has a rule for it. Returns nil when it does not, so the caller falls back
+--- to the adapter registry's static default.
+---
+--- Only JavaScript has one today, and it is load-bearing there: `tsc` *is*
+--- the TypeScript compiler, so the project's own version decides whether it
+--- can be used at all.
+---@param cfg table
+---@param app table
+---@param root string
+---@param name string language name
+---@return string[]? servers
+function M.default_servers(cfg, app, root, name)
+  local mod = M.get(name)
+  if not mod or type(mod.default_servers) ~= 'function' then
+    return nil
+  end
+
+  local resolved = M.resolve(cfg, app, root, name)
+  if not resolved then
+    return nil
+  end
+
+  local servers = mod.default_servers(resolved)
+  return vim.islist(servers) and #servers > 0 and servers or nil
 end
 
 return M

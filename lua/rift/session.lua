@@ -180,7 +180,7 @@ end
 local function ensure_servers(cfg, app, root)
   local attached = 0
   for _, lang in ipairs(M.languages(cfg, root)) do
-    for _, server in ipairs(adapters.for_language(cfg, lang)) do
+    for _, server in ipairs(adapters.for_language(cfg, lang, { app = app, root = root })) do
       if not lsp.is_running(server) and lsp.attach(cfg, app, root, server) then
         attached = attached + 1
       end

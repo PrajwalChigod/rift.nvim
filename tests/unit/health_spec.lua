@@ -497,7 +497,9 @@ describe('rift.lsp.health', function()
 
       lsp_health.check()
 
-      assert.equals(1, #matching('pyright: node is cached but the bundle is not'))
+      -- The runtime is present, so only the bundle is reported missing --
+      -- and the message names which half it was.
+      assert.equals(1, #matching('pyright: no pyright bundle artifact'))
       assert.equals(1, #lines('error'))
     end)
 
@@ -512,7 +514,7 @@ describe('rift.lsp.health', function()
 
       lsp_health.check()
 
-      assert.equals(1, #matching('pyright: bundle present at'))
+      assert.equals(1, #matching('langserver%.index%.js present for'))
       assert.same({}, lines('error'))
     end)
 

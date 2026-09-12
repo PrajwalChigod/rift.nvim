@@ -9,7 +9,6 @@ local adapters = require('rift.adapters.lsp')
 local config = require('rift.config')
 local container = require('rift.container')
 local docker = require('rift.docker')
-local js_bundle = require('rift.provision.js_bundle')
 local languages = require('rift.languages')
 local lsp = require('rift.lsp')
 local provision = require('rift.provision')
@@ -61,31 +60,33 @@ local function check_artifact(app, adapter)
   end
 
   local bin_dir = run.bin_mount(app)
-  local host_path = bin_dir .. '/' .. bin
-  if vim.fn.filereadable(host_path) == 1 then
-    health.ok(string.format('%s: %s present for %s', adapter.name, host_path, platform.id))
+
+  -- Where the artifact lives is the delivery kind's business, not this
+  -- module's: `js_bundle` has two halves and `npm_binary` puts its binary
+  -- inside a directory. A kind that says nothing gets the common layout.
+  local artifacts
+  local ok, kind = pcall(require, 'rift.provision.' .. tostring(adapter.provision.kind))
+  if ok and type(kind) == 'table' and type(kind.host_artifacts) == 'function' then
+    artifacts = kind.host_artifacts(bin_dir, adapter.provision)
   else
-    health.error(
-      string.format('%s: no %s artifact for %s (%s)', adapter.name, bin, platform.id, host_path),
-      { 'run :RiftConnect -- rift downloads it on the next attach' }
-    )
-    return
+    artifacts = { { path = bin_dir .. '/' .. bin, what = bin } }
   end
 
-  -- A `js_bundle` has two halves and `bin` is only the runtime: a cache with
-  -- `node` in it but no bundle passes the check above and fails at attach.
-  if (adapter.provision or {}).kind ~= 'js_bundle' then
-    return
-  end
-
-  local entry = js_bundle.host_entry(bin_dir, adapter.provision)
-  if vim.fn.filereadable(entry) == 1 then
-    health.ok(string.format('%s: bundle present at %s', adapter.name, entry))
-  else
-    health.error(
-      string.format('%s: node is cached but the bundle is not (%s)', adapter.name, entry),
-      { 'run :RiftConnect -- rift downloads it on the next attach' }
-    )
+  for _, artifact in ipairs(artifacts) do
+    if vim.fn.filereadable(artifact.path) == 1 then
+      health.ok(string.format('%s: %s present for %s', adapter.name, artifact.path, platform.id))
+    else
+      health.error(
+        string.format(
+          '%s: no %s artifact for %s (%s)',
+          adapter.name,
+          artifact.what,
+          platform.id,
+          artifact.path
+        ),
+        { 'run :RiftConnect -- rift downloads it on the next attach' }
+      )
+    end
   end
 end
 
@@ -199,7 +200,13 @@ function M.check()
   end
 
   for _, lang in ipairs(langs) do
-    local servers = adapters.for_language(cfg, lang)
+    -- With the container in hand, ask the same question `:RiftConnect`
+    -- asks. Without the context a language whose default is a rule rather
+    -- than a list -- JavaScript, where the project's own TypeScript decides
+    -- between `tsc` and `vtsls` -- would be checked for the wrong server,
+    -- which is precisely the thing this report exists to catch. It costs one
+    -- short-lived container, which an explicit `:checkhealth` can afford.
+    local servers = adapters.for_language(cfg, lang, { app = app, root = root })
     if #servers == 0 then
       health.info(string.format('%s: no LSP adapter yet', lang))
     end

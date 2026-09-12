@@ -13,6 +13,10 @@ go_container="${RIFT_IT_GO_CONTAINER:-rift-it-go-app}"
 go_runtime_image="${RIFT_IT_GO_RUNTIME_IMAGE:-rift-it-go-runtime-img}"
 go_runtime_container="${RIFT_IT_GO_RUNTIME_CONTAINER:-rift-it-go-runtime}"
 
+js_image="${RIFT_IT_JS_IMAGE:-rift-it-js-img}"
+js_container="${RIFT_IT_JS_CONTAINER:-rift-it-js-app}"
+js_volume="${RIFT_IT_JS_VOLUME:-rift-it-js-node-modules}"
+
 docker build -q -t "$image" -f "$here/Dockerfile" "$here" >/dev/null
 docker rm -f "$container" >/dev/null 2>&1 || true
 
@@ -42,3 +46,25 @@ docker run -d --init --name "$go_runtime_container" \
 
 echo "$go_container is up (image $go_image)"
 echo "$go_runtime_container is up (image $go_runtime_image)"
+
+# The JavaScript service, with `node_modules` on a **named volume** -- the
+# shape the whole JS suite exists to test. Docker populates an empty named
+# volume from the image's own content at that path, so the dependencies come
+# from the image and the host never needs a `node_modules` at all.
+#
+# `--volumes-from` then brings that volume into the tooling container at the
+# *app's* path (`/src/node_modules`), which is not under the project's host
+# path, so the adapter has to mount it a second time. That second mount is
+# what the suite asserts.
+docker build -q -t "$js_image" -f "$here/Dockerfile.js" "$here/jsfixture" >/dev/null
+docker rm -f "$js_container" >/dev/null 2>&1 || true
+docker volume rm "$js_volume" >/dev/null 2>&1 || true
+docker volume create "$js_volume" >/dev/null
+
+docker run -d --init --name "$js_container" \
+  -v "$here/jsfixture:/src" \
+  -v "$js_volume:/src/node_modules" \
+  -w /src \
+  "$js_image" sleep infinity >/dev/null
+
+echo "$js_container is up (image $js_image, node_modules on volume $js_volume)"

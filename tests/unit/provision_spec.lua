@@ -18,8 +18,10 @@ local ADAPTER = {
   },
 }
 
-local ARM = { id = 'linux/arm64', os = 'linux', arch = 'arm64', arch_name = 'aarch64' }
-local AMD = { id = 'linux/amd64', os = 'linux', arch = 'amd64', arch_name = 'x86_64' }
+local ARM =
+  { id = 'linux/arm64', os = 'linux', arch = 'arm64', arch_name = 'aarch64', arch_npm = 'arm64' }
+local AMD =
+  { id = 'linux/amd64', os = 'linux', arch = 'amd64', arch_name = 'x86_64', arch_npm = 'x64' }
 
 local function cfg(overrides)
   return vim.tbl_deep_extend('force', { docker = { bin = 'docker', args = {} } }, overrides or {})

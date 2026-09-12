@@ -250,7 +250,8 @@ adapters.lsp.<language>~
         Without one, rift attaches the servers for that language you have
         already enabled in Neovim, and falls back to its own default
         (`ty` for Python, `gopls` for Go) when you have enabled none of
-        them. That
+        them. JavaScript and TypeScript are decided differently -- see
+        |rift-typescript| below. That
         fallback stays dynamic: nothing is written to `.rift.json` unless
         there was something real to detect, so a project bound today
         still picks up the servers rift gains later.
@@ -270,6 +271,38 @@ adapters.lsp.overrides.<server>.version~
         Spell it the way the server's own source does: a GitHub release
         tag for `ty` and `ruff`, an npm version for `pyright`, a Go
         module version (leading `v`) for `gopls`.
+
+        For `tsc` this is rarely what you want: rift already installs the
+        exact TypeScript your project depends on. A pin here overrides
+        that, and a mismatch means your editor disagrees with your build.
+
+                                                        *rift-typescript*
+JavaScript and TypeScript~
+        rift chooses between `tsc` and `vtsls` from the TypeScript your
+        project depends on, read from inside the container.
+
+        With TypeScript 7 the language server *is* the compiler:
+        `tsc --lsp --stdio` is a single static binary that needs no
+        `node` in your image and no Node on the mount. So a project on 7
+        or newer gets `tsc`, installed at that project's exact version.
+
+        A project on TypeScript 6 or older gets `vtsls` instead: `--lsp`
+        arrived in 7, and running 7's compiler against a 5.x project
+        would report diagnostics that project's own build disagrees with.
+        `vtsls` loads the project's own `tsserver`, so it stays correct
+        whatever that version is. It is also the answer for Vue, Svelte,
+        Astro, Angular and MDX, which need the public compiler API that
+        TypeScript 7.0 does not ship until 7.1, and for the `refactor.*`
+        code actions (extract to function, move to new file) that `tsc`
+        7.0 does not implement yet.
+
+        Name a server in `adapters.lsp.javascript` to override all of
+        this.
+
+        If your `node_modules` is a named volume rather than part of the
+        bind mount, rift mounts that volume a second time at your
+        project's own path, so the server resolves imports where it
+        looks for them. Nothing about your Compose file changes.
 
 run.extra_args~
         Extra flags spliced into every `docker run` rift builds, just

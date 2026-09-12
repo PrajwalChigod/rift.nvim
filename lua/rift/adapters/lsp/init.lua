@@ -9,9 +9,15 @@ local M = {}
 
 --- Servers attached for a language when `.rift.json` does not say.
 --- A list because a language may attach several (a checker plus a linter).
+--- `javascript` is deliberately absent: its default is a decision only the
+--- project's own TypeScript version can make, so `languages/javascript.lua`
+--- makes it. `vtsls` is the entry here only as the answer of last resort,
+--- for when that rule cannot run at all (no `node` in the image) -- it is
+--- the one that works without TypeScript 7.
 local DEFAULTS = {
   python = { 'ty' },
   go = { 'gopls' },
+  javascript = { 'vtsls' },
 }
 
 --- What this Neovim had enabled the first time each language was asked
@@ -125,15 +131,23 @@ end
 ---
 --- 1. `cfg.adapters.lsp[lang]` -- what `.rift.json` says, a string or a list;
 --- 2. what this Neovim already has enabled for the language;
---- 3. rift's own default.
+--- 3. the language module's own rule, when it has one;
+--- 4. rift's static default.
 ---
 --- Step 2 is why a pyright user does not silently get `ty`. rift runs the
 --- server they already chose, in a container, rather than choosing one for
 --- them. Empty list for a language with no adapter and no default.
+---
+--- Step 3 needs a container probe, so it only runs when `ctx` is supplied --
+--- health checks and tests call this without one and get the static default.
+--- JavaScript is the only language with such a rule: `tsc` *is* the
+--- TypeScript compiler, so a project pinned below 7 cannot use it at all and
+--- the choice belongs to the project, not to rift.
 ---@param cfg table
 ---@param lang string
+---@param ctx { app: table, root: string }? enables the language's own rule
 ---@return string[]
-function M.for_language(cfg, lang)
+function M.for_language(cfg, lang, ctx)
   local configured = vim.tbl_get(cfg, 'adapters', 'lsp', lang)
   if type(configured) == 'string' then
     return { configured }
@@ -145,6 +159,14 @@ function M.for_language(cfg, lang)
   local enabled = M.detect(lang)
   if #enabled > 0 then
     return enabled
+  end
+
+  if ctx and ctx.app and ctx.root then
+    local languages = require('rift.languages')
+    local chosen = languages.default_servers(cfg, ctx.app, ctx.root, lang)
+    if chosen then
+      return chosen
+    end
   end
 
   return vim.deepcopy(DEFAULTS[lang] or {})

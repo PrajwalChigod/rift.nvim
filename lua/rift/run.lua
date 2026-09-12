@@ -268,7 +268,9 @@ end
 ---@param spec table
 ---  `app` (from `container.inspect`), `project` (host path), `entrypoint`,
 ---  `name` and `bin_mount` are required; `args` (string[]), `env`
----  (table<string, string>) and `share_pid` (boolean, Phase 2) are optional.
+---  (table<string, string>), `extra_mounts`
+---  (`{ volume | source, dst, readonly? }[]`) and
+---  `share_pid` (boolean, Phase 2) are optional.
 ---@return string[] argv
 function M.argv(cfg, spec)
   validate(spec)
@@ -324,6 +326,32 @@ function M.argv(cfg, spec)
     '-v',
     spec.bin_mount .. ':' .. RIFT_BIN .. ':ro',
   })
+
+  -- Mounts an adapter needs on top of the clone. Each is
+  -- `{ volume | source, dst, readonly? }` -- a named volume, or a host path.
+  --
+  -- The case this exists for: a `node_modules` that is not part of the
+  -- project's bind mount. Path parity mounts the project at its host path,
+  -- but a `node_modules` volume arrives at the *app's* path
+  -- (`/app/node_modules`) and a `node_modules` bind lives at some other host
+  -- path entirely -- so a server rooted at the host path sees an empty
+  -- directory where the dependencies should be. Mounting the same source a
+  -- second time at the host-path location fixes it daemon-side, with nothing
+  -- added to the repo.
+  --
+  -- `readonly` mirrors how the app container has it. rift must never hand a
+  -- tooling container more access to the developer's data than the app
+  -- itself has.
+  for _, mount in ipairs(spec.extra_mounts or {}) do
+    local source = mount.volume or mount.source
+    if source and mount.dst then
+      local bind = source .. ':' .. mount.dst
+      if mount.readonly then
+        bind = bind .. ':ro'
+      end
+      vim.list_extend(argv, { '-v', bind })
+    end
+  end
 
   vim.list_extend(argv, vim.tbl_get(cfg, 'run', 'extra_args') or {})
 

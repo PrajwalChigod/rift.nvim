@@ -37,6 +37,20 @@ function M.host_entry(bin_dir, desc)
   return string.format('%s/lib/js/%s/%s', bin_dir, desc.npm, desc.entry)
 end
 
+--- What must be in the cache for this kind to run, for `:checkhealth`.
+---
+--- Both halves: `bin` is only the runtime, so a cache with `node` in it and
+--- no bundle would otherwise pass and then fail at attach.
+---@param bin_dir string
+---@param desc table
+---@return { path: string, what: string }[]
+function M.host_artifacts(bin_dir, desc)
+  return {
+    { path = bin_dir .. '/' .. desc.bin, what = desc.bin },
+    { path = M.host_entry(bin_dir, desc), what = desc.npm .. ' bundle' },
+  }
+end
+
 --- Resolve a package version through the npm registry.
 ---
 --- `version` may be a dist-tag (`latest`) or an exact version; the registry
@@ -73,10 +87,13 @@ end
 ---@return string? err
 local function install(ctx, version)
   local pkg = ctx.descriptor.npm
-  vim.fn.mkdir(ctx.bin_dir .. '/lib/js', 'p')
+  local link = ctx.bin_dir .. '/lib/js/' .. pkg
+  -- Not a constant `../../`: a scoped package (`@vtsls/language-server`)
+  -- sits one directory deeper than an unscoped one, and the target has to
+  -- climb back exactly as far as the link actually is.
   return provision.link(
-    ctx.bin_dir .. '/lib/js/' .. pkg,
-    '../../versions/' .. pkg .. '/' .. version
+    link,
+    provision.climb(ctx.bin_dir, link) .. 'versions/' .. pkg .. '/' .. version
   )
 end
 

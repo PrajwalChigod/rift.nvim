@@ -2,3 +2,7 @@
 *.log
 .luarc.json
 doc/tags
+
+# Docker creates this as the mount point for the fixture's node_modules
+# volume. It is always empty on the host; the dependencies live in the volume.
+tests/integration/jsfixture/node_modules/

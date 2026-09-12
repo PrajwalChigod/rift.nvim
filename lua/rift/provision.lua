@@ -21,9 +21,12 @@ M.RIFT_BIN = '/opt/rift'
 
 --- Platforms rift can deliver binaries for. Keyed by what `docker image
 --- inspect` reports. `arch_name` is the spelling most release assets use.
+--- Three spellings of the same architecture, because the ecosystems do not
+--- agree: docker says `arm64`, release tarballs usually say `aarch64`, and
+--- npm (and Node's own `process.arch`) say `arm64`/`x64`.
 local PLATFORMS = {
-  ['linux/arm64'] = { os = 'linux', arch = 'arm64', arch_name = 'aarch64' },
-  ['linux/amd64'] = { os = 'linux', arch = 'amd64', arch_name = 'x86_64' },
+  ['linux/arm64'] = { os = 'linux', arch = 'arm64', arch_name = 'aarch64', arch_npm = 'arm64' },
+  ['linux/amd64'] = { os = 'linux', arch = 'amd64', arch_name = 'x86_64', arch_npm = 'x64' },
 }
 
 ---@class rift.Platform
@@ -31,6 +34,7 @@ local PLATFORMS = {
 ---@field os string
 ---@field arch string docker spelling: `arm64`, `amd64`
 ---@field arch_name string release-asset spelling: `aarch64`, `x86_64`
+---@field arch_npm string npm spelling: `arm64`, `x64`
 
 --- The app **image's** platform, never the host's: an amd64 image under
 --- Rosetta on an M-series Mac needs x86_64 binaries.
@@ -204,6 +208,9 @@ end
 ---@return boolean ok
 ---@return string? err
 function M.link(link, target)
+  -- A scoped npm package puts the link one directory deeper than an
+  -- unscoped one (`lib/js/@scope/name`), so the parent may not exist yet.
+  vim.fn.mkdir(vim.fs.dirname(link), 'p')
   local tmp =
     string.format('%s/.%s.tmp.%d', vim.fs.dirname(link), vim.fs.basename(link), vim.fn.getpid())
   vim.fn.delete(tmp)
@@ -217,6 +224,21 @@ function M.link(link, target)
     return false, 'symlink swap failed: ' .. tostring(rerr)
   end
   return true, nil
+end
+
+--- `../` repeated once per directory between `base` and `link`'s parent.
+---
+--- The prefix a relative symlink target needs to climb back to `base`. It
+--- cannot be a constant: `lib/js/pyright` is two levels down and
+--- `lib/js/@vtsls/language-server` is three, and a wrong count produces a
+--- link that resolves nowhere inside the container.
+---@param base string
+---@param link string a path under `base`
+---@return string
+function M.climb(base, link)
+  local rest = link:sub(#base + 2)
+  local _, depth = rest:gsub('/', '')
+  return string.rep('../', depth)
 end
 
 ---@class rift.provision.Ctx
@@ -258,7 +280,10 @@ function M.ensure(cfg, app, adapter, opts)
     return nil, string.format('rift: unknown provision kind `%s` for `%s`', desc.kind, adapter.name)
   end
 
-  local version = opts.version or adapters.overrides(cfg, adapter.name).version or 'latest'
+  -- Precedence: what the developer pinned in `.rift.json`, then what the
+  -- caller derived (for `tsc`, the project's own TypeScript version), then
+  -- the latest release. An explicit pin is a decision and always wins.
+  local version = adapters.overrides(cfg, adapter.name).version or opts.version or 'latest'
 
   local ctx = {
     cfg = cfg,
@@ -278,6 +303,14 @@ function M.ensure(cfg, app, adapter, opts)
   local host_bin, err = kind.ensure(ctx)
   if not host_bin then
     return nil, err
+  end
+
+  -- Most kinds put the entrypoint at the mount root. A kind whose layout
+  -- differs -- `npm_binary` keeps the binary inside its package directory,
+  -- because it reads data files from beside itself -- says so itself rather
+  -- than having the exception encoded here.
+  if type(kind.server_bin) == 'function' then
+    return kind.server_bin(desc), nil
   end
 
   return M.RIFT_BIN .. '/' .. desc.bin, nil

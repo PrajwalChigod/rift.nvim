@@ -89,6 +89,9 @@ describe('rift.languages', function()
   local cache, original_cache_dir, restore
 
   before_each(function()
+    -- `resolve` memoises per image for the session, so each test has to
+    -- start from an empty cache or it reads the previous test's answer.
+    languages.forget()
     cache = vim.fn.tempname()
     vim.fn.mkdir(cache, 'p')
     original_cache_dir = run.cache_dir
@@ -254,6 +257,7 @@ describe('rift.languages.python', function()
   local cache, original_cache_dir, restore, notifications, original_notify
 
   before_each(function()
+    languages.forget()
     cache = vim.fn.tempname()
     vim.fn.mkdir(cache, 'p')
     original_cache_dir = run.cache_dir

@@ -17,9 +17,6 @@ local M = {}
 --- reason to move this, and nothing else is.
 M.VERSION = '24.21.0'
 
---- Node's own spelling of the architectures rift supports.
-local ARCH = { amd64 = 'x64', arm64 = 'arm64' }
-
 --- Whether the image's libc is musl, so the glibc build would not run.
 ---
 --- Read from the app container's own `/etc/os-release`, daemon-side through
@@ -57,7 +54,8 @@ end
 ---@param musl boolean
 ---@return string? url
 function M.url(platform, musl)
-  local arch = ARCH[platform.arch]
+  -- Node spells architectures the way npm does; `provision` carries it.
+  local arch = platform.arch_npm
   if not arch then
     return nil
   end
