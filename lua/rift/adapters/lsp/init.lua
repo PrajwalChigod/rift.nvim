@@ -31,6 +31,7 @@ local detected = {}
 ---@field filetypes string[]
 ---@field provision table delivery descriptor, see `provision.ensure`
 ---@field requires { bin: string, why: string }[] preflighted before attach
+---@field state boolean? give the server a writable `/opt/rift-state/<name>`
 ---@field inject fun(ctx: rift.lsp.Ctx): table the `vim.lsp.config()` table
 
 ---@class rift.lsp.Ctx
@@ -41,6 +42,8 @@ local detected = {}
 ---@field server_bin string in-container path, e.g. `/opt/rift/ty`
 ---@field name string tooling container name
 ---@field bin_mount string host dir mounted at `/opt/rift`
+---@field extra_mounts table[] language's mounts plus this adapter's state
+---@field state_dir string? in-container scratch dir, when `state` is set
 
 --- Load the adapter module for `name`.
 ---@param name string

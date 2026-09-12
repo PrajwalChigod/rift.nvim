@@ -9,7 +9,7 @@
 --- Layout, per platform, all of it inside the mount:
 ---   bin/<os>-<arch>/<name>              -> versions/<name>/<tag>/…/<name>
 ---   bin/<os>-<arch>/versions/<name>/<tag>/
---- plus `downloads/` (transient) beside `bin/`.
+--- plus `downloads/` (transient) and `state/<server>/` beside `bin/`.
 local adapters = require('rift.adapters.lsp')
 local log = require('rift.log')
 local run = require('rift.run')
@@ -18,6 +18,13 @@ local M = {}
 
 --- Where the host cache is mounted inside every tooling container.
 M.RIFT_BIN = '/opt/rift'
+
+--- Where a server's writable scratch directory is mounted.
+---
+--- A second mount, separate from `/opt/rift`, because that one is read-only
+--- on purpose and must stay that way: it is what makes "rift never writes
+--- into a container" true of the binaries too.
+M.RIFT_STATE = '/opt/rift-state'
 
 --- Platforms rift can deliver binaries for. Keyed by what `docker image
 --- inspect` reports. `arch_name` is the spelling most release assets use.
@@ -68,6 +75,76 @@ function M.bin_mount(app)
     return nil, err
   end
   return run.bin_mount(app), nil
+end
+
+--- How long a scratch file is kept. A week is long enough to still have the
+--- log for a server that misbehaved yesterday, and short enough that the
+--- directory cannot grow without bound.
+local STATE_TTL = 7 * 24 * 60 * 60
+
+--- Delete scratch files older than `STATE_TTL`.
+---
+--- Nothing that writes here cleans up after itself -- verified 2026-09-12
+--- against biome 2.5.13, which keeps one log file per hour of use and prunes
+--- none of them, however old. Left alone the directory grows for as long as
+--- the developer uses rift.
+---
+--- By modification time rather than by name, so this stays true for whatever
+--- the next server that needs scratch space decides to call its files. Only
+--- regular files at the top level: a directory is structure a server made
+--- for itself, and removing it is not rift's call.
+---
+--- Best effort throughout. This runs on the attach path and a file that
+--- cannot be read or removed is not a reason to fail an attach -- at worst
+--- it is removed on the next connect.
+---@param dir string
+local function prune_state(dir)
+  local cutoff = os.time() - STATE_TTL
+
+  local ok, entries = pcall(vim.fs.dir, dir)
+  if not ok then
+    return
+  end
+
+  for name, kind in entries do
+    if kind == 'file' then
+      local path = dir .. '/' .. name
+      local stat = vim.uv.fs_stat(path)
+      -- Unlinking a file a daemon still holds open is safe on Unix, and an
+      -- untouched-for-a-week file is not one anybody is writing to anyway.
+      if stat and stat.mtime.sec < cutoff then
+        log.debug('rift: pruning stale scratch file ' .. path)
+        vim.fn.delete(path)
+      end
+    end
+  end
+end
+
+--- The writable directory `server` gets at `/opt/rift-state/<server>`,
+--- created on demand.
+---
+--- Some servers are not a lone process reading stdio. `biome lsp-proxy`
+--- starts a daemon that opens a log directory before it will answer
+--- `initialize`, and it does not create one -- it exits with "Error reading
+--- the log directory/files". A tooling container is cloned from the app
+--- image, which may be distroless, so `sh -c 'mkdir -p …'` is not available
+--- to make one. A bind mount is: docker creates the destination itself, and
+--- it is writable.
+---
+--- Per server rather than shared, because two daemons writing one log
+--- directory is a debugging problem nobody wants.
+---@param server string adapter name
+---@return string host_dir
+---@return string container_dir
+function M.state_dir(server)
+  local host = run.cache_dir() .. '/state/' .. server
+  vim.fn.mkdir(host, 'p')
+  -- The container runs as the app's user, whose uid need not be the host
+  -- user's, and the daemon must be able to write here or it never starts.
+  -- rift's own cache directory, so the permission stays scoped to it.
+  vim.uv.fs_chmod(host, 511) -- 0777
+  prune_state(host)
+  return host, M.RIFT_STATE .. '/' .. server
 end
 
 --- Run a host tool (`curl`, `tar`, `unzip`). Never throws: a missing tool

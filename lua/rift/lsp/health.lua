@@ -123,7 +123,8 @@ local function check_requires(cfg, app, root, adapter)
 end
 
 --- Report whether Neovim's registered config for `name` is the one rift
---- wrote, and -- for Node-based servers -- whether `processId` is nulled.
+--- wrote, and -- for servers that watch the client pid -- whether
+--- `processId` is nulled.
 ---@param cfg table
 ---@param adapter rift.lsp.Adapter
 local function check_registration(cfg, adapter)
@@ -147,11 +148,14 @@ local function check_registration(cfg, adapter)
     })
   end
 
-  -- Servers built on `vscode-languageserver` (every `js_bundle` one) watch
-  -- the client pid and exit when it is not in their namespace -- and the
-  -- host pid never is. Ask the registered hook what it does with one rather
-  -- than checking that it merely exists.
-  if (adapter.provision or {}).kind ~= 'js_bundle' then
+  -- Servers that watch the client pid exit when it is not in their
+  -- namespace, and the host pid never is. Which servers those are is
+  -- declared by the adapter, not inferred from its delivery kind: `tsc` is a
+  -- Go binary with a watchdog of its own, so keying this off `js_bundle`
+  -- reported nothing for the one server whose clients were dying. Ask the
+  -- registered hook what it does with a pid rather than checking that it
+  -- merely exists.
+  if not adapter.watches_client_pid then
     return
   end
 
@@ -164,7 +168,7 @@ local function check_registration(cfg, adapter)
   else
     health.error(
       string.format('%s: before_init leaves processId set', name),
-      { 'a Node server exits when it cannot see the client pid, which lives on the host' }
+      { 'this server exits when it cannot see the client pid, which lives on the host' }
     )
   end
 end

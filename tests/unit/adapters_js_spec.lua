@@ -1,6 +1,7 @@
 --- The JavaScript adapters' `inject()` output, and the extra mount that
 --- makes a `node_modules` volume reachable under the host path.
 local adapters = require('rift.adapters.lsp')
+local lsp = require('rift.lsp')
 local run = require('rift.run')
 
 local APP = {
@@ -39,14 +40,22 @@ end
 ---@return table conf
 local function inject(name, server_bin, info)
   local adapter = assert(adapters.get(name))
+  local res = resolved(info)
+  -- Through the real seam, not a hand-built list: `lsp.mounts` is what
+  -- merges the language's mounts with the adapter's own scratch space, and
+  -- an adapter that read the wrong one would still pass a test that handed
+  -- it the right one.
+  local mounts, state = lsp.mounts(res, adapter)
   return adapter.inject({
     cfg = cfg(),
     app = APP,
     root = ROOT,
-    resolved = resolved(info),
+    resolved = res,
     server_bin = server_bin,
     name = run.name(ROOT, name),
     bin_mount = '/cache/bin/linux-arm64',
+    extra_mounts = mounts,
+    state_dir = state,
   })
 end
 
@@ -109,8 +118,25 @@ describe('rift.adapters.lsp javascript', function()
       assert.equals(ROOT, conf.root_dir)
     end)
 
-    it('does not null processId: it is a Go binary with no pid watchdog', function()
-      assert.is_nil(inject('tsc', '/opt/rift/ts/tsc').before_init)
+    it('nulls processId: it has a pid watchdog of its own', function()
+      -- Being a Go binary rather than a `vscode-languageserver` one does not
+      -- exempt it. Measured against 7.0.2: a `processId` outside its
+      -- namespace makes it exit 1 after 5.3s with `Parent process <pid> has
+      -- exited, shutting down.` -- and the host pid is never inside it.
+      local conf = inject('tsc', '/opt/rift/ts/tsc')
+      assert.is_function(conf.before_init)
+
+      local params = { processId = 4242 }
+      conf.before_init(params)
+      assert.equals(vim.NIL, params.processId)
+    end)
+
+    it('declares the watchdog, so :checkhealth knows to check for it', function()
+      -- Health cannot infer this from the delivery kind: `tsc` is the
+      -- counterexample that inference got wrong.
+      assert.is_true(assert(adapters.get('tsc')).watches_client_pid)
+      assert.is_true(assert(adapters.get('vtsls')).watches_client_pid)
+      assert.is_nil(assert(adapters.get('biome')).watches_client_pid)
     end)
 
     it('needs nothing from the image', function()

@@ -67,6 +67,41 @@ end
 ---
 --- This is the one place rift looks at a protocol payload, and it only ever
 --- *removes* entries -- no message is rewritten and nothing is translated.
+--- The host path a watcher is rooted at, or nil when there is not one to
+--- read -- which is most of them.
+---
+--- A plain string `globPattern` is relative to the workspace folders, which
+--- are the host project, so only a `RelativePattern` can point elsewhere.
+--- Its `baseUri` is `WorkspaceFolder | URI` in the protocol, and servers
+--- really do use both: biome sends the object, everything else rift has met
+--- sends the string. Reading only the string form threw out of the
+--- `client/registerCapability` handler and cost the server its entire
+--- registration.
+---
+--- Anything this cannot make sense of comes back nil, which keeps the
+--- watcher. The function only ever *removes* entries, so failing open leaves
+--- a watcher Neovim may not be able to open -- noise in the log -- while
+--- failing closed would silently drop file watching altogether.
+---@param watcher table
+---@return string? host path
+local function watch_root(watcher)
+  local pattern = watcher.globPattern
+  if type(pattern) ~= 'table' then
+    return nil
+  end
+
+  local base = pattern.baseUri
+  if type(base) == 'table' then
+    base = base.uri
+  end
+  if type(base) ~= 'string' then
+    return nil
+  end
+
+  local ok, fname = pcall(vim.uri_to_fname, base)
+  return ok and fname or nil
+end
+
 ---@param registrations table[]
 ---@param root string host project path
 ---@return table[]
@@ -79,10 +114,8 @@ local function keep_watchable(registrations, root)
     else
       local watchers = {}
       for _, w in ipairs(vim.tbl_get(reg, 'registerOptions', 'watchers') or {}) do
-        local base = type(w.globPattern) == 'table' and w.globPattern.baseUri or nil
-        -- A plain string pattern is relative to the workspace folders, which
-        -- are the host project; only an explicit base can point elsewhere.
-        if not base or path.under(vim.uri_to_fname(base), root) then
+        local base = watch_root(w)
+        if not base or path.under(base, root) then
           watchers[#watchers + 1] = w
         else
           log.debug('rift: not watching ' .. base .. ' (container-only path)')
@@ -253,6 +286,39 @@ local function preflight(cfg, app, root, adapter)
   return true, nil
 end
 
+--- Every mount a server needs on top of the runtime clone, and the writable
+--- directory it was given, if it asked for one.
+---
+--- Two independent sources, and they must arrive as one list because
+--- `run.argv` takes one:
+---
+--- * the **language**'s, which are the same answer for every server of that
+---   language -- the `node_modules` volume remounted at the project's host
+---   path is the whole of it today;
+--- * the **adapter**'s own scratch space, which is per server. A server that
+---   sets `state = true` gets `/opt/rift-state/<name>`, writable.
+---
+--- The directory is created here rather than inside `inject`, so it exists
+--- before the argv reaches Neovim: the client may spawn the container
+--- immediately, and a daemon that finds no log directory exits instead of
+--- waiting for one.
+---@param resolved rift.Resolved
+---@param adapter rift.lsp.Adapter
+---@return table[] mounts
+---@return string? state_dir in-container path, when the adapter asked
+function M.mounts(resolved, adapter)
+  local mounts = vim.deepcopy(vim.tbl_get(resolved, 'info', 'extra_mounts') or {})
+
+  if not adapter.state then
+    return mounts, nil
+  end
+
+  local host, mount_at = provision.state_dir(adapter.name)
+  -- No `readonly`: the point of it is that the server can write.
+  mounts[#mounts + 1] = { source = host, dst = mount_at }
+  return mounts, mount_at
+end
+
 --- Attach `server_name` against the bound app container.
 ---@param cfg table from `config.load`
 ---@param app table from `container.inspect`
@@ -311,6 +377,8 @@ function M.attach(cfg, app, root, server_name)
     return false
   end
 
+  local mounts, state = M.mounts(resolved, adapter)
+
   local name = run.name(root, server_name)
   local conf = adapter.inject({
     cfg = cfg,
@@ -320,6 +388,8 @@ function M.attach(cfg, app, root, server_name)
     server_bin = server_bin,
     name = name,
     bin_mount = bin_mount,
+    extra_mounts = mounts,
+    state_dir = state,
   })
 
   -- rift never sets `cmd_env`: it would apply to the host-side `docker run`

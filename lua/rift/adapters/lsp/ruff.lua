@@ -34,6 +34,7 @@ function M.inject(ctx)
       env = ctx.resolved.env,
       name = ctx.name,
       bin_mount = ctx.bin_mount,
+      extra_mounts = ctx.extra_mounts,
     }),
     root_dir = ctx.root,
     filetypes = M.filetypes,

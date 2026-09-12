@@ -1,6 +1,7 @@
 --- The rust-analyzer adapter's `inject()` output, its release-asset choice,
 --- and the build-directory mount it passes through.
 local adapters = require('rift.adapters.lsp')
+local lsp = require('rift.lsp')
 local provision = require('rift.provision')
 local run = require('rift.run')
 local static_binary = require('rift.provision.static_binary')
@@ -29,19 +30,23 @@ end
 ---@return table conf
 local function inject(info)
   local adapter = assert(adapters.get('rust_analyzer'))
+  local resolved = {
+    language = 'rust',
+    env = info and info.env or {},
+    workdir = ROOT,
+    info = info or { extra_mounts = {} },
+  }
+  local mounts, state = lsp.mounts(resolved, adapter)
   return adapter.inject({
     cfg = cfg(),
     app = APP,
     root = ROOT,
-    resolved = {
-      language = 'rust',
-      env = info and info.env or {},
-      workdir = ROOT,
-      info = info or { extra_mounts = {} },
-    },
+    resolved = resolved,
     server_bin = '/opt/rift/rust-analyzer',
     name = run.name(ROOT, 'rust_analyzer'),
     bin_mount = '/cache/bin/linux-arm64',
+    extra_mounts = mounts,
+    state_dir = state,
   })
 end
 

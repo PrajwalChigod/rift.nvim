@@ -359,6 +359,17 @@ describe('rift.lsp', function()
     end
   end
 
+  --- Only what rift said. Neovim notifies about plenty else -- a deferred
+  --- startup error lands on the first `vim.wait` in the suite -- and a test
+  --- that indexes `notifications[1]` is really asserting that nothing else in
+  --- the process ever notified, which is not what it means.
+  ---@return table[]
+  local function rift_notifications()
+    return vim.tbl_filter(function(n)
+      return type(n.msg) == 'string' and n.msg:find('rift:', 1, true) ~= nil
+    end, notifications)
+  end
+
   --- A fake `vim.lsp.Client`: `stop()` is a method on the client itself on
   --- 0.12, `vim.lsp.stop_client` being deprecated.
   ---@param id integer
@@ -634,6 +645,48 @@ describe('rift.lsp', function()
       assert.same({}, kept)
     end)
 
+    --- The other half of `RelativePattern.baseUri`, which the protocol types
+    --- as `WorkspaceFolder | URI`. biome sends this form.
+    local function folder_based(dir)
+      return {
+        globPattern = {
+          baseUri = { uri = vim.uri_from_fname(dir), name = dir },
+          pattern = '**',
+        },
+        kind = 7,
+      }
+    end
+
+    it('reads a baseUri sent as a WorkspaceFolder, not just as a URI', function()
+      -- Reading only the string form threw out of the handler, which cost
+      -- the server its whole registration -- file watching included.
+      local kept = through_handler({
+        watch_reg({ folder_based(ROOT), folder_based('/usr/local/lib') }),
+      })
+
+      assert.equals(1, #kept)
+      local watchers = kept[1].registerOptions.watchers
+      assert.equals(1, #watchers)
+      assert.equals(vim.uri_from_fname(ROOT), watchers[1].globPattern.baseUri.uri)
+    end)
+
+    it('keeps a watcher whose base it cannot parse, rather than throwing', function()
+      -- Failing open costs a noisy watcher; throwing costs the registration.
+      for _, pattern in ipairs({
+        { baseUri = 'not a uri at all', pattern = '**' },
+        { baseUri = 42, pattern = '**' },
+        { baseUri = { name = 'no uri field' }, pattern = '**' },
+        { pattern = '**' },
+      }) do
+        local kept = through_handler({ watch_reg({ { globPattern = pattern, kind = 7 } }) })
+        assert.equals(
+          1,
+          #kept[1].registerOptions.watchers,
+          'dropped a watcher for ' .. vim.inspect(pattern)
+        )
+      end
+    end)
+
     it('passes every other registration through untouched', function()
       local diagnostic = { id = 'd1', method = 'textDocument/diagnostic', registerOptions = {} }
       local kept = through_handler({ diagnostic, watch_reg({ based('/usr/local/lib') }) })
@@ -660,7 +713,7 @@ describe('rift.lsp', function()
       end, calls.system)
       assert.is_true(#ps > 0)
       assert.is_true(vim.tbl_contains(ps[1], 'name=^' .. run.name(ROOT, 'ty') .. '$'))
-      assert.equals(0, #notifications)
+      assert.equals(0, #rift_notifications())
     end)
 
     it('warns and force-removes a container that survived the client', function()
@@ -675,8 +728,10 @@ describe('rift.lsp', function()
         return argv[2] == 'rm'
       end, calls.system)
       assert.same({ 'docker', 'rm', '-f', run.name(ROOT, 'ty') }, removed[1])
-      assert.equals(vim.log.levels.WARN, notifications[1].level)
-      assert.is_truthy(notifications[1].msg:find('stdin EOF', 1, true))
+      local warned = rift_notifications()
+      assert.equals(1, #warned, 'expected one rift notification: ' .. vim.inspect(warned))
+      assert.equals(vim.log.levels.WARN, warned[1].level)
+      assert.is_truthy(warned[1].msg:find('stdin EOF', 1, true))
     end)
 
     it('is safe for a server that was never attached', function()

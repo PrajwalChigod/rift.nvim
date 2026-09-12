@@ -68,11 +68,12 @@ costs almost no disk, and it dies when Neovim closes its stdin.
 |---|---|
 | Python | [`ty`](https://github.com/astral-sh/ty), [`pyright`](https://github.com/microsoft/pyright), [`basedpyright`](https://github.com/detachhead/basedpyright), [`ruff`](https://github.com/astral-sh/ruff) |
 | Go | [`gopls`](https://github.com/golang/tools/tree/master/gopls) |
-| JavaScript / TypeScript | [`tsc`](https://www.typescriptlang.org/), [`vtsls`](https://github.com/yioneko/vtsls) |
+| JavaScript / TypeScript | [`tsc`](https://www.typescriptlang.org/), [`vtsls`](https://github.com/yioneko/vtsls), [`biome`](https://biomejs.dev/) |
 | Rust | [`rust-analyzer`](https://github.com/rust-lang/rust-analyzer) |
 
-`ruff` lints and formats rather than completing, so it attaches alongside a
-type checker rather than instead of one. More servers are being added. Each is delivered from a host cache and mounted
+`ruff` and `biome` lint and format rather than complete, so they attach
+alongside a type checker rather than instead of one — and only when you ask
+for them, in `.rift.json` or by enabling them in Neovim. More servers are being added. Each is delivered from a host cache and mounted
 read-only into the tooling container — nothing is ever installed into your
 image.
 
@@ -100,6 +101,14 @@ with, which is why rift does not.
 A `node_modules` on a named volume works: rift mounts that volume a second
 time at your project's path, so the server resolves imports the same way the
 app container does.
+
+`biome` is the one server that needs somewhere to write: `biome lsp-proxy`
+runs a daemon that opens a log directory before it will answer, and does not
+create one. rift supplies it as a writable bind mount out of the host cache,
+at `/opt/rift-state/biome` — `/opt/rift` itself stays read-only, nothing is
+written into your container, and nothing needs a shell, so it still works on
+a distroless image. Those logs are one file per hour of use and biome removes
+none of them, so rift prunes anything older than a week on each connect.
 
 ## Compared with devcontainers
 

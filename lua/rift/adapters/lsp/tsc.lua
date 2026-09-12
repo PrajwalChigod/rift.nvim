@@ -58,6 +58,11 @@ function M.version(resolved)
   return (resolved.info or {}).typescript
 end
 
+--- Whether the server exits when it cannot see the client pid, so rift must
+--- null `processId`. A property of the server, never of its language or its
+--- delivery kind: see `inject`.
+M.watches_client_pid = true
+
 ---@param ctx rift.lsp.Ctx
 ---@return table config for `vim.lsp.config()`
 function M.inject(ctx)
@@ -70,13 +75,21 @@ function M.inject(ctx)
       env = ctx.resolved.env,
       name = ctx.name,
       bin_mount = ctx.bin_mount,
-      extra_mounts = ctx.resolved.info.extra_mounts,
+      extra_mounts = ctx.extra_mounts,
     }),
     root_dir = ctx.root,
     filetypes = M.filetypes,
-    -- No `before_init` nulling `processId`: that fixup is for servers built
-    -- on `vscode-languageserver`, which watch the client pid and exit when
-    -- they cannot see it. This is a Go binary with no such watchdog.
+    -- `tsc` watches the client pid too, despite being a Go binary rather
+    -- than a `vscode-languageserver` one -- the watchdog is its own, not the
+    -- framework's. Measured against 7.0.2: given a `processId` that is not
+    -- in its namespace it prints `Parent process <pid> has exited, shutting
+    -- down.` and exits 1 after 5.3s; given `null` it was still running after
+    -- 30s. The host pid is never in the container's namespace, so without
+    -- this every client dies seconds after attaching and rift relaunches it
+    -- until the retry budget runs out.
+    before_init = function(params)
+      params.processId = vim.NIL
+    end,
     settings = vim.deepcopy(adapters.overrides(ctx.cfg, M.name).settings or {}),
   }
 end

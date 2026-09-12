@@ -34,6 +34,7 @@ function M.inject(ctx)
       env = ctx.resolved.env,
       name = ctx.name,
       bin_mount = ctx.bin_mount,
+      extra_mounts = ctx.extra_mounts,
     }),
     -- The host path, both sides: the project is mounted at itself, so the
     -- root the server reports back is one the editor already understands.

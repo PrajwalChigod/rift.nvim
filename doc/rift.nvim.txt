@@ -270,8 +270,9 @@ adapters.lsp.overrides.<server>.version~
 
         Spell it the way the server's own source does: a GitHub release
         tag for `ty` and `ruff`, a dated one (`"2026-09-07"`) for
-        `rust_analyzer`, an npm version for `pyright`, a Go module
-        version (leading `v`) for `gopls`.
+        `rust_analyzer`, the scoped release tag for `biome`
+        (`"@biomejs/biome@2.5.13"`), an npm version for `pyright`, a Go
+        module version (leading `v`) for `gopls`.
 
         For `tsc` this is rarely what you want: rift already installs the
         exact TypeScript your project depends on. A pin here overrides
@@ -304,6 +305,28 @@ JavaScript and TypeScript~
         bind mount, rift mounts that volume a second time at your
         project's own path, so the server resolves imports where it
         looks for them. Nothing about your Compose file changes.
+
+                                                             *rift-biome*
+        `biome` lints and formats rather than completing, so it attaches
+        *alongside* a checker the way `ruff` does for Python -- never
+        instead of one, and never by rift's choice. Ask for it: >json
+
+            { "adapters": { "lsp": { "javascript": ["tsc", "biome"] } } }
+<
+        or enable it in Neovim and |:RiftInit| will record it.
+
+        It is the one server rift runs that is not a lone process on
+        stdio: `biome lsp-proxy` starts a daemon, and the daemon opens a
+        log directory before it will answer, without creating one. rift
+        gives it `/opt/rift-state/biome`, a writable mount out of the
+        host cache, and passes `--log-path` pointing at it. Nothing is
+        written into your container and nothing needs a shell, so this
+        works on a distroless image like everything else.
+
+        biome writes one log file per hour of use and never removes any,
+        so rift prunes them: on each connect it deletes files in that
+        directory older than a week. Recent logs stay, which is what you
+        want when a server misbehaved yesterday.
 
                                                               *rift-rust*
 Rust~
@@ -358,6 +381,13 @@ runtime clone of your app container, assembled from `docker inspect`:
                          `/opt/rift`, so nothing is ever copied into a
                          container
     The project          bind-mounted at its own host path
+    Scratch space        only for the few servers that need somewhere to
+                         write: a writable bind mount of
+                         `stdpath('cache')/rift/state/<server>` at
+                         `/opt/rift-state/<server>`. `/opt/rift` itself
+                         stays read-only. rift deletes anything in there
+                         older than a week on each connect, since what
+                         writes to it does not clean up after itself
 
 That last line is the important one. Because the project is mounted at the
 same path the host uses, the server's idea of a project file and Neovim's

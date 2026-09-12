@@ -56,7 +56,7 @@ function M.inject(ctx)
       name = ctx.name,
       bin_mount = ctx.bin_mount,
       -- The cargo build directory, mounted out of rift's host cache.
-      extra_mounts = ctx.resolved.info.extra_mounts,
+      extra_mounts = ctx.extra_mounts,
     }),
     root_dir = ctx.root,
     filetypes = M.filetypes,
