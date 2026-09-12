@@ -53,14 +53,18 @@ local function wait_for(what, fn, timeout)
   error(string.format('timed out after %ds waiting for %s', timeout / 1000, what), 2)
 end
 
---- What clangd itself said, from Neovim's LSP log.
+--- What the server itself said, from Neovim's LSP log.
 ---
---- Neovim records a server's stderr as `"rpc" "<name>" "stderr"` entries, and
---- clangd's default `info` level already names the things worth knowing here:
---- whether it loaded the compilation database, how many commands it enqueued
---- for indexing, and what it indexed or failed to compile. Without this a
---- timeout says only that nothing appeared, which is the least useful half of
---- the story.
+--- clangd's default `info` level names the things worth knowing here: whether
+--- it loaded the compilation database, how many commands it enqueued for
+--- indexing, and what it indexed or failed to compile. Without this a timeout
+--- says only that nothing appeared, which is the least useful half of it.
+---
+--- Matched on `"stderr"` alone, **not** on the server's name. Neovim logs the
+--- entry as `"rpc" <cmd[1]> "stderr"`, and for anything rift starts `cmd[1]`
+--- is `docker` -- so filtering by `"clangd"` matches nothing and looks exactly
+--- like a silent server. Only clangd runs in this suite, so every stderr line
+--- in the log is its own.
 ---@param limit integer how many of the most recent lines to keep
 ---@return string
 local function clangd_said(limit)
@@ -72,12 +76,12 @@ local function clangd_said(limit)
 
   local kept = {}
   for _, line in ipairs(lines) do
-    if line:find('"clangd"', 1, true) and line:find('"stderr"', 1, true) then
+    if line:find('"stderr"', 1, true) then
       kept[#kept + 1] = '    ' .. line:sub(1, 400)
     end
   end
   if #kept == 0 then
-    return '  (clangd wrote nothing to stderr; ' .. #lines .. ' lines in ' .. path .. ')'
+    return string.format('  (no stderr in %s, which holds %d lines)', path, #lines)
   end
   return table.concat(vim.list_slice(kept, math.max(1, #kept - limit + 1)), '\n')
 end
