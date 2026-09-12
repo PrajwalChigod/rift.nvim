@@ -1,0 +1,113 @@
+--- clangd — one adapter for both C and C++.
+---
+--- Three things make it unlike the other servers rift delivers.
+---
+--- **It is a directory, not a binary.** clangd resolves its bundled builtin
+--- headers (`lib/clang/<ver>/include/stddef.h` and friends) relative to its
+--- own location, so the whole package travels together. See
+--- `provision/release_dir.lua`.
+---
+--- **x86_64 glibc only.** Upstream publishes exactly one Linux asset,
+--- `clangd-linux-<version>.zip`, and it is glibc-linked. There is no arm64
+--- Linux build and no musl build, so those images are refused with a
+--- sentence rather than handed a binary that cannot exec. On Apple Silicon
+--- the answer is to run the app container as `linux/amd64`, which rift
+--- already supports and which Docker Desktop emulates.
+---
+--- **It writes.** `--background-index` persists an index to
+--- `<project>/.cache/clangd/index/`, with no flag to move it, so
+--- `languages/c.lua` mounts a directory from the host cache over that path.
+--- The index lands in rift's cache and the repo stays clean.
+local adapters = require('rift.adapters.lsp')
+local c = require('rift.languages.c')
+local run = require('rift.run')
+
+local M = {}
+
+M.name = 'clangd'
+--- C first: it is the language module `lsp.attach` resolves against, and the
+--- two differ only in which compiler they ask the image about.
+M.languages = { 'c', 'cpp' }
+M.filetypes = { 'c', 'cpp', 'objc', 'objcpp', 'cuda' }
+
+M.provision = {
+  kind = 'release_dir',
+  repo = 'clangd/clangd',
+  -- The asset carries the version, not the architecture -- there is only one
+  -- Linux build. `tag` is merged into the platform table by `asset_name`.
+  asset = function(platform)
+    if platform.arch_name ~= 'x86_64' then
+      return nil,
+        string.format(
+          'clangd publishes no Linux %s build -- its only Linux asset is x86_64. '
+            .. "Run this project's container as linux/amd64 (Docker Desktop emulates it "
+            .. 'on Apple Silicon), or install clangd into the image yourself.',
+          platform.arch_name
+        )
+    end
+    if platform.libc == 'musl' then
+      return nil,
+        "clangd's official builds are glibc-linked and this image is musl-based (Alpine). "
+          .. 'Bind a glibc image -- the Debian variants of your base image -- or install '
+          .. 'clangd into the image yourself.'
+    end
+    return string.format('clangd-linux-%s.zip', platform.tag)
+  end,
+  -- Neither build is static, so a cached artifact from a project on the
+  -- other C library must not be reused: see `provision.wrong_libc`.
+  libc_sensitive = true,
+  dir = 'clangd',
+  subdir = 'bin',
+  bin = 'clangd',
+}
+
+M.requires = {
+  { bin = 'cc', why = 'clangd needs the system headers that come with a compiler' },
+}
+
+---@param ctx rift.lsp.Ctx
+---@return table config for `vim.lsp.config()`
+function M.inject(ctx)
+  local info = ctx.resolved.info or {}
+
+  local args = {
+    '--background-index',
+    '--clang-tidy',
+    '--header-insertion=iwyu',
+  }
+  -- Only when there is one. Pointing clangd at a directory with no
+  -- compilation database in it is worse than letting it search.
+  if info.compile_commands then
+    args[#args + 1] = '--compile-commands-dir=' .. info.compile_commands
+  end
+
+  return {
+    cmd = run.argv(ctx.cfg, {
+      app = ctx.app,
+      project = ctx.root,
+      entrypoint = ctx.server_bin,
+      args = args,
+      env = ctx.resolved.env,
+      name = ctx.name,
+      bin_mount = ctx.bin_mount,
+      -- Carries the index directory mounted over `<project>/.cache/clangd`.
+      extra_mounts = ctx.extra_mounts,
+    }),
+    root_dir = ctx.root,
+    filetypes = M.filetypes,
+    -- No `before_init` nulling `processId`: measured 2026-09-12 against
+    -- 22.1.6, clangd answers `initialize` with a `processId` that is not in
+    -- its namespace and keeps running.
+    settings = vim.deepcopy(adapters.overrides(ctx.cfg, M.name).settings or {}),
+  }
+end
+
+--- Where clangd's index goes, for `:checkhealth` and for tests. The layout
+--- belongs to the language module; this is the pointer to it.
+---@param root string
+---@return string
+function M.index_dir(root)
+  return c.index_dir(root)
+end
+
+return M

@@ -35,19 +35,6 @@ function M.asset_name(desc, platform, tag)
   return string.format(desc.asset, platform.arch_name)
 end
 
---- `ctx.platform` plus the image's C library.
----
---- Only on the download path: it costs a container, and the cache hit in
---- `ensure` has to stay a single stat. Assets spelled as a plain pattern
---- never read it, so nothing but a libc-aware adapter pays for it.
----@param ctx rift.provision.Ctx
----@return rift.Platform
-local function platform_with_libc(ctx)
-  return vim.tbl_extend('force', ctx.platform, {
-    libc = provision.libc(ctx.cfg, ctx.app, ctx.root),
-  })
-end
-
 --- Link `bin/<platform>/<bin>` at `found`, relative to the mount root.
 ---@param ctx rift.provision.Ctx
 ---@param found string absolute path inside `ctx.bin_dir`
@@ -72,16 +59,16 @@ end
 function M.ensure(ctx)
   local desc, name = ctx.descriptor, ctx.adapter.name
   local link = ctx.bin_dir .. '/' .. desc.bin
-  local versions = ctx.bin_dir .. '/versions/' .. name
 
   -- Hot path. Whatever is at the link -- our symlink or a binary the
-  -- developer placed by hand -- is what the container will run.
+  -- developer placed by hand -- is what the container will run, unless it
+  -- was installed for a C library this image does not have.
   if ctx.version == 'latest' then
-    if vim.fn.filereadable(link) == 1 then
+    if vim.fn.filereadable(link) == 1 and not provision.wrong_libc(ctx, link) then
       return link, nil
     end
   else
-    local pinned = provision.find_file(versions .. '/' .. ctx.version, desc.bin, 2)
+    local pinned = provision.find_file(provision.version_dir(ctx, ctx.version), desc.bin, 2)
     if pinned then
       return install(ctx, pinned)
     end
@@ -96,7 +83,7 @@ function M.ensure(ctx)
     end
   end
 
-  local asset, aerr = M.asset_name(desc, platform_with_libc(ctx), tag)
+  local asset, aerr = M.asset_name(desc, provision.platform_for(ctx), tag)
   if not asset then
     local msg = string.format('rift: cannot install %s: %s', name, aerr or 'no asset')
     log.error(msg)
@@ -115,7 +102,7 @@ function M.ensure(ctx)
 
   -- A fresh version dir every time: a half-extracted one from an earlier
   -- failure must not be mistaken for a complete install.
-  local dir = versions .. '/' .. tag
+  local dir = provision.version_dir(ctx, tag)
   vim.fn.delete(dir, 'rf')
   vim.fn.mkdir(dir, 'p')
 

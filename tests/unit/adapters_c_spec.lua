@@ -1,0 +1,301 @@
+--- The clangd adapter and the `release_dir` delivery kind it needs: a server
+--- that cannot be separated from the directory it ships in, and that is
+--- published for exactly one Linux platform.
+local adapters = require('rift.adapters.lsp')
+local lsp = require('rift.lsp')
+local provision = require('rift.provision')
+local release_dir = require('rift.provision.release_dir')
+local run = require('rift.run')
+local static_binary = require('rift.provision.static_binary')
+
+local APP = {
+  id = '3f2a9c1b7e44d8b6a1e2f3a4c5d6e7f8091a2b3c4d5e6f7a8b9c0d1e2f3a4b5c',
+  name = 'build-1',
+  image = 'sha256:' .. string.rep('a', 64),
+  image_ref = 'gcc:14',
+  running = true,
+  user = '',
+  env = { 'PATH=/usr/bin:/bin' },
+  workdir = '/src',
+  mounts = {},
+  platform = 'linux/amd64',
+}
+
+local ROOT = '/Users/me/proj'
+local DESC = require('rift.adapters.lsp.clangd').provision
+
+local function cfg()
+  return { docker = { bin = 'docker', args = {} }, run = { extra_args = {} } }
+end
+
+---@param info table?
+local function inject(info)
+  local adapter = assert(adapters.get('clangd'))
+  local resolved = { language = 'c', env = {}, workdir = ROOT, info = info or {} }
+  local mounts, state = lsp.mounts(resolved, adapter)
+  return adapter.inject({
+    cfg = cfg(),
+    app = APP,
+    root = ROOT,
+    resolved = resolved,
+    server_bin = '/opt/rift/clangd/bin/clangd',
+    name = run.name(ROOT, 'clangd'),
+    bin_mount = '/cache/bin/linux-amd64',
+    extra_mounts = mounts,
+    state_dir = state,
+  })
+end
+
+local function binds(argv)
+  local out = {}
+  for i, a in ipairs(argv) do
+    if a == '-v' then
+      out[#out + 1] = argv[i + 1]
+    end
+  end
+  return out
+end
+
+---@param arch string
+---@param libc string
+local function asset(arch, libc)
+  local platform = assert(provision.platform({ platform = arch }))
+  return static_binary.asset_name(
+    DESC,
+    vim.tbl_extend('force', platform, { libc = libc }),
+    '22.1.6'
+  )
+end
+
+describe('rift.adapters.lsp.clangd', function()
+  local cache, original_cache_dir, original_system
+
+  before_each(function()
+    cache = vim.fn.tempname()
+    vim.fn.mkdir(cache, 'p')
+    original_cache_dir = run.cache_dir
+    run.cache_dir = function()
+      return cache
+    end
+    original_system = vim.system
+  end)
+
+  after_each(function()
+    vim.system = original_system
+    run.cache_dir = original_cache_dir
+    vim.fn.delete(cache, 'rf')
+  end)
+
+  describe('registration', function()
+    it('serves both languages from one adapter', function()
+      assert.is_true(vim.tbl_contains(adapters.candidates('c'), 'clangd'))
+      assert.is_true(vim.tbl_contains(adapters.candidates('cpp'), 'clangd'))
+      assert.same({ 'clangd' }, adapters.for_language(cfg(), 'c'))
+      assert.same({ 'clangd' }, adapters.for_language(cfg(), 'cpp'))
+    end)
+
+    it('resolves against C, and covers the C-family filetypes', function()
+      local adapter = assert(adapters.get('clangd'))
+      -- `lsp.attach` resolves the first language; the two differ only in
+      -- which compiler they ask the image about.
+      assert.equals('c', adapter.languages[1])
+      for _, ft in ipairs({ 'c', 'cpp', 'objc', 'objcpp', 'cuda' }) do
+        assert.is_true(vim.tbl_contains(adapter.filetypes, ft), 'missing ' .. ft)
+      end
+    end)
+
+    it('declares the compiler it needs from the image', function()
+      local requires = assert(adapters.get('clangd')).requires
+      assert.equals('cc', requires[1].bin)
+      assert.is_truthy(requires[1].why:match('headers'))
+    end)
+  end)
+
+  describe('the release asset', function()
+    it('names the version, because there is only one Linux build', function()
+      assert.equals('clangd-linux-22.1.6.zip', asset('linux/amd64', 'gnu'))
+    end)
+
+    it('refuses arm64, which upstream does not publish', function()
+      local name, err = asset('linux/arm64', 'gnu')
+      assert.is_nil(name)
+      assert.is_truthy(err:match('aarch64'), err)
+      assert.is_truthy(err:match('linux/amd64'), err)
+    end)
+
+    it('refuses a musl image, because the build is glibc-linked', function()
+      local name, err = asset('linux/amd64', 'musl')
+      assert.is_nil(name)
+      assert.is_truthy(err:match('glibc'), err)
+      assert.is_truthy(err:match('Alpine'), err)
+    end)
+  end)
+
+  describe('the argv', function()
+    it('enters through the package directory, not a bare binary', function()
+      local conf = inject()
+      assert.equals(
+        '/opt/rift/clangd/bin/clangd',
+        conf.cmd[vim.fn.index(conf.cmd, '--entrypoint') + 2]
+      )
+      assert.equals(ROOT, conf.root_dir)
+    end)
+
+    it('passes the indexing flags', function()
+      local cmd = inject().cmd
+      for _, flag in ipairs({ '--background-index', '--clang-tidy', '--header-insertion=iwyu' }) do
+        assert.is_true(vim.tbl_contains(cmd, flag), 'missing ' .. flag)
+      end
+    end)
+
+    it('points at the compilation database only when there is one', function()
+      local with = inject({ compile_commands = ROOT .. '/build' })
+      assert.is_true(vim.tbl_contains(with.cmd, '--compile-commands-dir=' .. ROOT .. '/build'))
+
+      -- Pointing clangd at a directory with no database in it is worse than
+      -- letting it search.
+      for _, a in ipairs(inject().cmd) do
+        assert.is_nil(a:match('^%-%-compile%-commands%-dir='), a)
+      end
+    end)
+
+    it('mounts the index directory over the path clangd insists on', function()
+      local host = cache .. '/index/proj-abc'
+      local conf = inject({
+        extra_mounts = { { source = host, dst = ROOT .. '/.cache/clangd' } },
+      })
+      assert.is_true(vim.tbl_contains(binds(conf.cmd), host .. ':' .. ROOT .. '/.cache/clangd'))
+    end)
+
+    it('does not null processId: clangd has no pid watchdog', function()
+      -- Measured against 22.1.6: it keeps running with a foreign processId.
+      assert.is_nil(inject().before_init)
+    end)
+  end)
+
+  describe('release_dir', function()
+    it('climbs out of the binary to find the package root', function()
+      assert.equals(
+        '/x/clangd_22.1.6',
+        release_dir.package_root('/x/clangd_22.1.6/bin/clangd', 'bin')
+      )
+      -- A multi-segment subdir climbs once per segment, so a descriptor
+      -- never has to name the versioned directory.
+      assert.equals('/x/pkg', release_dir.package_root('/x/pkg/a/b/clangd', 'a/b'))
+    end)
+
+    it('reports the in-container and host paths from the layout', function()
+      assert.equals('/opt/rift/clangd/bin/clangd', release_dir.server_bin(DESC))
+      assert.equals('/c/bin/clangd/bin/clangd', release_dir.host_bin('/c/bin', DESC))
+      assert.same(
+        { { path = '/c/bin/clangd/bin/clangd', what = 'clangd' } },
+        release_dir.host_artifacts('/c/bin', DESC)
+      )
+    end)
+
+    --- A real zip shaped like clangd's: everything under `clangd_<ver>/`,
+    --- with the builtin headers that must travel with the binary.
+    ---@return string archive
+    local function fixture_zip()
+      local src = vim.fn.tempname()
+      vim.fn.mkdir(src .. '/clangd_22.1.6/bin', 'p')
+      vim.fn.mkdir(src .. '/clangd_22.1.6/lib/clang/22/include', 'p')
+      vim.fn.writefile({ '#!/bin/sh' }, src .. '/clangd_22.1.6/bin/clangd')
+      vim.fn.writefile({ 'typedef int x;' }, src .. '/clangd_22.1.6/lib/clang/22/include/stddef.h')
+      local archive = vim.fn.tempname() .. '.zip'
+      assert.equals(
+        0,
+        original_system({ 'zip', '-qr', archive, 'clangd_22.1.6' }, { cwd = src }):wait().code
+      )
+      vim.fn.delete(src, 'rf')
+      return archive
+    end
+
+    --- Stub the network (release lookup, download) and the one docker call
+    --- provisioning makes -- the musl loader probe behind `provision.libc`.
+    ---@param archive string
+    ---@param loader_code integer 127 when the image has no musl loader
+    local function stub(archive, loader_code)
+      vim.system = function(argv, ...)
+        if argv[1] == 'docker' then
+          return {
+            wait = function()
+              return { code = loader_code, stdout = '', stderr = '' }
+            end,
+          }
+        end
+        if argv[1] ~= 'curl' then
+          return original_system(argv, ...)
+        end
+        local dest
+        for i, a in ipairs(argv) do
+          if a == '-o' then
+            dest = argv[i + 1]
+          end
+        end
+        if dest then
+          vim.fn.mkdir(vim.fs.dirname(dest), 'p')
+          vim.uv.fs_copyfile(archive, dest)
+          return {
+            wait = function()
+              return { code = 0, stdout = '', stderr = '' }
+            end,
+          }
+        end
+        return {
+          wait = function()
+            return { code = 0, stdout = vim.json.encode({ tag_name = '22.1.6' }), stderr = '' }
+          end,
+        }
+      end
+    end
+
+    it('extracts a versioned package and links the directory, not the file', function()
+      local archive = fixture_zip()
+      stub(archive, 127) -- no musl loader: a glibc image
+
+      local bin, err = provision.ensure(cfg(), APP, assert(adapters.get('clangd')), { root = ROOT })
+
+      assert.is_nil(err)
+      assert.equals('/opt/rift/clangd/bin/clangd', bin)
+
+      local bin_dir = cache .. '/bin/linux-amd64'
+      local target = vim.uv.fs_readlink(bin_dir .. '/clangd')
+      -- The C library is part of the path, not just of the asset name.
+      assert.equals('versions/clangd/gnu/22.1.6/clangd_22.1.6', target)
+      assert.is_nil(target:match('^/'), 'the link is resolved inside the container')
+
+      -- The whole point of this kind: the headers came along, beside the
+      -- binary, through the same link.
+      assert.equals(1, vim.fn.executable(bin_dir .. '/clangd/bin/clangd'))
+      assert.equals(1, vim.fn.filereadable(bin_dir .. '/clangd/lib/clang/22/include/stddef.h'))
+
+      vim.fn.delete(archive)
+    end)
+
+    it('does not hand a cached glibc build to a musl image', function()
+      local archive = fixture_zip()
+      stub(archive, 127)
+
+      -- Install for a glibc image first, exactly as a developer's other
+      -- project would have.
+      assert.is_truthy(
+        provision.ensure(cfg(), APP, assert(adapters.get('clangd')), { root = ROOT })
+      )
+      assert.equals(1, vim.fn.executable(cache .. '/bin/linux-amd64/clangd/bin/clangd'))
+
+      -- Now the same platform, same cache, a musl image. The hot path is a
+      -- stat on that link; without the libc check it would be reused and
+      -- exec straight into a 127.
+      stub(archive, 0) -- the musl loader is present
+      local musl = vim.tbl_extend('force', APP, { image = 'sha256:' .. string.rep('b', 64) })
+      local bin, err =
+        provision.ensure(cfg(), musl, assert(adapters.get('clangd')), { root = ROOT })
+
+      assert.is_nil(bin)
+      assert.is_truthy(err:match('glibc'), err)
+
+      vim.fn.delete(archive)
+    end)
+  end)
+end)

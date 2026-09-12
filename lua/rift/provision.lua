@@ -77,6 +77,46 @@ function M.bin_mount(app)
   return run.bin_mount(app), nil
 end
 
+--- A writable per-project directory in the host cache, created on demand.
+---
+--- For the servers that insist on writing beside the source: cargo builds
+--- into `<project>/target`, clangd's background index into
+--- `<project>/.cache/clangd`. Under path parity those are the developer's
+--- own directories, so rift points each server at one of its own instead and
+--- mounts it where the server expects to write. Nothing lands in the repo,
+--- a host-run `cargo build` and the container never fight over the same
+--- artifacts, and the cache outlives both the tooling container and a
+--- `docker compose down -v`.
+---
+--- The basename is for a human reading `du` or `docker inspect`; the digest
+--- is what makes it unique, since two checkouts may share a name.
+---@param kind string cache subdirectory, e.g. `"target"` or `"index"`
+---@param root string host project path
+---@param scope string? extra segment, for state that is not portable between
+---  platforms -- cargo artifacts are per target triple, an index is not
+---@return string host_dir
+function M.project_dir(kind, root, scope)
+  local key = string.format(
+    '%s-%s',
+    (vim.fs.basename(vim.fs.normalize(root)):gsub('[^%w_.%-]', '-')),
+    vim.fn.sha256(root):sub(1, 12)
+  )
+
+  local parts = { run.cache_dir(), kind }
+  if scope and scope ~= '' then
+    parts[#parts + 1] = scope
+  end
+  parts[#parts + 1] = key
+
+  local dir = table.concat(parts, '/')
+  vim.fn.mkdir(dir, 'p')
+  -- The container runs as the app's user, whose uid need not be the host
+  -- user's, and the server must be able to write here. rift's own cache
+  -- directory, so the permission stays scoped to it.
+  vim.uv.fs_chmod(dir, 511) -- 0777
+  return dir
+end
+
 --- How long a scratch file is kept. A week is long enough to still have the
 --- log for a server that misbehaved yesterday, and short enough that the
 --- directory cannot grow without bound.
@@ -407,6 +447,65 @@ function M.climb(base, link)
   local rest = link:sub(#base + 2)
   local _, depth = rest:gsub('/', '')
   return string.rep('../', depth)
+end
+
+--- `ctx.platform` plus the image's C library, for choosing an asset.
+---
+--- Only ever called on the download path: it costs a container, and every
+--- kind's cache hit has to stay a single stat. An asset spelled as a plain
+--- pattern never reads `libc`, so nothing but a libc-aware adapter pays.
+---@param ctx rift.provision.Ctx
+---@return rift.Platform
+function M.platform_for(ctx)
+  return vim.tbl_extend('force', ctx.platform, {
+    libc = M.libc(ctx.cfg, ctx.app, ctx.root),
+  })
+end
+
+--- Where a version is unpacked, under the mount.
+---
+--- For a **libc-sensitive** server the C library is part of the path, not
+--- just of the asset name. The cache is keyed by platform, so one
+--- `bin/linux-amd64` directory serves a Debian project and an Alpine one on
+--- the same machine -- and without this the first install would win and the
+--- second would silently get a binary that cannot exec.
+---@param ctx rift.provision.Ctx
+---@param tag string
+---@return string
+function M.version_dir(ctx, tag)
+  local base = ctx.bin_dir .. '/versions/' .. ctx.adapter.name
+  if not ctx.descriptor.libc_sensitive then
+    return base .. '/' .. tag
+  end
+  return string.format('%s/%s/%s', base, M.libc(ctx.cfg, ctx.app, ctx.root), tag)
+end
+
+--- Whether what is linked at `link` was installed for a different C library
+--- than this image provides.
+---
+--- The hot path is a stat on that link, so without this check a cached
+--- artifact is reused for any image of the same platform. Only asked for a
+--- libc-sensitive server, and `libc` is memoised per image, so it costs one
+--- container on the first attach of a session -- the same price the
+--- `requires` preflight already pays.
+---
+--- A link rift did not write -- a binary the developer placed by hand -- is
+--- left alone: they know what they installed.
+---@param ctx rift.provision.Ctx
+---@param link string
+---@return boolean
+function M.wrong_libc(ctx, link)
+  if not ctx.descriptor.libc_sensitive then
+    return false
+  end
+
+  local target = vim.uv.fs_readlink(link)
+  if not target then
+    return false
+  end
+
+  local want = '/' .. M.libc(ctx.cfg, ctx.app, ctx.root) .. '/'
+  return not target:find(want, 1, true)
 end
 
 ---@class rift.provision.Ctx

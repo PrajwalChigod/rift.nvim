@@ -12,7 +12,7 @@
 --- What this module does own is the **build directory**, below.
 local languages = require('rift.languages')
 local log = require('rift.log')
-local run = require('rift.run')
+local provision = require('rift.provision')
 
 local M = {}
 
@@ -50,28 +50,10 @@ local function target_dir(app, root)
     return nil
   end
 
-  -- The basename is for a human reading `docker inspect` or `du`; the digest
-  -- is what makes it unique, since two checkouts may share a name. Per
-  -- platform as well: an amd64 image under Rosetta and a native arm64 one
-  -- produce artifacts for different targets.
-  local key = string.format(
-    '%s-%s',
-    vim.fs.basename(vim.fs.normalize(root)):gsub('[^%w_.%-]', '-'),
-    vim.fn.sha256(root):sub(1, 12)
-  )
-  local dir = string.format(
-    '%s/target/%s/%s',
-    run.cache_dir(),
-    (app.platform or 'unknown'):gsub('/', '-'),
-    key
-  )
-
-  vim.fn.mkdir(dir, 'p')
-  -- The container runs as the app's user, whose uid need not be the host
-  -- user's -- and cargo must be able to write here or every `cargo check`
-  -- fails. rift's own cache directory, so the permission stays scoped to it.
-  vim.uv.fs_chmod(dir, 511) -- 0777
-  return dir
+  -- Scoped by platform as well as project: an amd64 image under Rosetta and
+  -- a native arm64 one produce artifacts for different targets, and sharing
+  -- one directory between them would make every switch a full rebuild.
+  return provision.project_dir('target', root, (app.platform or 'unknown'):gsub('/', '-'))
 end
 
 ---@param cfg table

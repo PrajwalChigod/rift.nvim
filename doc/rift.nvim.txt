@@ -236,6 +236,13 @@ languages.enabled~
         `Cargo.toml` for Rust, `CMakeLists.txt` or `compile_commands.json`
         for C.
 
+languages.c.build_dir~
+        Where your `compile_commands.json` is, relative to the project
+        root. Without it rift looks at the root and then in `build`,
+        `out` and `cmake-build-debug`, and warns if it finds none --
+        clangd still runs, but it guesses compiler flags and may report
+        errors your build does not.
+
 languages.python.interpreter~
         Which interpreter in the image to introspect. `"auto"` (the
         default) prefers `$VIRTUAL_ENV/bin/python` from the container's
@@ -249,8 +256,8 @@ adapters.lsp.<language>~
 
         Without one, rift attaches the servers for that language you have
         already enabled in Neovim, and falls back to its own default
-        (`ty` for Python, `gopls` for Go, `rust_analyzer` for Rust) when
-        you have enabled none of them. JavaScript and TypeScript are decided differently -- see
+        (`ty` for Python, `gopls` for Go, `rust_analyzer` for Rust,
+        `clangd` for C and C++) when you have enabled none of them. JavaScript and TypeScript are decided differently -- see
         |rift-typescript| below. That
         fallback stays dynamic: nothing is written to `.rift.json` unless
         there was something real to detect, so a project bound today
@@ -270,7 +277,8 @@ adapters.lsp.overrides.<server>.version~
 
         Spell it the way the server's own source does: a GitHub release
         tag for `ty` and `ruff`, a dated one (`"2026-09-07"`) for
-        `rust_analyzer`, the scoped release tag for `biome`
+        `rust_analyzer`, a plain version for `clangd` (`"22.1.6"`), the
+        scoped release tag for `biome`
         (`"@biomejs/biome@2.5.13"`), an npm version for `pyright`, a Go
         module version (leading `v`) for `gopls`.
 
@@ -327,6 +335,28 @@ JavaScript and TypeScript~
         so rift prunes them: on each connect it deletes files in that
         directory older than a week. Recent logs stay, which is what you
         want when a server misbehaved yesterday.
+
+                                                                 *rift-c*
+C and C++~
+        One `clangd` serves both, taking its flags from
+        `compile_commands.json` (see `languages.c.build_dir`). The two
+        language modules differ only in which compiler rift asks your
+        image about, `cc` or `c++`.
+
+        clangd **writes**: `--background-index` persists an index to
+        `<project>/.cache/clangd/index/`, and no flag moves it. rift
+        mounts a directory from its own cache over that path, so the
+        index lands in `stdpath('cache')/rift/index/` instead. Docker
+        creates the mountpoint, so an empty `.cache/clangd` appears in
+        your project -- nothing is ever written into it, and git does not
+        track empty directories.
+
+        Upstream publishes exactly one Linux build, x86_64 and
+        glibc-linked. On an arm64 image, or a musl one such as Alpine,
+        rift declines and names the alternative rather than installing a
+        binary that cannot start: run the container as `linux/amd64`
+        (Docker Desktop emulates this on Apple Silicon), or install
+        clangd into the image yourself.
 
                                                               *rift-rust*
 Rust~

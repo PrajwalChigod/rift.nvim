@@ -1,0 +1,9 @@
+# A musl image that nevertheless has a C compiler.
+#
+# It exists to be refused: clangd's only Linux release is glibc-linked, so
+# rift must decline here rather than install a binary that cannot exec. The
+# compiler matters -- without it the `requires` preflight would refuse first,
+# for a different reason, and the test would pass without proving anything.
+FROM alpine:3.22
+
+RUN apk add --no-cache build-base

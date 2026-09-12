@@ -19,6 +19,8 @@ local DEFAULTS = {
   go = { 'gopls' },
   javascript = { 'vtsls' },
   rust = { 'rust_analyzer' },
+  c = { 'clangd' },
+  cpp = { 'clangd' },
 }
 
 --- What this Neovim had enabled the first time each language was asked

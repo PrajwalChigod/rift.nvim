@@ -1,0 +1,354 @@
+--- End-to-end for clangd: the `release_dir` kind delivering a server that
+--- cannot be separated from its bundled headers, the background index kept
+--- out of the project, and the refusal on an image whose libc cannot run it.
+---
+--- Both fixture containers are **linux/amd64**, because clangd publishes
+--- exactly one Linux asset and it is x86_64 glibc. On an arm64 host docker
+--- emulates them, which is the same answer rift gives a developer there.
+---
+--- Requires `tests/integration/setup.sh` to have run. Skipped unless
+--- `RIFT_INTEGRATION` is set; `make test-integration` sets it.
+local config = require('rift.config')
+
+local CONTAINER = os.getenv('RIFT_IT_C_CONTAINER') or 'rift-it-c-app'
+local MUSL_CONTAINER = os.getenv('RIFT_IT_C_MUSL_CONTAINER') or 'rift-it-c-musl'
+
+--- A 109 MB release on a cold cache, then clangd parsing the preamble --
+--- under emulation on an arm64 host, both are slow.
+local TIMEOUT = 600000
+
+local enabled = os.getenv('RIFT_INTEGRATION')
+if not enabled or enabled == '' then
+  describe('rift integration (c)', function()
+    pending('set RIFT_INTEGRATION=1 and run tests/integration/setup.sh first', function() end)
+  end)
+  return
+end
+
+---@param ms integer
+local function breathe(ms)
+  vim.wait(ms, function()
+    return false
+  end)
+end
+
+---@param ... string
+local function sh(...)
+  local result = vim.system({ ... }, { text = true }):wait()
+  return vim.trim(result.stdout or ''), result.code
+end
+
+---@param what string
+---@param fn fun(): boolean
+local function wait_for(what, fn)
+  local deadline = vim.uv.now() + TIMEOUT
+  repeat
+    if fn() then
+      return
+    end
+    breathe(500)
+  until vim.uv.now() > deadline
+  error(string.format('timed out after %ds waiting for %s', TIMEOUT / 1000, what), 2)
+end
+
+---@return string
+local function fixture_dir()
+  local this = vim.fn.fnamemodify(debug.getinfo(1, 'S').source:sub(2), ':p')
+  return vim.fs.dirname(this) .. '/cfixture'
+end
+
+local FIXTURE = fixture_dir()
+local MAIN = FIXTURE .. '/main.c'
+
+---@return string[] names
+local function tooling_containers()
+  local stdout = sh(
+    'docker',
+    'ps',
+    '--filter',
+    'label=rift.project=' .. FIXTURE,
+    '--filter',
+    'label=rift.session=' .. vim.fn.getpid(),
+    '--format',
+    '{{.Names}}'
+  )
+  return vim.split(stdout, '\n', { plain = true, trimempty = true })
+end
+
+---@return table? client
+local function clangd()
+  return vim.lsp.get_clients({ name = 'clangd' })[1]
+end
+
+--- Capture what rift reports instead of letting it render: a multi-line
+--- error at ERROR level puts headless Neovim on the hit-enter prompt.
+---@param fn fun()
+---@return string[] errors
+local function capturing_errors(fn)
+  local log = require('rift.log')
+  local original = log.error
+  local errors = {}
+  log.error = function(msg)
+    errors[#errors + 1] = msg
+  end
+  local ok, err = pcall(fn)
+  log.error = original
+  if not ok then
+    error(err, 0)
+  end
+  return errors
+end
+
+for _, name in ipairs({ CONTAINER, MUSL_CONTAINER }) do
+  local running = sh('docker', 'ps', '--filter', 'name=^' .. name .. '$', '--format', '{{.Names}}')
+  if running ~= name then
+    describe('rift integration (c)', function()
+      it('needs the fixture containers', function()
+        error(string.format('`%s` is not running -- run tests/integration/setup.sh first', name), 0)
+      end)
+    end)
+    return
+  end
+end
+
+describe('rift integration (c, clangd)', function()
+  local main_buf
+  local prepared = false
+
+  --- Write the compilation database with this checkout's real paths.
+  ---
+  --- It cannot be committed: `directory` and `file` are absolute, and under
+  --- path parity they have to match the host path the server is rooted at,
+  --- which differs between a laptop and a CI runner. Real projects generate
+  --- it for the same reason.
+  local function write_compile_commands()
+    local entries = {}
+    for _, file in ipairs({ 'main.c', 'util.c' }) do
+      entries[#entries + 1] = {
+        directory = FIXTURE,
+        command = 'cc -std=c11 -c ' .. file,
+        file = FIXTURE .. '/' .. file,
+      }
+    end
+    vim.fn.writefile({ vim.json.encode(entries) }, FIXTURE .. '/compile_commands.json')
+  end
+
+  local function prepare()
+    if prepared then
+      return
+    end
+    prepared = true
+
+    write_compile_commands()
+    assert.is_true(config.save(FIXTURE, { version = 1 }), 'could not write the fixture .rift.json')
+
+    vim.cmd('filetype on')
+    vim.cmd('runtime plugin/rift.lua')
+
+    vim.cmd('edit ' .. vim.fn.fnameescape(MAIN))
+    main_buf = vim.api.nvim_get_current_buf()
+
+    assert.equals('c', vim.bo[main_buf].filetype)
+    assert.equals(FIXTURE, config.root(), 'the fixture must be its own project root')
+  end
+
+  local function ensure_attached()
+    prepare()
+    if clangd() then
+      return
+    end
+
+    if (config.load(FIXTURE).container or {}).name then
+      vim.cmd('RiftConnect')
+    else
+      vim.cmd('RiftInit ' .. CONTAINER)
+    end
+
+    wait_for('the clangd client to attach', function()
+      return clangd() ~= nil
+    end)
+  end
+
+  before_each(prepare)
+
+  it('delivers the package directory, headers and all, and attaches', function()
+    ensure_attached()
+
+    local c = clangd()
+    assert.is_truthy(c, 'clangd did not attach')
+    assert.is_true(vim.lsp.buf_is_attached(main_buf, c.id), 'clangd is not on the buffer')
+    assert.equals('docker', c.config.cmd[1], 'clangd is not running through docker')
+    assert.is_true(
+      vim.tbl_contains(c.config.cmd, '/opt/rift/clangd/bin/clangd'),
+      'clangd is not entered from its package directory: ' .. vim.inspect(c.config.cmd)
+    )
+
+    local bin_mount
+    for _, a in ipairs(c.config.cmd) do
+      bin_mount = a:match('^(.*):/opt/rift:ro$') or bin_mount
+    end
+    assert.is_truthy(bin_mount, 'no /opt/rift mount in the argv')
+    assert.equals(1, vim.fn.executable(bin_mount .. '/clangd/bin/clangd'))
+
+    -- The reason this is a directory kind at all: clangd resolves its
+    -- builtin headers relative to itself and fails on the first #include
+    -- without them.
+    local builtins = vim.fn.glob(bin_mount .. '/clangd/lib/clang/*/include/stddef.h', false, true)
+    assert.is_true(#builtins > 0, 'the bundled headers did not come with the binary')
+  end)
+
+  it('reports the planted error, having read the compilation database', function()
+    ensure_attached()
+
+    wait_for('diagnostics to arrive', function()
+      return #vim.diagnostic.get(main_buf) > 0
+    end)
+    breathe(2000)
+
+    local messages = vim.tbl_map(function(d)
+      return d.message
+    end, vim.diagnostic.get(main_buf))
+
+    local planted = vim.tbl_filter(function(m)
+      return m:match('[Ii]ncompatible pointer to integer conversion') ~= nil
+    end, messages)
+    assert.is_true(#planted > 0, 'expected the planted error, got: ' .. vim.inspect(messages))
+
+    -- A missing `stdio.h` would mean the bundled headers or the image's
+    -- system headers are not reachable -- the whole point of running next to
+    -- the container.
+    local unresolved = vim.tbl_filter(function(m)
+      return m:match("'stdio.h' file not found") or m:match("'util.h' file not found")
+    end, messages)
+    assert.equals(0, #unresolved, 'headers did not resolve: ' .. vim.inspect(unresolved))
+  end)
+
+  it('opens a system header read-only through the shim', function()
+    ensure_attached()
+
+    local position
+    for i, line in ipairs(vim.api.nvim_buf_get_lines(main_buf, 0, -1, false)) do
+      local col = line:find('printf(', 1, true)
+      if col then
+        position = { line = i - 1, character = col + 1 }
+        break
+      end
+    end
+    assert.is_truthy(position, '`printf` is not in the fixture')
+
+    local location
+    wait_for('a definition for printf', function()
+      local responses = vim.lsp.buf_request_sync(main_buf, 'textDocument/definition', {
+        textDocument = { uri = vim.uri_from_bufnr(main_buf) },
+        position = position,
+      }, 20000)
+      for _, r in pairs(responses or {}) do
+        local result = r.result
+        if result and not vim.tbl_isempty(result) then
+          location = vim.islist(result) and result[1] or result
+          return true
+        end
+      end
+      return false
+    end)
+
+    local uri = location.uri or location.targetUri
+    -- The system headers live in the image and nowhere on the host: exactly
+    -- the out-of-mount case.
+    assert.is_truthy(uri:match('/usr/include/'), 'expected a system header URI, got ' .. uri)
+
+    vim.lsp.util.show_document(location, 'utf-8', { focus = true })
+    local header = vim.api.nvim_get_current_buf()
+
+    assert.equals(vim.uri_to_fname(uri), vim.api.nvim_buf_get_name(header))
+    assert.is_true(vim.bo[header].readonly, 'the fetched buffer is writable')
+    assert.is_false(vim.bo[header].modifiable, 'the fetched buffer is modifiable')
+    assert.is_true(vim.api.nvim_buf_line_count(header) > 1, 'the fetched buffer is empty')
+
+    vim.api.nvim_set_current_buf(main_buf)
+  end)
+
+  it("indexes into rift's cache, leaving the project empty", function()
+    ensure_attached()
+
+    local index = require('rift.languages.c').index_dir(FIXTURE)
+    assert.is_nil(index:match('^' .. vim.pesc(FIXTURE)), 'the index directory is in the project')
+
+    wait_for('clangd to write its index', function()
+      return #vim.fn.glob(index .. '/index/*.idx', false, true) > 0
+    end)
+
+    -- Docker creates the mountpoint, so `.cache/clangd` exists in the
+    -- project -- but empty. Nothing clangd wrote landed there, and git does
+    -- not track empty directories.
+    assert.same({}, vim.fn.glob(FIXTURE .. '/.cache/clangd/*', false, true))
+  end)
+
+  it('takes the tooling container down on :RiftDisconnect', function()
+    ensure_attached()
+
+    local log = require('rift.log')
+    local original = log.warn
+    local warnings = {}
+    log.warn = function(msg)
+      warnings[#warnings + 1] = msg
+    end
+
+    local ok, err = pcall(vim.cmd, 'RiftDisconnect')
+    log.warn = original
+    assert.is_true(ok, tostring(err))
+
+    local outlived = vim.tbl_filter(function(m)
+      return m:match('outlived its client') ~= nil
+    end, warnings)
+    assert.same({}, outlived)
+    assert.same({}, tooling_containers())
+  end)
+end)
+
+describe('rift integration (c, musl image)', function()
+  before_each(function()
+    require('rift.lsp').detach('clangd')
+    require('rift.lsp').forget()
+    require('rift.adapters.lsp').forget()
+    assert.is_true(config.save(FIXTURE, { version = 1 }))
+
+    vim.cmd('filetype on')
+    vim.cmd('runtime plugin/rift.lua')
+
+    -- The fixture buffer has to stay current: `config.root()` walks up from
+    -- it, and with no buffer open it finds rift's own checkout instead --
+    -- which has no C sources, so clangd would never be considered and the
+    -- refusal this asserts would never be reached.
+    vim.cmd('edit ' .. vim.fn.fnameescape(MAIN))
+    assert.equals(FIXTURE, config.root(), 'the fixture must be its own project root')
+  end)
+
+  it('refuses, naming the libc and what to do instead', function()
+    local errors = capturing_errors(function()
+      vim.cmd('RiftInit ' .. MUSL_CONTAINER)
+    end)
+
+    assert.is_true(#errors > 0, 'rift installed clangd for a musl image')
+
+    local refusal
+    for _, msg in ipairs(errors) do
+      if msg:match('glibc') then
+        refusal = msg
+      end
+    end
+    assert.is_truthy(refusal, 'no refusal reported, got: ' .. vim.inspect(errors))
+    assert.is_truthy(refusal:match('Alpine'), refusal)
+
+    -- The image has `cc`, so this is the libc refusal and not the `requires`
+    -- preflight firing first for a different reason.
+    assert.is_nil(refusal:match('runtime%-only build stage'), refusal)
+  end)
+
+  it('starts no container for a server it refused', function()
+    capturing_errors(function()
+      vim.cmd('RiftInit ' .. MUSL_CONTAINER)
+    end)
+    assert.same({}, tooling_containers())
+  end)
+end)
