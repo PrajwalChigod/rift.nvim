@@ -40,15 +40,46 @@ end
 
 ---@param what string
 ---@param fn fun(): boolean
-local function wait_for(what, fn)
-  local deadline = vim.uv.now() + TIMEOUT
+---@param timeout integer? milliseconds, default `TIMEOUT`
+local function wait_for(what, fn, timeout)
+  timeout = timeout or TIMEOUT
+  local deadline = vim.uv.now() + timeout
   repeat
     if fn() then
       return
     end
     breathe(500)
   until vim.uv.now() > deadline
-  error(string.format('timed out after %ds waiting for %s', TIMEOUT / 1000, what), 2)
+  error(string.format('timed out after %ds waiting for %s', timeout / 1000, what), 2)
+end
+
+--- What clangd itself said, from Neovim's LSP log.
+---
+--- Neovim records a server's stderr as `"rpc" "<name>" "stderr"` entries, and
+--- clangd's default `info` level already names the things worth knowing here:
+--- whether it loaded the compilation database, how many commands it enqueued
+--- for indexing, and what it indexed or failed to compile. Without this a
+--- timeout says only that nothing appeared, which is the least useful half of
+--- the story.
+---@param limit integer how many of the most recent lines to keep
+---@return string
+local function clangd_said(limit)
+  local path = vim.lsp.log.get_filename()
+  local ok, lines = pcall(vim.fn.readfile, path)
+  if not ok or type(lines) ~= 'table' then
+    return '  (no readable LSP log at ' .. tostring(path) .. ')'
+  end
+
+  local kept = {}
+  for _, line in ipairs(lines) do
+    if line:find('"clangd"', 1, true) and line:find('"stderr"', 1, true) then
+      kept[#kept + 1] = '    ' .. line:sub(1, 400)
+    end
+  end
+  if #kept == 0 then
+    return '  (clangd wrote nothing to stderr; ' .. #lines .. ' lines in ' .. path .. ')'
+  end
+  return table.concat(vim.list_slice(kept, math.max(1, #kept - limit + 1)), '\n')
 end
 
 ---@return string
@@ -286,18 +317,23 @@ describe('rift integration (c, clangd)', function()
     -- failures with different fixes, and a bare timeout distinguishes
     -- neither. A dead server is reported at once instead of costing the full
     -- wait, which is how this test burned ten minutes on CI saying nothing.
+    -- Bounded well below the file timeout: measured against this same image
+    -- and fixture, clangd writes its first shards about a second after it
+    -- loads the compilation database. Ten minutes of waiting only ever bought
+    -- a slower failure.
     local ok, err = pcall(wait_for, 'clangd to write its index', function()
       assert(clangd(), 'the clangd client exited while waiting for its index')
       return #vim.fn.glob(index .. '/index/*.idx', false, true) > 0
-    end)
+    end, 180000)
     assert.is_true(
       ok,
       string.format(
-        '%s\n  in rift cache %s: %s\n  in the project: %s',
+        '%s\n  in rift cache %s: %s\n  in the project: %s\n  clangd said:\n%s',
         tostring(err),
         index,
         vim.inspect(vim.fn.glob(index .. '/**/*', false, true)),
-        vim.inspect(vim.fn.glob(FIXTURE .. '/.cache/**/*', false, true))
+        vim.inspect(vim.fn.glob(FIXTURE .. '/.cache/**/*', false, true)),
+        clangd_said(40)
       )
     )
 
