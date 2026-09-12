@@ -71,15 +71,12 @@ costs almost no disk, and it dies when Neovim closes its stdin.
 | JavaScript / TypeScript | [`tsc`](https://www.typescriptlang.org/), [`vtsls`](https://github.com/yioneko/vtsls), [`biome`](https://biomejs.dev/) |
 | Rust | [`rust-analyzer`](https://github.com/rust-lang/rust-analyzer) |
 
-rift installs the build that matches your image's C library where that
-matters — `rust-analyzer` ships no static binary, and its musl and glibc
-releases each fail to start on the other's image.
-
 `ruff` and `biome` lint and format rather than complete, so they attach
 alongside a type checker rather than instead of one — and only when you ask
-for them, in `.rift.json` or by enabling them in Neovim. More servers are being added. Each is delivered from a host cache and mounted
-read-only into the tooling container — nothing is ever installed into your
-image.
+for them, in `.rift.json` or by enabling them in Neovim. More servers are
+being added. Each is delivered from a host cache and mounted read-only into
+the tooling container, Alpine or Debian alike — nothing is ever installed
+into your image.
 
 `gopls` is the first server that needs something from your image: it resolves
 dependencies by shelling out to `go list`, so the image must carry the Go
