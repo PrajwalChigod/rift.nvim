@@ -18,15 +18,34 @@ local provision = require('rift.provision')
 local M = {}
 
 --- The release asset name for `platform`.
+---
+--- A function asset may return `nil, reason` when the project publishes
+--- nothing for this platform -- rust-analyzer has no aarch64 musl build --
+--- so the refusal reaches the developer as a sentence instead of a 127 from
+--- a binary that could not be exec'd.
 ---@param desc table the descriptor
 ---@param platform rift.Platform
 ---@param tag string
----@return string
+---@return string? asset
+---@return string? err
 function M.asset_name(desc, platform, tag)
   if type(desc.asset) == 'function' then
     return desc.asset(vim.tbl_extend('force', platform, { tag = tag }))
   end
   return string.format(desc.asset, platform.arch_name)
+end
+
+--- `ctx.platform` plus the image's C library.
+---
+--- Only on the download path: it costs a container, and the cache hit in
+--- `ensure` has to stay a single stat. Assets spelled as a plain pattern
+--- never read it, so nothing but a libc-aware adapter pays for it.
+---@param ctx rift.provision.Ctx
+---@return rift.Platform
+local function platform_with_libc(ctx)
+  return vim.tbl_extend('force', ctx.platform, {
+    libc = provision.libc(ctx.cfg, ctx.app, ctx.root),
+  })
 end
 
 --- Link `bin/<platform>/<bin>` at `found`, relative to the mount root.
@@ -77,7 +96,13 @@ function M.ensure(ctx)
     end
   end
 
-  local asset = M.asset_name(desc, ctx.platform, tag)
+  local asset, aerr = M.asset_name(desc, platform_with_libc(ctx), tag)
+  if not asset then
+    local msg = string.format('rift: cannot install %s: %s', name, aerr or 'no asset')
+    log.error(msg)
+    return nil, msg
+  end
+
   local url = string.format('https://github.com/%s/releases/download/%s/%s', desc.repo, tag, asset)
   log.info(string.format('rift: downloading %s %s for %s…', name, tag, ctx.platform.id))
 

@@ -67,15 +67,25 @@ jobs:
         env:
           PLENARY_DIR: ${{ runner.temp }}/plenary.nvim
       - name: Compute the server artifact cache key
-        # Keyed on the files that carry every pinned version -- ty, pyright
-        # and ruff in the specs, Node in the provisioning module -- so a pin
-        # change moves the key on its own. On a warm cache a run touches
-        # neither the npm registry nor GitHub's release API, which is rate
-        # limited per runner IP. Defined once here because restore and save
-        # are separate steps and a key that drifts between them never hits.
+        # Keyed on everything that decides *which* artifact gets installed:
+        # the pins in the specs, the adapters' `provision` descriptors (repo,
+        # asset, version), and the provisioning modules themselves. On a warm
+        # cache a run touches neither the npm registry nor GitHub's release
+        # API, which is rate limited per runner IP.
+        #
+        # The adapter and provision paths are in the key because leaving them
+        # out is how a bad artifact outlives its fix: a run that cached the
+        # wrong rust-analyzer build kept the same key after the selection
+        # logic changed, and `static_binary`'s hot path is a single stat that
+        # reuses whatever is already linked. Widen this whenever a new input
+        # starts deciding what lands in the cache.
+        #
+        # Defined once here because restore and save are separate steps and a
+        # key that drifts between them never hits.
         run: >-
           echo "SERVER_CACHE_KEY=rift-servers-${{ runner.os }}-${{ runner.arch }}-${{
-          hashFiles('tests/integration/*.lua', 'lua/rift/provision/node.lua') }}"
+          hashFiles('tests/integration/*.lua', 'lua/rift/adapters/lsp/*.lua',
+          'lua/rift/provision.lua', 'lua/rift/provision/*.lua') }}"
           >> "$GITHUB_ENV"
       - name: Restore the server artifact cache
         id: server-cache

@@ -147,6 +147,59 @@ function M.state_dir(server)
   return host, M.RIFT_STATE .. '/' .. server
 end
 
+--- musl's dynamic loader, by docker architecture. Its presence is what
+--- separates an Alpine-style image from a glibc one.
+local MUSL_LOADER = {
+  arm64 = '/lib/ld-musl-aarch64.so.1',
+  amd64 = '/lib/ld-musl-x86_64.so.1',
+}
+
+--- Which C library the image provides, keyed by image id.
+local libc_cache = {}
+
+--- `"musl"` or `"gnu"`: which C library `app`'s image provides.
+---
+--- Asked because "prefer the musl asset, it is static" is not true of every
+--- project. rust-analyzer publishes *dynamically* linked musl **and** glibc
+--- builds and no static one, so the wrong choice fails to exec at all --
+--- exit 127, before any of the server's own code runs, which looks exactly
+--- like a missing binary and says nothing about why.
+---
+--- Decided by docker's own contract rather than by what the loader prints:
+--- **127** is the entrypoint not existing, **125** is docker failing to run
+--- anything, and every other code means the loader was there and ran. musl's
+--- loader exits **1** on `--version`, so success is the wrong signal.
+---
+--- glibc is the fallback for "could not tell": it is what every mainstream
+--- base image ships, and an image with no libc at all has no toolchain
+--- either, which the adapter's `requires` preflight has already refused.
+---@param cfg table
+---@param app table from `container.inspect`
+---@param root string host project path, for the probe container
+---@return string libc `"musl"` or `"gnu"`
+function M.libc(cfg, app, root)
+  local key = tostring(app.image)
+  if libc_cache[key] then
+    return libc_cache[key]
+  end
+
+  local platform = M.platform(app)
+  local loader = platform and MUSL_LOADER[platform.arch]
+
+  local answer = 'gnu'
+  if loader then
+    local languages = require('rift.languages')
+    local _, _, code = languages.probe(cfg, app, root, loader, { '--version' })
+    if code ~= nil and code ~= 127 and code ~= 125 then
+      answer = 'musl'
+    end
+  end
+
+  log.debug(string.format('rift: image %s provides %s libc', key, answer))
+  libc_cache[key] = answer
+  return answer
+end
+
 --- Run a host tool (`curl`, `tar`, `unzip`). Never throws: a missing tool
 --- comes back as a non-zero code with the spawn error in `stderr`.
 ---@param argv string[]

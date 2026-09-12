@@ -133,20 +133,93 @@ describe('rift.adapters.lsp.rust_analyzer', function()
   describe('the release asset', function()
     local desc = require('rift.adapters.lsp.rust_analyzer').provision
 
-    it('takes the musl build where the project publishes one', function()
-      local platform = assert(provision.platform({ platform = 'linux/amd64' }))
-      assert.equals(
-        'rust-analyzer-x86_64-unknown-linux-musl.gz',
-        static_binary.asset_name(desc, platform, '2026-09-07')
+    ---@param arch string `linux/amd64` or `linux/arm64`
+    ---@param libc string `gnu` or `musl`
+    local function asset(arch, libc)
+      local platform = assert(provision.platform({ platform = arch }))
+      return static_binary.asset_name(
+        desc,
+        vim.tbl_extend('force', platform, { libc = libc }),
+        '2026-09-07'
       )
+    end
+
+    -- None of these assets is static, so the libc has to match the image:
+    -- the wrong one cannot be exec'd at all and comes back as a bare 127.
+    it('follows the image C library, not the architecture', function()
+      assert.equals('rust-analyzer-x86_64-unknown-linux-gnu.gz', asset('linux/amd64', 'gnu'))
+      assert.equals('rust-analyzer-x86_64-unknown-linux-musl.gz', asset('linux/amd64', 'musl'))
+      assert.equals('rust-analyzer-aarch64-unknown-linux-gnu.gz', asset('linux/arm64', 'gnu'))
     end)
 
-    it('falls back to glibc on aarch64, where there is no musl build', function()
-      local platform = assert(provision.platform({ platform = 'linux/arm64' }))
-      assert.equals(
-        'rust-analyzer-aarch64-unknown-linux-gnu.gz',
-        static_binary.asset_name(desc, platform, '2026-09-07')
-      )
+    it('refuses the one combination the project does not publish', function()
+      -- aarch64 musl. A clear sentence beats a binary that exits 127 before
+      -- running any of its own code.
+      local name, err = asset('linux/arm64', 'musl')
+      assert.is_nil(name)
+      assert.is_truthy(err:match('no musl build'), err)
+      assert.is_truthy(err:match('aarch64'), err)
+      assert.is_truthy(err:match('rust:1'), err)
+    end)
+  end)
+
+  describe('provision.libc()', function()
+    --- Answer `code` for the musl loader probe and 0 for anything else.
+    ---
+    --- Each case uses its own image id: `libc` memoises per image, which is
+    --- what keeps it to one container per session.
+    ---@param code integer
+    ---@return table app
+    local function image_answering(code, id)
+      local original = vim.system
+      vim.system = function(argv)
+        local entry
+        for i, a in ipairs(argv) do
+          if a == '--entrypoint' then
+            entry = argv[i + 1]
+          end
+        end
+        local answer = entry and entry:match('ld%-musl') and code or 0
+        return {
+          wait = function()
+            return { code = answer, stdout = '', stderr = '' }
+          end,
+        }
+      end
+      return vim.tbl_extend('force', APP, { image = 'sha256:' .. string.rep(id, 64) }),
+        function()
+          vim.system = original
+        end
+    end
+
+    it('reads musl from the loader being there, not from it succeeding', function()
+      -- musl's loader exits 1 on `--version`. Treating success as the signal
+      -- would report every Alpine image as glibc.
+      local app, restore = image_answering(1, 'b')
+      assert.equals('musl', provision.libc(cfg(), app, ROOT))
+      restore()
+    end)
+
+    it('reads glibc from docker 127: the loader is not in the image', function()
+      local app, restore = image_answering(127, 'c')
+      assert.equals('gnu', provision.libc(cfg(), app, ROOT))
+      restore()
+    end)
+
+    it('falls back to glibc when docker could not run the probe at all', function()
+      -- 125 is docker itself failing. A broken daemon is not evidence of an
+      -- Alpine image, and glibc is what every mainstream base ships.
+      local app, restore = image_answering(125, 'd')
+      assert.equals('gnu', provision.libc(cfg(), app, ROOT))
+      restore()
+    end)
+
+    it('asks once per image, then answers from memory', function()
+      local app, restore = image_answering(1, 'e')
+      assert.equals('musl', provision.libc(cfg(), app, ROOT))
+      restore()
+      -- With `vim.system` restored, a second probe would really run docker.
+      assert.equals('musl', provision.libc(cfg(), app, ROOT))
     end)
   end)
 end)

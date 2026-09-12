@@ -27,13 +27,33 @@ M.filetypes = { 'rust' }
 M.provision = {
   kind = 'static_binary',
   repo = 'rust-lang/rust-analyzer',
-  -- A bare gzipped executable, not a tarball. The project publishes a musl
-  -- build for x86_64 only; on aarch64 the glibc one is all there is, so an
-  -- arm64 Alpine image is the one combination rift cannot serve. Say it in
-  -- the asset name rather than pretending both are static.
+  -- A bare gzipped executable, not a tarball -- and, unlike every other
+  -- `static_binary` rift delivers, **not static**. Measured 2026-09-12
+  -- against the 2026-09-07 release: all three Linux assets are dynamically
+  -- linked, the glibc ones against `ld-linux`, the musl one against
+  -- `ld-musl` *and* `libgcc_s.so.1`. Neither runs on the other's image, and
+  -- the wrong one fails to exec at all -- exit 127, which is
+  -- indistinguishable from a missing binary.
+  --
+  -- So the asset follows the image's C library rather than a rule of thumb.
+  -- `x86_64` has both builds; `aarch64` has only glibc, so an arm64 musl
+  -- image is the one combination rift cannot serve, and it says so rather
+  -- than handing over a binary that cannot start.
   asset = function(platform)
-    local libc = platform.arch_name == 'x86_64' and 'musl' or 'gnu'
-    return string.format('rust-analyzer-%s-unknown-linux-%s.gz', platform.arch_name, libc)
+    if platform.libc == 'musl' then
+      if platform.arch_name ~= 'x86_64' then
+        return nil,
+          string.format(
+            'rust-analyzer publishes no musl build for %s, and this image has no glibc. '
+              .. 'Bind a glibc-based image (the `rust:1`/`rust:1-slim` Debian variants) '
+              .. 'instead of an Alpine one.',
+            platform.arch_name
+          )
+      end
+      return string.format('rust-analyzer-%s-unknown-linux-musl.gz', platform.arch_name)
+    end
+
+    return string.format('rust-analyzer-%s-unknown-linux-gnu.gz', platform.arch_name)
   end,
   bin = 'rust-analyzer',
 }

@@ -79,6 +79,8 @@ end
 ---@param opts { bin_mount: string?, timeout: integer?, name: string?, extra_mounts: table[]? }?
 ---@return string? stdout
 ---@return string? err `"missing"` (127), `"not-executable"` (126), else stderr
+---@return integer? code docker's own exit code, for callers that need to
+---  tell "the entrypoint ran and failed" from "docker could not run it"
 function M.probe(cfg, app, root, entrypoint, args, opts)
   opts = opts or {}
 
@@ -98,17 +100,17 @@ function M.probe(cfg, app, root, entrypoint, args, opts)
 
   local stdout, code, stderr = docker.exec(argv, { timeout = opts.timeout or PROBE_TIMEOUT_MS })
   if code == 0 then
-    return stdout, nil
+    return stdout, nil, code
   end
   if code == 127 then
-    return nil, 'missing'
+    return nil, 'missing', code
   end
   if code == 126 then
-    return nil, 'not-executable'
+    return nil, 'not-executable', code
   end
 
   stderr = vim.trim(stderr)
-  return nil, (stderr ~= '' and stderr or ('probe exited ' .. code))
+  return nil, (stderr ~= '' and stderr or ('probe exited ' .. code)), code
 end
 
 --- Resolutions for this session, keyed `<image id>\0<language>\0<root>`.

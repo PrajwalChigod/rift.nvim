@@ -348,10 +348,16 @@ Rust~
         `CARGO_TARGET_DIR`, rift leaves it alone and mounts nothing: you
         have already said where your builds go.
 
-        One platform gap: the project publishes a musl build of the
-        server for x86_64 only. On arm64 rift installs the glibc build,
-        which cannot run in a musl image, so an arm64 Alpine image is the
-        one combination rift cannot serve.
+        rust-analyzer ships no statically linked build: its musl and
+        glibc releases are both dynamically linked, and neither runs on
+        the other's image. rift probes your image for musl's loader and
+        installs the matching one, so a Debian-based `rust:1` and an
+        Alpine `rust:1-alpine` both work without you configuring
+        anything.
+
+        The one gap is arm64 + Alpine: upstream publishes no aarch64 musl
+        build. rift says so and declines rather than installing a binary
+        that cannot start. Bind a glibc-based image there.
 
 run.extra_args~
         Extra flags spliced into every `docker run` rift builds, just
