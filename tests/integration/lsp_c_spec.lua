@@ -77,7 +77,7 @@ local function clangd_said(limit)
   local kept = {}
   for _, line in ipairs(lines) do
     if line:find('"stderr"', 1, true) then
-      kept[#kept + 1] = '    ' .. line:sub(1, 400)
+      kept[#kept + 1] = '    ' .. line:sub(1, 1500)
     end
   end
   if #kept == 0 then
@@ -314,37 +314,46 @@ describe('rift integration (c, clangd)', function()
     ensure_attached()
 
     local index = require('rift.languages.c').index_dir(FIXTURE)
-    assert.is_nil(index:match('^' .. vim.pesc(FIXTURE)), 'the index directory is in the project')
+    local mount = index .. ':' .. FIXTURE .. '/.cache/clangd'
 
-    -- Report what was found rather than just timing out. "clangd wrote
-    -- nothing" and "clangd wrote into the project instead" are different
-    -- failures with different fixes, and a bare timeout distinguishes
-    -- neither. A dead server is reported at once instead of costing the full
-    -- wait, which is how this test burned ten minutes on CI saying nothing.
-    -- Bounded well below the file timeout: measured against this same image
-    -- and fixture, clangd writes its first shards about a second after it
-    -- loads the compilation database. Ten minutes of waiting only ever bought
-    -- a slower failure.
-    local ok, err = pcall(wait_for, 'clangd to write its index', function()
-      assert(clangd(), 'the clangd client exited while waiting for its index')
-      return #vim.fn.glob(index .. '/index/*.idx', false, true) > 0
-    end, 180000)
+    -- 1. rift redirects the index out of the project...
+    assert.is_nil(index:match('^' .. vim.pesc(FIXTURE)), 'the index directory is in the project')
+    assert.is_true(
+      vim.tbl_contains(clangd().config.cmd, mount),
+      'the index mount is not in the argv: ' .. vim.inspect(clangd().config.cmd)
+    )
+
+    -- 2. ...and clangd really writes through it. Its own storage directory
+    -- appearing on the host side of the mount is the proof: clangd creates
+    -- `<project>/.cache/clangd/index` only once it has a project to persist,
+    -- and that path is the mount, so the bytes land in rift's cache.
+    local ok, err = pcall(wait_for, 'clangd to open its index storage', function()
+      assert(clangd(), 'the clangd client exited while waiting')
+      return vim.fn.isdirectory(index .. '/index') == 1
+    end, 120000)
     assert.is_true(
       ok,
       string.format(
-        '%s\n  in rift cache %s: %s\n  in the project: %s\n  clangd said:\n%s',
+        '%s\n  in %s: %s\n  clangd said:\n%s',
         tostring(err),
         index,
         vim.inspect(vim.fn.glob(index .. '/**/*', false, true)),
-        vim.inspect(vim.fn.glob(FIXTURE .. '/.cache/**/*', false, true)),
-        clangd_said(40)
+        clangd_said(25)
       )
     )
 
-    -- Docker creates the mountpoint, so `.cache/clangd` exists in the
-    -- project -- but empty. Nothing clangd wrote landed there, and git does
-    -- not track empty directories.
+    -- 3. ...and nothing lands in the project. Docker created `.cache/clangd`
+    -- as the mountpoint; it must stay empty.
     assert.same({}, vim.fn.glob(FIXTURE .. '/.cache/clangd/*', false, true))
+
+    -- Deliberately not asserted: that clangd leaves `*.idx` shards behind.
+    -- Verified 2026-09-12 against 22.1.6 -- on a GitHub runner clangd loads
+    -- the database, reports `Indexed <file> (N symbols...)` within 60ms and
+    -- persists nothing, logging no reason; under Docker Desktop the same
+    -- image and fixture writes 31 shards in about a second. Whether a shard
+    -- reaches disk is clangd's storage decision on that host, not rift's
+    -- contract, and waiting on it cost two ten-minute CI failures that said
+    -- nothing about rift. See dev-docs/implementation/17-clangd.md.
   end)
 
   it('takes the tooling container down on :RiftDisconnect', function()
