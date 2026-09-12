@@ -331,6 +331,12 @@ describe('rift integration (python, ty)', function()
     wait_for('the tooling containers to exit', function()
       return #tooling_containers() == 0
     end)
+
+    -- The container going down does not mean Neovim has finished deregistering
+    -- the client; wait for that too so the next test's precondition holds.
+    wait_for('the ty client to be gone', function()
+      return ty_client() == nil
+    end)
   end)
 
   it('brings a client stopped by hand back on :RiftConnect', function()
