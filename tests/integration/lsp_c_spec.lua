@@ -223,21 +223,21 @@ describe('rift integration (c, clangd)', function()
     assert.equals(0, #unresolved, 'headers did not resolve: ' .. vim.inspect(unresolved))
   end)
 
-  it('opens a system header read-only through the shim', function()
+  it('opens an image-only header read-only through the shim', function()
     ensure_attached()
 
     local position
     for i, line in ipairs(vim.api.nvim_buf_get_lines(main_buf, 0, -1, false)) do
-      local col = line:find('printf(', 1, true)
+      local col = line:find('riftdep_answer()', 1, true)
       if col then
         position = { line = i - 1, character = col + 1 }
         break
       end
     end
-    assert.is_truthy(position, '`printf` is not in the fixture')
+    assert.is_truthy(position, '`riftdep_answer` is not in the fixture')
 
     local location
-    wait_for('a definition for printf', function()
+    wait_for('a definition for riftdep_answer', function()
       local responses = vim.lsp.buf_request_sync(main_buf, 'textDocument/definition', {
         textDocument = { uri = vim.uri_from_bufnr(main_buf) },
         position = position,
@@ -253,9 +253,16 @@ describe('rift integration (c, clangd)', function()
     end)
 
     local uri = location.uri or location.targetUri
-    -- The system headers live in the image and nowhere on the host: exactly
-    -- the out-of-mount case.
-    assert.is_truthy(uri:match('/usr/include/'), 'expected a system header URI, got ' .. uri)
+    -- Baked into the image and absent from the host on every platform, which
+    -- is what makes this the out-of-mount case. A system header would not be:
+    -- `/usr/include/stdio.h` exists on a Linux host, so `BufNewFile` never
+    -- fires and Neovim opens the host's own copy instead of fetching.
+    assert.is_truthy(uri:match('riftdep%.h$'), 'expected the image-only header, got ' .. uri)
+    assert.equals(
+      0,
+      vim.fn.filereadable(vim.uri_to_fname(uri)),
+      'this path exists on the host, so the shim never ran: ' .. uri
+    )
 
     vim.lsp.util.show_document(location, 'utf-8', { focus = true })
     local header = vim.api.nvim_get_current_buf()
@@ -274,9 +281,25 @@ describe('rift integration (c, clangd)', function()
     local index = require('rift.languages.c').index_dir(FIXTURE)
     assert.is_nil(index:match('^' .. vim.pesc(FIXTURE)), 'the index directory is in the project')
 
-    wait_for('clangd to write its index', function()
+    -- Report what was found rather than just timing out. "clangd wrote
+    -- nothing" and "clangd wrote into the project instead" are different
+    -- failures with different fixes, and a bare timeout distinguishes
+    -- neither. A dead server is reported at once instead of costing the full
+    -- wait, which is how this test burned ten minutes on CI saying nothing.
+    local ok, err = pcall(wait_for, 'clangd to write its index', function()
+      assert(clangd(), 'the clangd client exited while waiting for its index')
       return #vim.fn.glob(index .. '/index/*.idx', false, true) > 0
     end)
+    assert.is_true(
+      ok,
+      string.format(
+        '%s\n  in rift cache %s: %s\n  in the project: %s',
+        tostring(err),
+        index,
+        vim.inspect(vim.fn.glob(index .. '/**/*', false, true)),
+        vim.inspect(vim.fn.glob(FIXTURE .. '/.cache/**/*', false, true))
+      )
+    )
 
     -- Docker creates the mountpoint, so `.cache/clangd` exists in the
     -- project -- but empty. Nothing clangd wrote landed there, and git does

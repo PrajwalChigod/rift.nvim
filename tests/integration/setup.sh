@@ -16,6 +16,7 @@ go_runtime_container="${RIFT_IT_GO_RUNTIME_CONTAINER:-rift-it-go-runtime}"
 rust_image="${RIFT_IT_RUST_IMAGE:-rift-it-rust-img}"
 rust_container="${RIFT_IT_RUST_CONTAINER:-rift-it-rust-app}"
 
+c_image="${RIFT_IT_C_IMAGE:-rift-it-c-img}"
 c_container="${RIFT_IT_C_CONTAINER:-rift-it-c-app}"
 c_musl_image="${RIFT_IT_C_MUSL_IMAGE:-rift-it-c-musl-img}"
 c_musl_container="${RIFT_IT_C_MUSL_CONTAINER:-rift-it-c-musl}"
@@ -71,13 +72,16 @@ echo "$rust_container is up (image $rust_image)"
 # Linux asset and it is x86_64 glibc. On an arm64 host Docker emulates this,
 # which is the same answer rift gives a developer on Apple Silicon.
 #
-# No Dockerfile for the glibc side: `gcc:14` already has the compiler and the
-# system headers, and the fixture has no third-party dependencies to bake.
+# The glibc side bakes one header into the image and nothing else. A system
+# header would not do: `/usr/include/stdio.h` exists on any Linux host, so the
+# out-of-mount shim would never run there.
+docker build -q --platform linux/amd64 -t "$c_image" \
+  -f "$here/Dockerfile.c" "$here" >/dev/null
 docker rm -f "$c_container" "$c_musl_container" >/dev/null 2>&1 || true
 
 docker run -d --platform linux/amd64 --init --name "$c_container" \
   -v "$here/cfixture:/src" -w /src \
-  gcc:14 sleep infinity >/dev/null
+  "$c_image" sleep infinity >/dev/null
 
 # The musl half exists to be refused, so it needs a compiler of its own.
 docker build -q --platform linux/amd64 -t "$c_musl_image" \
@@ -85,7 +89,7 @@ docker build -q --platform linux/amd64 -t "$c_musl_image" \
 docker run -d --platform linux/amd64 --init --name "$c_musl_container" \
   "$c_musl_image" sleep infinity >/dev/null
 
-echo "$c_container is up (gcc:14, linux/amd64)"
+echo "$c_container is up (image $c_image, linux/amd64)"
 echo "$c_musl_container is up (image $c_musl_image)"
 
 # The JavaScript service, with `node_modules` on a **named volume** -- the
