@@ -27,6 +27,13 @@ M.name = 'tsc'
 M.languages = { 'javascript' }
 M.filetypes = { 'javascript', 'javascriptreact', 'typescript', 'typescriptreact' }
 
+--- The primary for this language since TypeScript 7 went GA. Note that
+--- `languages/javascript.lua` decides between this and `vtsls` on the
+--- project's own TypeScript version *before* priority is consulted: a
+--- project pinned below 7 cannot run this server at all.
+M.role = 'primary'
+M.priority = 1
+
 M.provision = {
   kind = 'npm_binary',
   -- `%s` is the npm architecture: `x64` or `arm64`.

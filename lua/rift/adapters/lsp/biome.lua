@@ -42,6 +42,11 @@ M.filetypes = {
   'css',
 }
 
+--- Auxiliary, like `ruff`: lint and format, no type checking, so it
+--- attaches beside `tsc` or `vtsls` rather than displacing either.
+M.role = 'auxiliary'
+M.priority = 3
+
 M.provision = {
   kind = 'static_binary',
   repo = 'biomejs/biome',

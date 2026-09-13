@@ -21,6 +21,10 @@ M.name = 'gopls'
 M.languages = { 'go' }
 M.filetypes = { 'go', 'gomod', 'gowork', 'gotmpl' }
 
+--- The only Go server that matters.
+M.role = 'primary'
+M.priority = 1
+
 M.provision = {
   kind = 'go_install',
   module = 'golang.org/x/tools/gopls',

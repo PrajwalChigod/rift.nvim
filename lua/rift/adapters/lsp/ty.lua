@@ -11,6 +11,11 @@ M.name = 'ty'
 M.languages = { 'python' }
 M.filetypes = { 'python' }
 
+--- The default Python checker: no toolchain, no Node, one static binary.
+--- `ruff` attaches beside it rather than instead of it.
+M.role = 'primary'
+M.priority = 1
+
 M.provision = {
   kind = 'static_binary',
   repo = 'astral-sh/ty',

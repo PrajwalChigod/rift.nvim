@@ -30,6 +30,10 @@ M.name = 'clangd'
 M.languages = { 'c', 'cpp' }
 M.filetypes = { 'c', 'cpp', 'objc', 'objcpp', 'cuda' }
 
+--- The only C/C++ server.
+M.role = 'primary'
+M.priority = 1
+
 M.provision = {
   kind = 'release_dir',
   repo = 'clangd/clangd',

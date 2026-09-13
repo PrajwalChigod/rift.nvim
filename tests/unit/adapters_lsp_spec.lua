@@ -62,23 +62,38 @@ describe('rift.adapters.lsp', function()
 
   --- Put a second adapter for python on the runtimepath, so multi-candidate
   --- behaviour is testable before a real one exists. Returns a teardown.
+  ---
+  --- `opts.role` and `opts.priority` are written out only when given, so the
+  --- default -- an adapter that declares neither -- stays testable.
+  ---@param name string
+  ---@param opts { role: string?, priority: integer? }?
   ---@return fun()
-  local function with_extra_adapter(name)
+  local function with_extra_adapter(name, opts)
+    opts = opts or {}
     local dir = vim.fn.tempname()
     local mod = dir .. '/lua/rift/adapters/lsp'
     vim.fn.mkdir(mod, 'p')
-    vim.fn.writefile({
+    local lines = {
       'return {',
       "  name = '" .. name .. "',",
       "  languages = { 'python' },",
       "  filetypes = { 'python' },",
+    }
+    if opts.role then
+      lines[#lines + 1] = "  role = '" .. opts.role .. "',"
+    end
+    if opts.priority then
+      lines[#lines + 1] = '  priority = ' .. opts.priority .. ','
+    end
+    vim.list_extend(lines, {
       '  provision = {},',
       '  requires = {},',
       '  inject = function()',
       '    return {}',
       '  end,',
       '}',
-    }, mod .. '/' .. name .. '.lua')
+    })
+    vim.fn.writefile(lines, mod .. '/' .. name .. '.lua')
 
     vim.opt.rtp:prepend(dir)
     return function()
@@ -202,7 +217,6 @@ describe('rift.adapters.lsp', function()
     end)
 
     it('prefers a server the user already enabled over the default', function()
-      enabled.ty = true
       local teardown = with_extra_adapter('fakepyright')
       enabled.fakepyright = true
       adapters.forget()
@@ -210,8 +224,77 @@ describe('rift.adapters.lsp', function()
       local servers = adapters.for_language(cfg(), 'python')
       teardown()
 
-      -- both, because a checker and a linter are a normal pair
-      assert.same({ 'fakepyright', 'ty' }, servers)
+      assert.same({ 'fakepyright' }, servers)
+    end)
+
+    it('attaches one checker when the user enabled two, the higher-priority one', function()
+      -- The realistic shape of this: `ty` and `pyright` both enabled after
+      -- trying them, or `basedpyright` added without removing `pyright`.
+      -- Two checkers on one buffer publish contradictory diagnostics.
+      enabled.ty = true
+      local teardown = with_extra_adapter('fakepyright', { role = 'primary', priority = 2 })
+      enabled.fakepyright = true
+      adapters.forget()
+
+      local decision = adapters.select(cfg(), 'python')
+      teardown()
+
+      assert.same({ 'ty' }, decision.servers)
+      assert.equals('ty', decision.primary)
+      assert.same({ 'fakepyright' }, decision.passed_over)
+      assert.equals('enabled', decision.source)
+    end)
+
+    it('keeps a linter alongside the checker that won', function()
+      -- The case the one-primary rule must not break: `ruff` and `biome`
+      -- exist precisely to attach beside a checker, and `ruff` is in
+      -- Python's own default list for that reason.
+      enabled.ty = true
+      enabled.ruff = true
+      local teardown = with_extra_adapter('fakepyright', { role = 'primary', priority = 2 })
+      enabled.fakepyright = true
+      adapters.forget()
+
+      local decision = adapters.select(cfg(), 'python')
+      teardown()
+
+      assert.same({ 'ruff', 'ty' }, decision.servers)
+      assert.same({ 'fakepyright' }, decision.passed_over)
+    end)
+
+    it(
+      'drops an adapter that declares no role, rather than letting it be a second checker',
+      function()
+        -- An adapter that forgets the field is treated as a primary of the
+        -- worst priority: it still attaches when it is alone, and loses to a
+        -- declared primary rather than quietly doubling up.
+        enabled.ty = true
+        local teardown = with_extra_adapter('fakepyright')
+        enabled.fakepyright = true
+        adapters.forget()
+
+        local decision = adapters.select(cfg(), 'python')
+        teardown()
+
+        assert.same({ 'ty' }, decision.servers)
+        assert.same({ 'fakepyright' }, decision.passed_over)
+      end
+    )
+
+    it('honours an explicit list of two checkers -- the file is a decision', function()
+      local conf = cfg({ adapters = { lsp = { python = { 'ty', 'pyright' } } } })
+      local decision = adapters.select(conf, 'python')
+
+      assert.same({ 'ty', 'pyright' }, decision.servers)
+      assert.same({}, decision.passed_over)
+      assert.equals('config', decision.source)
+    end)
+
+    it('keeps a name it has no adapter for, so attach can report it', function()
+      -- Swallowing it here would turn a typo in .rift.json into a server
+      -- that silently never attaches and never explains why.
+      local conf = cfg({ adapters = { lsp = { python = { 'ty', 'sourcekit' } } } })
+      assert.same({ 'ty', 'sourcekit' }, adapters.for_language(conf, 'python'))
     end)
 
     it('lets .rift.json override what the user enabled', function()

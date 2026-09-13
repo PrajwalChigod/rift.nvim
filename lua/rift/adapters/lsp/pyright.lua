@@ -14,6 +14,12 @@ M.name = 'pyright'
 M.languages = { 'python' }
 M.filetypes = { 'python' }
 
+--- Behind `ty` only because `ty` needs nothing from the image and starts
+--- faster. A user who has pyright enabled in their own config still gets
+--- pyright: what this ranks is rift's guess, not their decision.
+M.role = 'primary'
+M.priority = 2
+
 M.provision = {
   kind = 'js_bundle',
   npm = 'pyright',

@@ -262,6 +262,100 @@ describe('rift.session', function()
       assert.same({}, attached)
     end)
 
+    it('stops a server that dropped out of the desired set', function()
+      -- `:RiftConnect`'s contract is "make the running set match the file",
+      -- not "attach what is missing". Without this, editing the list leaves
+      -- the old server answering on the buffer with its container still up,
+      -- and :checkhealth reports it as healthy because the per-server checks
+      -- only ever walk the desired set.
+      write_config(bound_config({ adapters = { lsp = { python = { 'ty' } } } }))
+      vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
+
+      assert.is_true(session.connect(root))
+      assert.same({ 'ty' }, attached)
+
+      write_config(bound_config({ adapters = { lsp = { python = { 'pyright' } } } }))
+      assert.is_true(session.connect(root))
+
+      assert.same({ 'ty' }, detached)
+      assert.same({ 'ty', 'pyright' }, attached)
+    end)
+
+    it('detaches before it attaches, so a buffer never carries two clients', function()
+      -- Both directions in one pass. The other order leaves the replaced
+      -- server and its replacement on the same filetype for the window in
+      -- between.
+      local order = {}
+      lsp.attach = function(_, _, _, server)
+        attached[#attached + 1] = server
+        order[#order + 1] = 'attach ' .. server
+        return true
+      end
+      lsp.detach = function(server)
+        detached[#detached + 1] = server
+        order[#order + 1] = 'detach ' .. server
+      end
+
+      write_config(bound_config({ adapters = { lsp = { python = { 'ty' } } } }))
+      vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
+      assert.is_true(session.connect(root))
+
+      write_config(bound_config({ adapters = { lsp = { python = { 'pyright' } } } }))
+      assert.is_true(session.connect(root))
+
+      assert.same({ 'attach ty', 'detach ty', 'attach pyright' }, order)
+    end)
+
+    it('says which server it stopped, rather than letting a container just vanish', function()
+      write_config(bound_config({ adapters = { lsp = { python = { 'ty' } } } }))
+      vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
+      assert.is_true(session.connect(root))
+
+      write_config(bound_config({ adapters = { lsp = { python = { 'pyright' } } } }))
+      assert.is_true(session.connect(root))
+
+      assert.equals(1, #notified('ty is no longer configured for this project'))
+    end)
+
+    it('keeps a server that is still wanted under a different language', function()
+      -- `clangd` answers for both c and cpp. Dropping one language must not
+      -- take down a server the other still asks for.
+      write_config(bound_config({ languages = { enabled = { 'c', 'cpp' } } }))
+      assert.is_true(session.connect(root))
+      assert.same({ 'clangd' }, attached)
+
+      write_config(bound_config({ languages = { enabled = { 'cpp' } } }))
+      assert.is_true(session.connect(root))
+
+      assert.same({}, detached)
+      assert.same({ 'clangd' }, attached)
+    end)
+
+    it('attaches one checker when this Neovim has two enabled, and says which', function()
+      enabled.ty = true
+      enabled.pyright = true
+      write_config(bound_config())
+      vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
+
+      assert.is_true(session.connect(root))
+
+      assert.same({ 'ty' }, attached)
+      assert.equals(1, #notified('attaching ty for python, not pyright'))
+    end)
+
+    it('explains the choice once, not on every connect', function()
+      enabled.ty = true
+      enabled.pyright = true
+      write_config(bound_config())
+      vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
+
+      assert.is_true(session.connect(root))
+      assert.is_true(session.connect(root))
+      assert.is_true(session.connect(root))
+
+      assert.equals(1, #notified('attaching ty for python, not pyright'))
+    end)
+
     it('restarts the servers when the container id changed', function()
       write_config(bound_config())
       vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
@@ -524,6 +618,30 @@ describe('rift.session', function()
       assert.same({}, connects)
     end)
 
+    it('ignores the exit of a server that dropped out of the desired set', function()
+      -- Same rule as a restart: rift asked for this exit, so it must not
+      -- spend a retry. `ensure_servers` marks it through `stop_client`.
+      write_config(bound_config({ adapters = { lsp = { python = { 'ty' } } } }))
+      vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
+      session.connect = originals.connect
+
+      session.disconnect(root)
+      assert.is_true(session.connect(root))
+      assert.same({ 'ty' }, attached)
+
+      write_config(bound_config({ adapters = { lsp = { python = { 'pyright' } } } }))
+      assert.is_true(session.connect(root))
+      assert.same({ 'ty' }, detached)
+
+      session.connect = function(target)
+        connects[#connects + 1] = target
+        return true
+      end
+      exit_and_settle()
+
+      assert.same({}, connects)
+    end)
+
     it('spends the budget on the reconnects it schedules for itself', function()
       -- Those reconnects go through the real `connect`, which starts a fresh
       -- budget for a `:RiftConnect` the user typed. Doing that for its own
@@ -610,6 +728,44 @@ describe('rift.session', function()
 
       assert.same({ 'ty' }, config.load(root).adapters.lsp.python)
       assert.equals(1, #notified('already enabled in this Neovim'))
+    end)
+
+    it('records the resolved set, not both checkers the user had enabled', function()
+      -- The trap this closes: an explicit list in .rift.json is the one
+      -- input rift honours verbatim, so writing the raw detection would bake
+      -- "two checkers on one buffer" into the file permanently and silently.
+      write_config({ version = 1 })
+      vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
+      enabled.ty = true
+      enabled.pyright = true
+      container.discover = function()
+        return app_table(), nil
+      end
+      session.connect = function()
+        return true
+      end
+
+      session.init()
+
+      assert.same({ 'ty' }, config.load(root).adapters.lsp.python)
+      assert.equals(1, #notified('pyright was enabled for python too'))
+    end)
+
+    it('records a linter alongside the checker it recorded', function()
+      write_config({ version = 1 })
+      vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
+      enabled.ty = true
+      enabled.ruff = true
+      container.discover = function()
+        return app_table(), nil
+      end
+      session.connect = function()
+        return true
+      end
+
+      session.init()
+
+      assert.same({ 'ruff', 'ty' }, config.load(root).adapters.lsp.python)
     end)
 
     it('writes no server block when the user enabled none of them', function()

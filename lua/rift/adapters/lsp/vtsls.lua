@@ -26,6 +26,11 @@ M.name = 'vtsls'
 M.languages = { 'javascript' }
 M.filetypes = { 'javascript', 'javascriptreact', 'typescript', 'typescriptreact' }
 
+--- Behind `tsc`, and reached deliberately rather than by rank whenever
+--- the project's TypeScript rules `tsc` out. See `languages/javascript.lua`.
+M.role = 'primary'
+M.priority = 2
+
 M.provision = {
   kind = 'js_bundle',
   npm = '@vtsls/language-server',

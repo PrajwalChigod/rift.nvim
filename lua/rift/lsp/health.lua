@@ -173,6 +173,58 @@ local function check_registration(cfg, adapter)
   end
 end
 
+--- Where a language's server list came from, in words. Rendered rather than
+--- printed raw, because `.rift.json` and "you enabled it yourself" are
+--- different answers to "why is *this* server running".
+local SOURCE = {
+  config = 'from .rift.json',
+  enabled = 'enabled in this Neovim',
+  rule = "chosen by the project's own toolchain",
+  default = "rift's default",
+}
+
+--- Say which primary answers for a language, and which were passed over.
+---
+--- The one thing a developer with two checkers enabled needs from this
+--- report: not that a server is missing, but that rift chose between them
+--- on purpose, and which knob changes the choice.
+---@param lang string
+---@param decision rift.lsp.Decision
+local function report_selection(lang, decision)
+  if #decision.passed_over > 0 then
+    health.warn(
+      string.format(
+        '%s: %s answers for this language; %s passed over',
+        lang,
+        decision.primary,
+        table.concat(decision.passed_over, ', ')
+      ),
+      {
+        'two type checkers on one buffer publish contradictory diagnostics',
+        string.format(
+          'to run them all anyway: "adapters": { "lsp": { "%s": [%s] } } in .rift.json',
+          lang,
+          table.concat(
+            vim.tbl_map(function(name)
+              return '"' .. name .. '"'
+            end, vim.list_extend(vim.deepcopy(decision.servers), decision.passed_over)),
+            ', '
+          )
+        ),
+      }
+    )
+  elseif decision.primary then
+    health.ok(
+      string.format(
+        '%s: %s answers for this language (%s)',
+        lang,
+        decision.primary,
+        SOURCE[decision.source] or decision.source
+      )
+    )
+  end
+end
+
 function M.check()
   health.start('rift.lsp')
 
@@ -203,6 +255,8 @@ function M.check()
     })
   end
 
+  local desired = {}
+
   for _, lang in ipairs(langs) do
     -- With the container in hand, ask the same question `:RiftConnect`
     -- asks. Without the context a language whose default is a rule rather
@@ -210,12 +264,16 @@ function M.check()
     -- between `tsc` and `vtsls` -- would be checked for the wrong server,
     -- which is precisely the thing this report exists to catch. It costs one
     -- short-lived container, which an explicit `:checkhealth` can afford.
-    local servers = adapters.for_language(cfg, lang, { app = app, root = root })
+    local decision = adapters.select(cfg, lang, { app = app, root = root })
+    local servers = decision.servers
     if #servers == 0 then
       health.info(string.format('%s: no LSP adapter yet', lang))
     end
 
+    report_selection(lang, decision)
+
     for _, name in ipairs(servers) do
+      desired[name] = true
       local adapter, aerr = adapters.get(name)
       if not adapter then
         health.error(aerr)
@@ -243,6 +301,21 @@ function M.check()
 
     for _, name in ipairs(attached) do
       local tooling = (lsp.attached[name] or {}).container
+
+      -- Checked here rather than in the per-server loop above, because that
+      -- loop walks the *desired* set: a server that has dropped out of it is
+      -- invisible to every check in it, which is exactly how a stale client
+      -- used to be reported as healthy.
+      if not desired[name] then
+        health.warn(
+          string.format('%s: attached, but not a server this project asks for any more', name),
+          {
+            'adapters.lsp in .rift.json changed, or a different server was enabled since',
+            'run :RiftConnect -- it stops servers that left the desired set',
+          }
+        )
+      end
+
       if tooling and running[tooling] then
         health.ok(string.format('%s: tooling container %s is running', name, tooling))
       else

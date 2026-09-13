@@ -24,6 +24,10 @@ M.name = 'rust_analyzer'
 M.languages = { 'rust' }
 M.filetypes = { 'rust' }
 
+--- The only Rust server.
+M.role = 'primary'
+M.priority = 1
+
 M.provision = {
   kind = 'static_binary',
   repo = 'rust-lang/rust-analyzer',

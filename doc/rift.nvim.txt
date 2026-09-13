@@ -121,21 +121,34 @@ auto_connect                                               *rift-auto_connect*
         directly or through a plugin -- rift runs that one in a container
         rather than choosing for you, records it in `.rift.json` and says
         so. `:RiftInit` is the moment this can be trusted, because you
-        typed it and your config has run.
+        typed it and your config has run. What it records is what it will
+        attach: if you have two type checkers enabled it records the one
+        it chose, not both. See |rift-one-primary|.
 
                                                                 *:RiftConnect*
 :RiftConnect
         The everyday verb, and idempotent -- running it twice does nothing
-        the second time. It re-resolves the bound container, refreshes the
-        environment file, attaches any server that is not running,
-        restarts clients when the container id or image has changed, drops
-        the cache of fetched dependency files after a rebuild, and removes
-        tooling containers left behind by a Neovim that is gone.
+        the second time.
+
+        It makes the set of running servers match what the project asks
+        for. That means both directions: a server the project wants and
+        does not have is attached, and a server that is running but is no
+        longer in `adapters.lsp` -- because you edited `.rift.json`, or
+        re-ran |:RiftInit| after enabling a different one -- is stopped,
+        its tooling container with it, and rift says which and why.
+        Detaching happens before attaching, so a server being replaced by
+        another for the same filetype never overlaps with it.
+
+        It also re-resolves the bound container, refreshes the environment
+        file, restarts clients when the container id or image has changed,
+        drops the cache of fetched dependency files after a rebuild, and
+        removes tooling containers left behind by a Neovim that is gone.
 
         It runs itself at startup when `auto_connect` is on. Run it by
-        hand after restarting your container, after a server dies, or to
-        clear strays. With no binding it stops and tells you to run
-        |:RiftInit|; it never discovers on its own.
+        hand after restarting your container, after a server dies, after
+        changing `adapters.lsp`, or to clear strays. With no binding it
+        stops and tells you to run |:RiftInit|; it never discovers on its
+        own.
 
                                                              *:RiftDisconnect*
 :RiftDisconnect[!]
@@ -252,7 +265,8 @@ languages.python.interpreter~
 
 adapters.lsp.<language>~
         The server, or list of servers, to attach for a language --
-        `"ty"`, or `["ty", "ruff"]`. This entry always wins.
+        `"ty"`, or `["ty", "ruff"]`. This entry always wins, and it is
+        taken verbatim: see |rift-one-primary|.
 
         Without one, rift attaches the servers for that language you have
         already enabled in Neovim, and falls back to its own default
@@ -266,6 +280,29 @@ adapters.lsp.<language>~
         |:RiftInit| records a detection when it finds one. If your LSP
         config loads lazily and rift looked too early, `:RiftDisconnect`
         followed by |:RiftConnect| makes it look again.
+
+                                                      *rift-one-primary*
+One checker per language~
+        Servers come in two kinds. A *primary* completes and type-checks
+        -- `ty`, `pyright`, `basedpyright`, `gopls`, `tsc`, `vtsls`,
+        `rust_analyzer`, `clangd`. An *auxiliary* lints and formats and
+        has no opinion about types: `ruff` and `biome`.
+
+        Two primaries on one buffer publish contradictory diagnostics
+        over each other, so rift attaches at most one of them, and every
+        auxiliary alongside. If you have both `ty` and `pyright` enabled
+        -- or `pyright` and `basedpyright`, which is the common pairing
+        -- rift attaches the higher-priority one and says which, in a
+        message and in `:checkhealth rift.lsp`. The order is `ty`,
+        `pyright`, `basedpyright` for Python and `tsc`, `vtsls` for
+        JavaScript.
+
+        This applies only when rift is inferring. A list you wrote in
+        `.rift.json` is a decision, and rift does not second-guess it: >
+
+            "adapters": { "lsp": { "python": ["ty", "pyright"] } }
+<
+        attaches both, whatever they are.
 
 adapters.lsp.overrides.<server>.settings~
         Merged into the server's `settings` in |vim.lsp.config()|.

@@ -13,6 +13,11 @@ M.name = 'ruff'
 M.languages = { 'python' }
 M.filetypes = { 'python' }
 
+--- Auxiliary: lint and format only, so it attaches *beside* whichever
+--- checker won rather than competing with one.
+M.role = 'auxiliary'
+M.priority = 3
+
 M.provision = {
   kind = 'static_binary',
   repo = 'astral-sh/ruff',

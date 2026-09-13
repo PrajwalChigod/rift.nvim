@@ -31,6 +31,8 @@ local detected = {}
 ---@field name string
 ---@field languages string[] first entry is the language module to resolve
 ---@field filetypes string[]
+---@field role 'primary'|'auxiliary' see `M.role`
+---@field priority integer lower wins between primaries, see `M.priority`
 ---@field provision table delivery descriptor, see `provision.ensure`
 ---@field requires { bin: string, why: string }[] preflighted before attach
 ---@field state boolean? give the server a writable `/opt/rift-state/<name>`
@@ -133,7 +135,81 @@ function M.forget()
   detected = {}
 end
 
---- Servers to attach for `lang`, in order of precedence:
+--- Whether `adapter` is the one server that answers for a buffer, or one
+--- that attaches beside it.
+---
+--- A **primary** completes and type-checks: `ty`, `pyright`, `gopls`,
+--- `clangd`. Two of them on one buffer publish contradictory diagnostics
+--- over each other, so at most one attaches. An **auxiliary** lints or
+--- formats and has no opinion about types: `ruff` and `biome` exist
+--- precisely to run alongside a checker, and `ruff` is in Python's default
+--- list for that reason.
+---
+--- An adapter that declares neither is treated as a primary of the worst
+--- priority. That is the safe direction: a new adapter that forgets the
+--- field still attaches when it is the only server for its language, and
+--- loses to a declared primary rather than quietly becoming a second one.
+---@param adapter rift.lsp.Adapter
+---@return boolean
+local function is_primary(adapter)
+  return adapter.role ~= 'auxiliary'
+end
+
+--- Tie-break between primaries; lower wins. The numbers are the priority
+--- column in `dev-docs/LSP_SUPPORT.md`, so the two stay in step.
+---@param adapter rift.lsp.Adapter
+---@return integer
+local function priority_of(adapter)
+  return tonumber(adapter.priority) or 99
+end
+
+--- Apply the one-primary rule to a candidate list.
+---
+--- Keeps every auxiliary and the single highest-priority primary, in the
+--- order they arrived. Ties go to the first entry, and `candidates()` is
+--- sorted, so the answer does not depend on the filesystem.
+---
+--- A name with no loadable adapter is kept rather than dropped: "rift has no
+--- adapter for this" is `lsp.attach`'s error to report against the server
+--- the user actually named, and swallowing it here would turn a typo in
+--- `.rift.json` into a server that silently never attaches.
+---@param names string[]
+---@return string[] kept
+---@return string[] passed_over primaries that lost
+---@return string? primary the one that won
+local function one_primary(names)
+  local winner, best
+  for _, name in ipairs(names) do
+    local adapter = M.get(name)
+    if adapter and is_primary(adapter) then
+      local p = priority_of(adapter)
+      if best == nil or p < best then
+        winner, best = name, p
+      end
+    end
+  end
+
+  local kept, passed_over = {}, {}
+  for _, name in ipairs(names) do
+    local adapter = M.get(name)
+    if adapter and is_primary(adapter) and name ~= winner then
+      passed_over[#passed_over + 1] = name
+    else
+      kept[#kept + 1] = name
+    end
+  end
+
+  return kept, passed_over, winner
+end
+
+---@class rift.lsp.Decision
+---@field servers string[] what to attach
+---@field source 'config'|'enabled'|'rule'|'default' where the list came from
+---@field primary string? the primary that answers for the language
+---@field passed_over string[] primaries dropped by the one-primary rule
+
+--- Which servers to attach for `lang`, and why. Sources, in precedence
+--- order:
 ---
 --- 1. `cfg.adapters.lsp[lang]` -- what `.rift.json` says, a string or a list;
 --- 2. what this Neovim already has enabled for the language;
@@ -149,33 +225,60 @@ end
 --- JavaScript is the only language with such a rule: `tsc` *is* the
 --- TypeScript compiler, so a project pinned below 7 cannot use it at all and
 --- the choice belongs to the project, not to rift.
+---
+--- **Step 1 is exempt from the one-primary rule.** A list in `.rift.json` is
+--- a decision the developer wrote down, two checkers included; rift does not
+--- know better than a file they edited by hand. Every other source is rift
+--- inferring, and inference that produces two checkers is a bug rather than
+--- a choice -- `ty` and `pyright` both enabled in a config is much more
+--- often "I tried both" than "I want both on every buffer".
 ---@param cfg table
 ---@param lang string
 ---@param ctx { app: table, root: string }? enables the language's own rule
----@return string[]
-function M.for_language(cfg, lang, ctx)
+---@return rift.lsp.Decision
+function M.select(cfg, lang, ctx)
   local configured = vim.tbl_get(cfg, 'adapters', 'lsp', lang)
   if type(configured) == 'string' then
-    return { configured }
+    configured = { configured }
   end
   if vim.islist(configured) and #configured > 0 then
-    return vim.deepcopy(configured)
+    local _, _, primary = one_primary(configured)
+    return {
+      servers = vim.deepcopy(configured),
+      source = 'config',
+      primary = primary,
+      passed_over = {},
+    }
   end
+
+  local names, source = nil, nil
 
   local enabled = M.detect(lang)
   if #enabled > 0 then
-    return enabled
-  end
-
-  if ctx and ctx.app and ctx.root then
+    names, source = enabled, 'enabled'
+  elseif ctx and ctx.app and ctx.root then
     local languages = require('rift.languages')
     local chosen = languages.default_servers(cfg, ctx.app, ctx.root, lang)
     if chosen then
-      return chosen
+      names, source = chosen, 'rule'
     end
   end
 
-  return vim.deepcopy(DEFAULTS[lang] or {})
+  if not names then
+    names, source = vim.deepcopy(DEFAULTS[lang] or {}), 'default'
+  end
+
+  local kept, passed_over, primary = one_primary(names)
+  return { servers = kept, source = source, primary = primary, passed_over = passed_over }
+end
+
+--- Just the server list from `M.select`. The shape most callers want.
+---@param cfg table
+---@param lang string
+---@param ctx { app: table, root: string }?
+---@return string[]
+function M.for_language(cfg, lang, ctx)
+  return M.select(cfg, lang, ctx).servers
 end
 
 --- The user's `adapters.lsp.overrides.<name>` block, always a table.

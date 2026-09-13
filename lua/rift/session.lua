@@ -134,12 +134,24 @@ end
 local expected_exit = {}
 local EXPECTED_EXIT_MS = 10000
 
---- Stop every client rift attached. `lsp.detach` closes stdin, which is what
---- kills each tooling container.
+--- Stop one client rift attached, on purpose. `lsp.detach` closes stdin,
+--- which is what kills its tooling container.
+---
+--- The `expected_exit` marking and the detach belong together: a detach that
+--- skips it spends a retry from the reconnect budget on an exit rift asked
+--- for, and a few of those trip `MAX_RETRIES`. Both callers -- tearing a
+--- session down, and dropping a server that left the desired set -- go
+--- through here so there is only one place to forget it.
+---@param name string
+local function stop_client(name)
+  expected_exit[name] = vim.uv.now() + EXPECTED_EXIT_MS
+  lsp.detach(name)
+end
+
+--- Stop every client rift attached.
 local function stop_clients()
   for _, name in ipairs(lsp.attached_servers()) do
-    expected_exit[name] = vim.uv.now() + EXPECTED_EXIT_MS
-    lsp.detach(name)
+    stop_client(name)
   end
 end
 
@@ -166,27 +178,126 @@ function M.languages(cfg, root)
   return found
 end
 
---- Attach every server the enabled languages ask for that is not already
---- running.
+--- Languages whose selection has been reported this session, so a decision
+--- is explained once rather than on every `:RiftConnect`. Cleared by
+--- `disconnect`, which is the user asking for the whole thing again.
+local reported = {}
+
+--- Say what the one-primary rule dropped, and why it is missing.
 ---
---- `bind` brings a session up with it, and `connect` puts back whatever has
---- gone missing under a binding that still stands. A server whose client is
---- up costs one `get_clients` call: only a missing one pays for the
---- toolchain probe and the cache stat inside `lsp.attach`.
+--- Silently dropping a server the developer enabled is worse than attaching
+--- two of them, because nothing says where it went. Reported once per
+--- language per session: the message is about a config that does not change
+--- while Neovim runs, and `connect` may run many times.
+---@param lang string
+---@param decision rift.lsp.Decision
+local function report_selection(lang, decision)
+  if #decision.passed_over == 0 or reported[lang] then
+    return
+  end
+  reported[lang] = true
+
+  -- The explicit list that would bring the dropped ones back, quoted the
+  -- way `.rift.json` wants them, so the fix is copy-pasteable.
+  local all = vim.list_extend(vim.deepcopy(decision.servers), decision.passed_over)
+  local quoted = table.concat(
+    vim.tbl_map(function(name)
+      return '"' .. name .. '"'
+    end, all),
+    ', '
+  )
+
+  log.warn(
+    string.format(
+      'rift: attaching %s for %s, not %s. Two type checkers on one buffer publish '
+        .. 'contradictory diagnostics over each other, so rift runs the '
+        .. 'highest-priority one. To run them all anyway, say so in .rift.json -- an '
+        .. 'explicit list is a decision rift does not second-guess: '
+        .. '"adapters": { "lsp": { "%s": [%s] } }',
+      decision.primary,
+      lang,
+      table.concat(decision.passed_over, ', '),
+      lang,
+      quoted
+    )
+  )
+end
+
+--- The servers the enabled languages ask for, deduplicated, in language
+--- order. One adapter can serve two languages (`clangd` is both C and C++),
+--- so a name is attached once however many times it is asked for.
+---@param cfg table
+---@param app table from `container.inspect`
+---@param root string host project path
+---@param opts { report: boolean? }?
+---@return string[] names
+---@return table<string, boolean> set
+function M.desired_servers(cfg, app, root, opts)
+  local names, set = {}, {}
+
+  for _, lang in ipairs(M.languages(cfg, root)) do
+    local decision = adapters.select(cfg, lang, { app = app, root = root })
+    if opts and opts.report then
+      report_selection(lang, decision)
+    end
+    for _, server in ipairs(decision.servers) do
+      if not set[server] then
+        set[server] = true
+        names[#names + 1] = server
+      end
+    end
+  end
+
+  return names, set
+end
+
+--- Make the running set of servers match what the project asks for.
+---
+--- Not "attach what is missing": a server that has dropped out of the
+--- desired set -- because `.rift.json` changed, or because `:RiftInit` was
+--- re-run after the user enabled a different one -- has to go, or it keeps
+--- answering on the buffer with a tooling container still up, and
+--- `:checkhealth rift.lsp` reports it as healthy because the per-server
+--- checks walk the desired set and never see it.
+---
+--- Detach before attach, in one pass: a server being replaced by another for
+--- the same filetype would otherwise leave two clients on the buffer for the
+--- window in between.
+---
+--- A server whose client is already up costs one `get_clients` call; only a
+--- missing one pays for the toolchain probe and the cache stat inside
+--- `lsp.attach`.
 ---@param cfg table
 ---@param app table from `container.inspect`
 ---@param root string host project path
 ---@return integer attached
+---@return integer detached
 local function ensure_servers(cfg, app, root)
-  local attached = 0
-  for _, lang in ipairs(M.languages(cfg, root)) do
-    for _, server in ipairs(adapters.for_language(cfg, lang, { app = app, root = root })) do
-      if not lsp.is_running(server) and lsp.attach(cfg, app, root, server) then
-        attached = attached + 1
-      end
+  local wanted, wanted_set = M.desired_servers(cfg, app, root, { report = true })
+
+  -- `attached_servers` returns a fresh list, so detaching while walking it
+  -- is safe.
+  local detached = 0
+  for _, name in ipairs(lsp.attached_servers()) do
+    if not wanted_set[name] then
+      -- A container vanishing from `docker ps` with nothing said about it is
+      -- the kind of thing that gets reported as a crash.
+      log.info(
+        string.format('rift: %s is no longer configured for this project; stopping it', name)
+      )
+      stop_client(name)
+      detached = detached + 1
     end
   end
-  return attached
+
+  local attached = 0
+  for _, server in ipairs(wanted) do
+    if not lsp.is_running(server) and lsp.attach(cfg, app, root, server) then
+      attached = attached + 1
+    end
+  end
+
+  return attached, detached
 end
 
 --- Take up a binding: install the out-of-mount shim and attach every server
@@ -461,6 +572,7 @@ function M.disconnect(root, opts)
   lsp.forget()
   state = nil
   retry = new_retry()
+  reported = {}
 
   if opts.forget then
     local written = config.update(root, function(tbl)
@@ -570,6 +682,12 @@ end
 --- Falling back to rift's own default has to stay dynamic: a project bound
 --- today would otherwise pin `ty` for ever and never see the adapters that
 --- land later.
+---
+--- What gets written is the **resolved** set, after the one-primary rule,
+--- not the raw detection. Writing the raw list would turn "this Neovim has
+--- two checkers enabled" into an explicit list in `.rift.json` -- which is
+--- the one input rift honours verbatim -- and so bake the very thing the
+--- rule exists to prevent into the file, permanently and silently.
 ---@param root string
 local function adopt_servers(root)
   local cfg = config.load(root)
@@ -584,7 +702,12 @@ local function adopt_servers(root)
     if not vim.tbl_get(cfg, 'adapters', 'lsp', lang) then
       local enabled = adapters.detect(lang)
       if #enabled > 0 then
-        chosen[#chosen + 1] = { lang = lang, servers = enabled }
+        local decision = adapters.select(cfg, lang)
+        chosen[#chosen + 1] = {
+          lang = lang,
+          servers = decision.servers,
+          passed_over = decision.passed_over,
+        }
       end
     end
   end
@@ -614,6 +737,21 @@ local function adopt_servers(root)
         #c.servers > 1 and 'them' or 'it'
       )
     )
+    if #c.passed_over > 0 then
+      log.warn(
+        string.format(
+          'rift: %s %s enabled for %s too, but %s the primary and only one type checker '
+            .. 'can answer for a buffer. Add %s to adapters.lsp.%s in .rift.json to run '
+            .. 'them side by side anyway.',
+          table.concat(c.passed_over, ', '),
+          #c.passed_over > 1 and 'were' or 'was',
+          c.lang,
+          #c.passed_over > 1 and 'none of them is' or 'it is not',
+          #c.passed_over > 1 and 'them' or 'it',
+          c.lang
+        )
+      )
+    end
   end
 end
 

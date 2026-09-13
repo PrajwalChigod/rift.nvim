@@ -42,7 +42,7 @@ automatically at startup for projects that are already bound.
 | Command | |
 |---|---|
 | `:RiftInit [container]` | Bind this project to a container. Run once; it discovers via compose or bind mounts, and asks rather than guessing. |
-| `:RiftConnect` | The everyday verb. Idempotent, runs itself at startup, follows your container across restarts and rebuilds, cleans up strays. |
+| `:RiftConnect` | The everyday verb. Idempotent, runs itself at startup, makes the running servers match what the project asks for, follows your container across restarts and rebuilds, cleans up strays. |
 | `:RiftDisconnect[!]` | Stop rift's servers. With `!`, forget the binding too. |
 
 `:checkhealth rift` and `:checkhealth rift.lsp` explain anything that is not
@@ -78,10 +78,16 @@ costs almost no disk, and it dies when Neovim closes its stdin.
 
 `ruff` and `biome` lint and format rather than complete, so they attach
 alongside a type checker rather than instead of one — and only when you ask
-for them, in `.rift.json` or by enabling them in Neovim. More servers are
-being added. Each is delivered from a host cache and mounted read-only into
-the tooling container, Alpine or Debian alike — nothing is ever installed
-into your image.
+for them, in `.rift.json` or by enabling them in Neovim. The checkers are the
+other way round: two of them on one buffer publish contradictory diagnostics
+over each other, so when rift is the one inferring — you have both `ty` and
+`pyright` enabled, or `pyright` and `basedpyright` — it attaches one and tells
+you which. A list you wrote in `.rift.json` is a decision and is taken
+verbatim, two checkers included.
+
+More servers are being added. Each is delivered from a host cache and mounted
+read-only into the tooling container, Alpine or Debian alike — nothing is ever
+installed into your image.
 
 `clangd` reads your `compile_commands.json` — rift looks for it at the
 project root and in the usual build directories, and says so if it finds

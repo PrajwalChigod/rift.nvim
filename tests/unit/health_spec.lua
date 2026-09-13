@@ -1,3 +1,4 @@
+local adapters = require('rift.adapters.lsp')
 local adapters_ty = require('rift.adapters.lsp.ty')
 local config = require('rift.config')
 local container = require('rift.container')
@@ -584,6 +585,48 @@ describe('rift.lsp.health', function()
 
       assert.equals(1, #matching('tooling container rift%-proj%-ty%-1 is running'))
       assert.same({}, lines('error'))
+    end)
+
+    it('names the primary that answers for the language', function()
+      install_artifact()
+
+      lsp_health.check()
+
+      assert.equals(1, #matching('python: ty answers for this language'))
+    end)
+
+    it('reports the checker that was passed over, and how to keep it', function()
+      install_artifact()
+
+      -- Both enabled in this Neovim, nothing explicit in .rift.json: the
+      -- one-primary rule picks ty and this report has to say so, or a
+      -- pyright user sees a server silently missing and no reason why.
+      local original = vim.lsp.is_enabled
+      vim.lsp.is_enabled = function(name)
+        return name == 'ty' or name == 'pyright'
+      end
+      adapters.forget()
+
+      lsp_health.check()
+
+      vim.lsp.is_enabled = original
+      adapters.forget()
+
+      assert.equals(1, #matching('python: ty answers for this language; pyright passed over'))
+      assert.same({}, lines('error'))
+    end)
+
+    it('warns about an attached server the project no longer asks for', function()
+      -- The old blind spot: the per-server checks walk the *desired* set, so
+      -- a stale client was invisible to every one of them and the report
+      -- called it healthy.
+      install_artifact()
+      lsp.attached = { pyright = { container = 'rift-proj-pyright-1', cfg = {}, root = root } }
+      docker_responses.ps = { 'c0ffee01\t' .. vim.fn.getpid() .. '\trift-proj-pyright-1', 0 }
+
+      lsp_health.check()
+
+      assert.equals(1, #matching('pyright: attached, but not a server this project asks for'))
     end)
 
     it('recognises the config it wrote itself', function()

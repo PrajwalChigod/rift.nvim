@@ -14,6 +14,12 @@ M.name = 'basedpyright'
 M.languages = { 'python' }
 M.filetypes = { 'python' }
 
+--- Behind `pyright`, which it is a fork of. The pairing is common -- a
+--- basedpyright user often leaves the original enabled too -- and it is
+--- exactly the case the one-primary rule exists for.
+M.role = 'primary'
+M.priority = 3
+
 M.provision = {
   kind = 'js_bundle',
   npm = 'basedpyright',
