@@ -60,15 +60,6 @@ function M.owns_cmd(cfg, cmd)
   return true
 end
 
----@param cmd any
----@return string
-local function describe_cmd(cmd)
-  if type(cmd) == 'table' then
-    return table.concat(vim.tbl_map(tostring, cmd), ' ')
-  end
-  return tostring(cmd)
-end
-
 --- Re-trigger attach on buffers that are already open.
 ---
 --- `vim.lsp.enable()` only attaches on the next `FileType`, so without this
@@ -102,7 +93,7 @@ local function refresh_open_buffers(cfg, server_name, conf)
           string.format(
             "rift: replacing a %s client that was not running in rift's container (cmd: %s)",
             server_name,
-            describe_cmd(client.config.cmd)
+            docker.describe(client.config.cmd)
           )
         )
       end
@@ -194,14 +185,20 @@ local function keep_watchable(registrations, root)
   return kept
 end
 
---- Report a server exit and hand it to the session, which decides whether
---- the container was restarted underneath us and a relaunch is warranted.
+--- Who to tell when a server exits non-zero. `session` assigns itself here
+--- when it loads, so this module never has to require `session` -- which
+--- requires this one -- and a test can watch exits without a session.
+---@type fun(name: string, code: integer, signal: integer)?
+M.on_server_exit = nil
+
+--- Report a server exit and hand it to `M.on_server_exit`, which decides
+--- whether the container was restarted underneath us and a relaunch is
+--- warranted.
 ---@param server_name string
 ---@return fun(code: integer, signal: integer, client_id: integer)
 local function on_exit(server_name)
   return function(code, signal, client_id)
-    -- `on_exit` can run in a fast event context, where notify and require
-    -- are not safe.
+    -- `on_exit` can run in a fast event context, where notify is not safe.
     vim.schedule(function()
       log.info(
         string.format(
@@ -212,11 +209,8 @@ local function on_exit(server_name)
           signal
         )
       )
-      if code ~= 0 then
-        local ok, session = pcall(require, 'rift.session')
-        if ok and type(session.on_server_exit) == 'function' then
-          session.on_server_exit(server_name, code, signal)
-        end
+      if code ~= 0 and type(M.on_server_exit) == 'function' then
+        M.on_server_exit(server_name, code, signal)
       end
     end)
   end
@@ -306,7 +300,7 @@ local function requires_message(server_name, app, entry, reason, siblings)
   return table.concat(lines, '\n')
 end
 
---- Check everything `adapter.requires` says the image must already contain.
+--- Why the image cannot run `bin`, or nil when it can.
 ---
 --- Docker answers before anything in the image runs -- 127 for an entrypoint
 --- that does not exist, 126 for one that is not executable -- so this needs
@@ -314,34 +308,43 @@ end
 --- including a probe rift could not run at all, is treated as satisfied: a
 --- broken daemon is not evidence that a toolchain is missing, and failing
 --- the attach for it would turn one problem into two.
+---
+--- Memoised per image and bin; `:checkhealth rift.lsp` asks the same
+--- question through here, so after a connect it costs no container.
+---@param cfg table
+---@param app table
+---@param root string
+---@param bin string
+---@return string? reason `missing` or `not-executable`
+function M.requirement(cfg, app, root, bin)
+  local key = app.image .. '\0' .. bin
+  local cached = probed[key]
+
+  if cached == nil then
+    local _, perr = run.probe(cfg, app, root, bin, { 'version' })
+    cached = { reason = (perr == 'missing' or perr == 'not-executable') and perr or nil }
+    probed[key] = cached
+    log.debug(
+      string.format('rift: preflight `%s` in %s: %s', bin, app.image, cached.reason or 'present')
+    )
+  end
+
+  return cached.reason
+end
+
+--- Check everything `adapter.requires` says the image must already contain.
 ---@param cfg table
 ---@param app table
 ---@param root string
 ---@param adapter rift.lsp.Adapter
 ---@return boolean ok
 ---@return string? err
-local function preflight(cfg, app, root, adapter)
+function M.preflight(cfg, app, root, adapter)
   for _, entry in ipairs(adapter.requires or {}) do
-    local key = app.image .. '\0' .. entry.bin
-    local cached = probed[key]
-
-    if cached == nil then
-      local _, perr = languages.probe(cfg, app, root, entry.bin, { 'version' })
-      cached = { reason = (perr == 'missing' or perr == 'not-executable') and perr or nil }
-      probed[key] = cached
-      log.debug(
-        string.format(
-          'rift: preflight `%s` in %s: %s',
-          entry.bin,
-          app.image,
-          cached.reason or 'present'
-        )
-      )
-    end
-
-    if cached.reason then
+    local reason = M.requirement(cfg, app, root, entry.bin)
+    if reason then
       return false,
-        requires_message(adapter.name, app, entry, cached.reason, sibling_services(cfg, app, root))
+        requires_message(adapter.name, app, entry, reason, sibling_services(cfg, app, root))
     end
   end
 
@@ -411,7 +414,7 @@ function M.attach(cfg, app, root, server_name)
   -- Before the language probe and well before provisioning: a gopls build
   -- takes minutes, and there is no reason to spend them for an image that
   -- cannot run gopls anyway.
-  local ok, rerr = preflight(cfg, app, root, adapter)
+  local ok, rerr = M.preflight(cfg, app, root, adapter)
   if not ok then
     log.error(rerr)
     return false
@@ -423,12 +426,14 @@ function M.attach(cfg, app, root, server_name)
     return false
   end
 
-  -- An adapter may derive its version from the project rather than taking
-  -- the latest release: `tsc` *is* the TypeScript compiler, so the version
-  -- the project depends on is the only correct one. A pin in `.rift.json`
-  -- still wins over this inside `provision.ensure`.
-  local version
-  if type(adapter.version) == 'function' then
+  -- Which version to install, in precedence order: what the developer pinned
+  -- in `.rift.json`, then what the adapter derives from the project (`tsc`
+  -- *is* the TypeScript compiler, so the version the project depends on is
+  -- the only correct one), then the latest release. An explicit pin is a
+  -- decision and always wins. Decided here rather than in `provision`, which
+  -- knows nothing about the LSP registry and must not start to.
+  local version = adapters.overrides(cfg, server_name).version
+  if not version and type(adapter.version) == 'function' then
     version = adapter.version(resolved)
   end
 

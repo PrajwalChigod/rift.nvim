@@ -8,8 +8,8 @@
 local adapters = require('rift.adapters.lsp')
 local config = require('rift.config')
 local container = require('rift.container')
+local docker = require('rift.docker')
 local guard = require('rift.lsp.guard')
-local languages = require('rift.languages')
 local lsp = require('rift.lsp')
 local provision = require('rift.provision')
 local run = require('rift.run')
@@ -18,10 +18,6 @@ local session = require('rift.session')
 local health = vim.health
 
 local M = {}
-
---- Whether `cmd` is a rift `docker run` argv. Lives in `rift.lsp`, which
---- needs it to tell a host client from a stale one of its own.
-M.owns_cmd = lsp.owns_cmd
 
 --- Report the server artifact in the host cache for the image's platform.
 ---@param app table
@@ -72,18 +68,17 @@ end
 
 --- Preflight what the adapter says the image must already contain.
 ---
---- Empty for self-contained servers like `ty`. Docker answers 127 for a
---- missing entrypoint and 126 for one that is not executable before anything
---- in the image runs, so this costs one short-lived container per
---- requirement and never needs a shell.
+--- Empty for self-contained servers like `ty`. The same memoised question
+--- `lsp.attach` asks, so after a connect this costs no container; before
+--- one it costs one short-lived container per requirement.
 ---@param cfg table
 ---@param app table
 ---@param root string
 ---@param adapter rift.lsp.Adapter
 local function check_requires(cfg, app, root, adapter)
   for _, req in ipairs(adapter.requires or {}) do
-    local _, err = languages.probe(cfg, app, root, req.bin, { '--version' })
-    if err == 'missing' or err == 'not-executable' then
+    local err = lsp.requirement(cfg, app, root, req.bin)
+    if err then
       health.error(
         string.format(
           '%s: `%s` is %s in image %s',
@@ -119,7 +114,7 @@ local function check_registration(cfg, adapter)
     return
   end
 
-  if M.owns_cmd(cfg, registered.cmd) then
+  if lsp.owns_cmd(cfg, registered.cmd) then
     health.ok(string.format("%s: vim.lsp.config is rift's", name))
   else
     -- Not "another plugin": the usual writer is the user's own config,
@@ -127,7 +122,7 @@ local function check_registration(cfg, adapter)
     health.warn(string.format('%s: configured with a cmd rift did not write', name), {
       "Neovim will start that instead of rift's container",
       "run :RiftConnect to put rift's config back",
-      'registered cmd: ' .. table.concat(vim.tbl_map(tostring, registered.cmd), ' '),
+      'registered cmd: ' .. docker.describe(registered.cmd),
     })
   end
 
@@ -201,16 +196,7 @@ local function report_selection(lang, decision)
       ),
       {
         'two type checkers on one buffer publish contradictory diagnostics',
-        string.format(
-          'to run them all anyway: "adapters": { "lsp": { "%s": [%s] } } in .rift.json',
-          lang,
-          table.concat(
-            vim.tbl_map(function(name)
-              return '"' .. name .. '"'
-            end, vim.list_extend(vim.deepcopy(decision.servers), decision.passed_over)),
-            ', '
-          )
-        ),
+        'to run them all anyway: ' .. adapters.explicit_list(lang, decision) .. ' in .rift.json',
       }
     )
   elseif decision.primary then
@@ -328,7 +314,7 @@ function M.check()
         health.warn(
           string.format('%s: attached, but not a server this project asks for any more', name),
           {
-            'adapters.lsp in .rift.json changed, or a different server was enabled since',
+            'adapters.lsp.servers in .rift.json changed, or a different server was enabled since',
             'run :RiftConnect -- it stops servers that left the desired set',
           }
         )

@@ -5,6 +5,7 @@ local pyright = require('rift.adapters.lsp.pyright')
 local ruff = require('rift.adapters.lsp.ruff')
 local run = require('rift.run')
 local static_binary = require('rift.provision.static_binary')
+local H = require('tests.helpers')
 
 local APP = {
   id = '3f2a9c1b7e44d8b6a1e2f3a4c5d6e7f8091a2b3c4d5e6f7a8b9c0d1e2f3a4b5c',
@@ -22,22 +23,9 @@ local APP = {
 local ROOT = '/Users/me/proj'
 local ARM = { id = 'linux/arm64', os = 'linux', arch = 'arm64', arch_name = 'aarch64' }
 
-local function cfg(overrides)
-  return vim.tbl_deep_extend(
-    'force',
-    { docker = { bin = 'docker', args = {} }, run = { extra_args = {} } },
-    overrides or {}
-  )
-end
+local cfg = H.cfg
 
-local function index_of(argv, flag)
-  for i, a in ipairs(argv) do
-    if a == flag then
-      return i
-    end
-  end
-  return nil
-end
+local index_of = H.index_of
 
 --- The arguments after the image, which is what the container actually runs.
 ---@param argv string[]

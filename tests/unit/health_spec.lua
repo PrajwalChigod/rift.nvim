@@ -5,21 +5,17 @@ local container = require('rift.container')
 local docker = require('rift.docker')
 local health = require('rift.health')
 local guard = require('rift.lsp.guard')
-local languages = require('rift.languages')
 local lsp = require('rift.lsp')
 local lsp_health = require('rift.lsp.health')
 local run = require('rift.run')
+local H = require('tests.helpers')
 
 local IMAGE = 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
 
 --- A pid that is certainly not running: above every platform's pid_max.
 local DEAD_PID = 4000000
 
-local function scratch()
-  local dir = vim.fn.tempname()
-  vim.fn.mkdir(dir, 'p')
-  return dir
-end
+local scratch = H.scratch
 
 local function app_table(over)
   return vim.tbl_extend('force', {
@@ -102,7 +98,7 @@ describe('rift.health', function()
       },
       docker_run = docker.run,
       resolve = container.resolve,
-      probe = languages.probe,
+      probe = run.probe,
       cache_dir = run.cache_dir,
       config_root = config.root,
       settings_files = health.settings_files,
@@ -144,7 +140,7 @@ describe('rift.health', function()
     end
     docker.run = originals.docker_run
     container.resolve = originals.resolve
-    languages.probe = originals.probe
+    run.probe = originals.probe
     run.cache_dir = originals.cache_dir
     config.root = originals.config_root
     health.settings_files = originals.settings_files
@@ -202,8 +198,10 @@ describe('rift.health', function()
 
       health.check()
 
-      assert.equals(1, #lines())
+      -- The version line, then the one error.
+      assert.equals(2, #lines())
       assert.equals(1, #lines('error'))
+      assert.equals(1, #matching('rift%.nvim ' .. vim.pesc(require('rift').version)))
       assert.equals(1, #matching('Cannot connect to the Docker daemon'))
       assert.equals(1, #matching('`docker version` failed'))
       assert.same(
@@ -217,7 +215,7 @@ describe('rift.health', function()
     it('reports an unbound project in a handful of lines, none red', function()
       health.check()
 
-      assert.is_true(#lines() >= 3 and #lines() <= 4)
+      assert.is_true(#lines() >= 4 and #lines() <= 5)
       assert.same({}, lines('error'))
       assert.same({}, lines('warn'))
       assert.equals(1, #matching('not bound; run :RiftInit'))
@@ -395,7 +393,7 @@ describe('rift.lsp.health', function()
       },
       docker_run = docker.run,
       resolve = container.resolve,
-      probe = languages.probe,
+      probe = run.probe,
       cache_dir = run.cache_dir,
       config_root = config.root,
       attached = lsp.attached,
@@ -403,6 +401,9 @@ describe('rift.lsp.health', function()
     }
 
     stub_health()
+    -- The requires check goes through `lsp.requirement`, memoised per
+    -- image: a test that stubs the probe must not inherit an earlier answer.
+    lsp.forget()
 
     docker.run = function(_, args)
       local response = docker_responses[args[1]] or { '', 0 }
@@ -428,34 +429,32 @@ describe('rift.lsp.health', function()
     end
     docker.run = originals.docker_run
     container.resolve = originals.resolve
-    languages.probe = originals.probe
+    run.probe = originals.probe
     run.cache_dir = originals.cache_dir
     config.root = originals.config_root
     lsp.attached = originals.attached
     adapters_ty.requires = originals.requires
   end)
 
-  describe('owns_cmd()', function()
+  describe('lsp.owns_cmd()', function()
     local cfg = { docker = { bin = 'docker', args = {} } }
 
     it('recognises a rift docker run argv', function()
-      assert.is_true(lsp_health.owns_cmd(cfg, { 'docker', 'run', '--rm', '-i' }))
+      assert.is_true(lsp.owns_cmd(cfg, { 'docker', 'run', '--rm', '-i' }))
     end)
 
     it('accounts for docker.args between the binary and `run`', function()
       local remote = { docker = { bin = 'docker', args = { '--context', 'colima' } } }
-      assert.is_true(
-        lsp_health.owns_cmd(remote, { 'docker', '--context', 'colima', 'run', '--rm' })
-      )
-      assert.is_false(lsp_health.owns_cmd(remote, { 'docker', 'run', '--rm' }))
+      assert.is_true(lsp.owns_cmd(remote, { 'docker', '--context', 'colima', 'run', '--rm' }))
+      assert.is_false(lsp.owns_cmd(remote, { 'docker', 'run', '--rm' }))
     end)
 
     it('rejects another plugins cmd, a podman one, and a function', function()
-      assert.is_false(lsp_health.owns_cmd(cfg, { 'ty', 'server' }))
-      assert.is_false(lsp_health.owns_cmd(cfg, { 'podman', 'run' }))
-      assert.is_false(lsp_health.owns_cmd(cfg, { 'docker' }))
-      assert.is_false(lsp_health.owns_cmd(cfg, function() end))
-      assert.is_false(lsp_health.owns_cmd(cfg, nil))
+      assert.is_false(lsp.owns_cmd(cfg, { 'ty', 'server' }))
+      assert.is_false(lsp.owns_cmd(cfg, { 'podman', 'run' }))
+      assert.is_false(lsp.owns_cmd(cfg, { 'docker' }))
+      assert.is_false(lsp.owns_cmd(cfg, function() end))
+      assert.is_false(lsp.owns_cmd(cfg, nil))
     end)
   end)
 
@@ -491,7 +490,10 @@ describe('rift.lsp.health', function()
       -- `bin` is only the runtime for a js_bundle. A cache with node in it
       -- and no bundle would otherwise look complete and fail at attach.
       assert.is_true(
-        config.save(root, bound_config({ adapters = { lsp = { python = 'pyright' } } }))
+        config.save(
+          root,
+          bound_config({ adapters = { lsp = { servers = { python = 'pyright' } } } })
+        )
       )
       local dir = cache .. '/bin/linux-arm64'
       vim.fn.mkdir(dir, 'p')
@@ -507,7 +509,10 @@ describe('rift.lsp.health', function()
 
     it('is happy when both halves of a js bundle are cached', function()
       assert.is_true(
-        config.save(root, bound_config({ adapters = { lsp = { python = 'pyright' } } }))
+        config.save(
+          root,
+          bound_config({ adapters = { lsp = { servers = { python = 'pyright' } } } })
+        )
       )
       local dir = cache .. '/bin/linux-arm64'
       vim.fn.mkdir(dir .. '/lib/js/pyright', 'p')
@@ -523,7 +528,7 @@ describe('rift.lsp.health', function()
     it('is red when the image has no binary the adapter requires', function()
       install_artifact()
       adapters_ty.requires = { { bin = 'go', why = 'gopls resolves dependencies via `go list`' } }
-      languages.probe = function()
+      run.probe = function()
         return nil, 'missing'
       end
 
@@ -541,7 +546,7 @@ describe('rift.lsp.health', function()
     it('accepts a required binary that exits non-zero for --version', function()
       install_artifact()
       adapters_ty.requires = { { bin = 'go', why = 'because' } }
-      languages.probe = function()
+      run.probe = function()
         return nil, 'flag provided but not defined: --version'
       end
 

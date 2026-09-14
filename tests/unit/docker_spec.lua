@@ -105,6 +105,54 @@ describe('rift.docker', function()
     assert.is_not_nil(err)
   end)
 
+  describe('ps()', function()
+    local cfg = { docker = { bin = 'docker', args = {} } }
+
+    it('builds the filters and a tab-joined template, and splits the rows', function()
+      local seen
+      local restore = stub_system(function(argv)
+        seen = argv
+        return system_result({ code = 0, stdout = 'abc\t42\trift-proj-ty-42\ndef\t\tother\n' })
+      end)
+
+      local rows = docker.ps(cfg, {
+        filters = { 'label=rift.project=/p' },
+        fields = { '.ID', '.Label "rift.session"', '.Names' },
+      })
+      restore()
+
+      assert.same({
+        'docker',
+        'ps',
+        '--filter',
+        'label=rift.project=/p',
+        '--format',
+        '{{.ID}}\t{{.Label "rift.session"}}\t{{.Names}}',
+      }, seen)
+      -- An empty field is `''`, never nil, so callers index without guards.
+      assert.same({ { 'abc', '42', 'rift-proj-ty-42' }, { 'def', '', 'other' } }, rows)
+    end)
+
+    it('passes -a through and is empty when docker fails', function()
+      local seen
+      local restore = stub_system(function(argv)
+        seen = argv
+        return system_result({ code = 1, stderr = 'no daemon' })
+      end)
+      local rows = docker.ps(cfg, { all = true, fields = { '.ID' } })
+      restore()
+
+      assert.same({}, rows)
+      assert.is_true(vim.tbl_contains(seen, '-a'))
+    end)
+  end)
+
+  it('describe() renders an argv as one line and anything else as a string', function()
+    assert.equals('docker run --rm', docker.describe({ 'docker', 'run', '--rm' }))
+    assert.equals('nil', docker.describe(nil))
+    assert.is_truthy(docker.describe(function() end):find('^function'))
+  end)
+
   it('available() reflects the exit code of `docker version`', function()
     local restore = stub_system(function()
       return system_result({ code = 0, stdout = '27.0.0' })

@@ -10,14 +10,14 @@
 ---   bin/<os>-<arch>/<name>              -> versions/<name>/<tag>/…/<name>
 ---   bin/<os>-<arch>/versions/<name>/<tag>/
 --- plus `downloads/` (transient) and `state/<server>/` beside `bin/`.
-local adapters = require('rift.adapters.lsp')
 local log = require('rift.log')
 local run = require('rift.run')
 
 local M = {}
 
---- Where the host cache is mounted inside every tooling container.
-M.RIFT_BIN = '/opt/rift'
+--- Where the host cache is mounted inside every tooling container. Defined
+--- by `run`, which builds the mount; re-exported for the delivery kinds.
+M.RIFT_BIN = run.RIFT_BIN
 
 --- Where a server's writable scratch directory is mounted.
 ---
@@ -98,7 +98,7 @@ end
 function M.project_dir(kind, root, scope)
   local key = string.format(
     '%s-%s',
-    (vim.fs.basename(vim.fs.normalize(root)):gsub('[^%w_.%-]', '-')),
+    run.sanitise(vim.fs.basename(vim.fs.normalize(root))),
     vim.fn.sha256(root):sub(1, 12)
   )
 
@@ -228,8 +228,7 @@ function M.libc(cfg, app, root)
 
   local answer = 'gnu'
   if loader then
-    local languages = require('rift.languages')
-    local _, _, code = languages.probe(cfg, app, root, loader, { '--version' })
+    local _, _, code = run.probe(cfg, app, root, loader, { '--version' })
     if code ~= nil and code ~= 127 and code ~= 125 then
       answer = 'musl'
     end
@@ -316,6 +315,17 @@ function M.github_latest(repo, downloads)
   vim.fn.mkdir(vim.fs.dirname(cache), 'p')
   vim.fn.writefile({ tag }, cache)
   return tag, nil
+end
+
+--- Whether `path` is an archive `M.extract` can unpack, as opposed to a bare
+--- gzipped executable (`.gz`) or a raw binary.
+---@param path string
+---@return boolean
+function M.is_archive(path)
+  return path:match('%.tar%.gz$') ~= nil
+    or path:match('%.tgz$') ~= nil
+    or path:match('%.tar%.xz$') ~= nil
+    or path:match('%.zip$') ~= nil
 end
 
 --- Unpack `archive` into `dir`. One `vim.system` per step, never `sh -c`.
@@ -434,6 +444,25 @@ function M.link(link, target)
   return true, nil
 end
 
+--- Link `bin/<platform>/<bin>` at `found`, an executable somewhere under
+--- the mount, and make it executable for whatever user the container runs
+--- as. The last step of every kind that delivers one binary at the mount
+--- root (`static_binary`, `go_install`).
+---@param ctx rift.provision.Ctx
+---@param found string absolute path inside `ctx.bin_dir`
+---@return string? link
+---@return string? err
+function M.install_bin(ctx, found)
+  local link = ctx.bin_dir .. '/' .. ctx.descriptor.bin
+  local relative = found:sub(#ctx.bin_dir + 2)
+  vim.uv.fs_chmod(found, 493) -- 0755
+  local ok, err = M.link(link, relative)
+  if not ok then
+    return nil, 'rift: ' .. err
+  end
+  return link, nil
+end
+
 --- `../` repeated once per directory between `base` and `link`'s parent.
 ---
 --- The prefix a relative symlink target needs to climb back to `base`. It
@@ -493,9 +522,15 @@ end
 --- left alone: they know what they installed.
 ---@param ctx rift.provision.Ctx
 ---@param link string
+---@param opts { libc_sensitive: boolean? }? overrides the descriptor's flag,
+---  for an artifact that has no descriptor of its own (`node`)
 ---@return boolean
-function M.wrong_libc(ctx, link)
-  if not ctx.descriptor.libc_sensitive then
+function M.wrong_libc(ctx, link, opts)
+  local sensitive = ctx.descriptor and ctx.descriptor.libc_sensitive
+  if opts and opts.libc_sensitive ~= nil then
+    sensitive = opts.libc_sensitive
+  end
+  if not sensitive then
     return false
   end
 
@@ -547,10 +582,10 @@ function M.ensure(cfg, app, adapter, opts)
     return nil, string.format('rift: unknown provision kind `%s` for `%s`', desc.kind, adapter.name)
   end
 
-  -- Precedence: what the developer pinned in `.rift.json`, then what the
-  -- caller derived (for `tsc`, the project's own TypeScript version), then
-  -- the latest release. An explicit pin is a decision and always wins.
-  local version = adapters.overrides(cfg, adapter.name).version or opts.version or 'latest'
+  -- The caller has already settled the precedence (a `.rift.json` pin, then
+  -- what the adapter derives from the project); this module only knows
+  -- "this version or the latest".
+  local version = opts.version or 'latest'
 
   local ctx = {
     cfg = cfg,

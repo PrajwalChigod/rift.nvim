@@ -24,15 +24,27 @@ local function write(level, msg)
   fd:close()
 end
 
-local function current_log_level()
-  local ok, rift = pcall(require, 'rift')
-  if ok and rift.options and rift.options.log_level then
-    return rift.options.log_level
+local order = { debug = 0, info = 1, warn = 2, error = 3 }
+
+--- The lowest level that is also notified. `setup()` sets it from
+--- `opts.log_level`; this module never reads `rift.options` itself, so it
+--- has no dependency on the module that depends on it.
+local level = 'info'
+
+--- Set the notification threshold: `'debug'`, `'info'`, `'warn'` or
+--- `'error'`. An unknown name keeps the current one.
+---@param name string
+function M.set_level(name)
+  if order[name] then
+    level = name
   end
-  return 'info'
 end
 
-local order = { debug = 0, info = 1, warn = 2, error = 3 }
+--- The current notification threshold.
+---@return string
+function M.level()
+  return level
+end
 
 --- Log an error: notify + file.
 ---@param msg string
@@ -52,7 +64,7 @@ end
 ---@param msg string
 function M.info(msg)
   write('INFO', msg)
-  if order[current_log_level()] <= order.info then
+  if order[level] <= order.info then
     vim.notify(msg, levels.INFO)
   end
 end

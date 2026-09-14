@@ -133,6 +133,8 @@ end
 function M.check()
   health.start('rift')
 
+  health.info('rift.nvim ' .. require('rift').version)
+
   -- Reported only when it fails: every other check below assumes 0.12 APIs,
   -- so there is nothing useful to say after this one.
   if vim.fn.has('nvim-0.12') == 0 then

@@ -9,8 +9,8 @@
 --- A missing `go` is **not** an error here. It is reported by the preflight
 --- in `lsp.lua`, which knows which server wanted it and why, and can say so
 --- in one message instead of two.
-local languages = require('rift.languages')
 local log = require('rift.log')
+local run = require('rift.run')
 
 local M = {}
 
@@ -59,7 +59,7 @@ function M.resolve(cfg, app, root)
   local args = { 'env', '-json' }
   vim.list_extend(args, VARS)
 
-  local stdout, err = languages.probe(cfg, app, root, 'go', args)
+  local stdout, err = run.probe(cfg, app, root, 'go', args)
 
   if stdout then
     local info = parse(stdout)

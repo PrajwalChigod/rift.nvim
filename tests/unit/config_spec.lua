@@ -1,12 +1,7 @@
 local config = require('rift.config')
+local H = require('tests.helpers')
 
---- A fresh scratch directory, deleted after the test.
----@return string
-local function scratch_dir()
-  local dir = vim.fn.tempname()
-  vim.fn.mkdir(dir, 'p')
-  return dir
-end
+local scratch_dir = H.scratch
 
 describe('rift.config', function()
   local dir
@@ -91,6 +86,90 @@ describe('rift.config', function()
     assert.is_nil(result)
     assert.equals(1, #logged)
     assert.is_true(logged[1]:find(file, 1, true) ~= nil)
+  end)
+
+  it('save() stamps the current schema version', function()
+    assert.is_true(config.save(dir, { container = { name = 'x' } }))
+    local raw = vim.json.decode(table.concat(vim.fn.readfile(config.path(dir)), '\n'))
+    assert.equals(config.SCHEMA_VERSION, raw.version)
+  end)
+
+  it('load() refuses a file written by a newer rift', function()
+    vim.fn.writefile({ '{"version": 99, "container": {"name": "x"}}' }, config.path(dir))
+    local notified = {}
+    local original = vim.notify
+    vim.notify = function(msg, level)
+      notified[#notified + 1] = { msg = msg, level = level }
+    end
+    local loaded = config.load(dir)
+    vim.notify = original
+
+    assert.is_nil(loaded)
+    assert.equals(1, #notified)
+    assert.equals(vim.log.levels.ERROR, notified[1].level)
+    assert.is_truthy(notified[1].msg:find('schema version 99', 1, true))
+  end)
+
+  it('load() treats a file with no version as the current one', function()
+    vim.fn.writefile({ '{"container": {"name": "x"}}' }, config.path(dir))
+    local loaded = config.load(dir)
+    assert.equals(config.SCHEMA_VERSION, loaded.version)
+    assert.equals('x', loaded.container.name)
+  end)
+
+  describe('migration of adapters.lsp', function()
+    local original_notify
+    before_each(function()
+      original_notify = vim.notify
+      vim.notify = function() end
+    end)
+    after_each(function()
+      vim.notify = original_notify
+    end)
+
+    it('moves language keys under servers and keeps overrides where they are', function()
+      assert.is_true(config.save(dir, {
+        adapters = {
+          lsp = {
+            python = { 'ty', 'ruff' },
+            go = 'gopls',
+            overrides = { ty = { version = '0.0.79' } },
+          },
+        },
+      }))
+
+      local loaded = config.load(dir)
+      assert.same({ 'ty', 'ruff' }, loaded.adapters.lsp.servers.python)
+      assert.equals('gopls', loaded.adapters.lsp.servers.go)
+      assert.same({ ty = { version = '0.0.79' } }, loaded.adapters.lsp.overrides)
+      assert.is_nil(loaded.adapters.lsp.python)
+      assert.is_nil(loaded.adapters.lsp.go)
+    end)
+
+    it('is written back in the new shape by the next update()', function()
+      assert.is_true(config.save(dir, { adapters = { lsp = { python = 'ty' } } }))
+      config.update(dir, function() end)
+      local raw = vim.json.decode(table.concat(vim.fn.readfile(config.path(dir)), '\n'))
+      assert.same({ servers = { python = 'ty' } }, raw.adapters.lsp)
+    end)
+
+    it('leaves a file already in the new shape untouched', function()
+      assert.is_true(config.save(dir, {
+        adapters = { lsp = { servers = { python = 'ty' }, overrides = { ty = {} } } },
+      }))
+      local loaded = config.load(dir)
+      assert.same({ python = 'ty' }, loaded.adapters.lsp.servers)
+      assert.same({ ty = {} }, loaded.adapters.lsp.overrides)
+    end)
+
+    it('keeps servers when both shapes are present, and does not move the rest', function()
+      assert.is_true(config.save(dir, {
+        adapters = { lsp = { servers = { python = 'ty' }, python = 'pyright' } },
+      }))
+      local loaded = config.load(dir)
+      assert.same({ python = 'ty' }, loaded.adapters.lsp.servers)
+      assert.equals('pyright', loaded.adapters.lsp.python)
+    end)
   end)
 
   it('pretty-printer output is stable across re-saves (sorted keys)', function()

@@ -8,6 +8,7 @@
 --- and the preflight produces the error.
 local languages = require('rift.languages')
 local log = require('rift.log')
+local run = require('rift.run')
 
 local M = {}
 
@@ -69,7 +70,7 @@ function M.resolve(cfg, app, root)
   local tried = candidates(cfg, app)
 
   for _, interpreter in ipairs(tried) do
-    local stdout, err = languages.probe(cfg, app, root, interpreter, { '-c', PROBE })
+    local stdout, err = run.probe(cfg, app, root, interpreter, { '-c', PROBE })
 
     if stdout then
       local info = parse(stdout)

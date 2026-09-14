@@ -95,23 +95,6 @@ local function build_env()
   }
 end
 
---- Link `bin/<platform>/<bin>` at the built binary, relative to the mount.
----@param ctx rift.provision.Ctx
----@param found string absolute path inside `ctx.bin_dir`
----@return string? link
----@return string? err
-local function install(ctx, found)
-  local link = ctx.bin_dir .. '/' .. ctx.descriptor.bin
-  local relative = found:sub(#ctx.bin_dir + 2)
-  -- The container may run as a different user than the host.
-  vim.uv.fs_chmod(found, 493) -- 0755
-  local ok, err = provision.link(link, relative)
-  if not ok then
-    return nil, 'rift: ' .. err
-  end
-  return link, nil
-end
-
 ---@param ctx rift.provision.Ctx
 ---@return string? host_bin
 ---@return string? err
@@ -132,7 +115,7 @@ function M.ensure(ctx)
   else
     local pinned = versions .. '/' .. ctx.version .. '/' .. desc.bin
     if vim.fn.filereadable(pinned) == 1 then
-      return install(ctx, pinned)
+      return provision.install_bin(ctx, pinned)
     end
   end
 
@@ -192,7 +175,7 @@ function M.ensure(ctx)
     return nil, msg
   end
 
-  local installed, ierr = install(ctx, found)
+  local installed, ierr = provision.install_bin(ctx, found)
   if not installed then
     log.error(ierr)
     return nil, ierr

@@ -6,7 +6,6 @@
 --- nothing to register.
 local adapters = require('rift.adapters.lsp')
 local js_bundle = require('rift.provision.js_bundle')
-local run = require('rift.run')
 
 local M = {}
 
@@ -29,34 +28,14 @@ M.provision = {
 
 M.requires = {}
 
---- Whether the server exits when it cannot see the client pid, so rift must
---- null `processId`. A property of the server, never of its language or its
---- delivery kind: see `inject`.
+--- Same reason as pyright: it is the same `vscode-languageserver` client
+--- pid watchdog, and the host pid is not in the container's namespace.
 M.watches_client_pid = true
 
 ---@param ctx rift.lsp.Ctx
 ---@return table config for `vim.lsp.config()`
 function M.inject(ctx)
-  return {
-    cmd = run.argv(ctx.cfg, {
-      app = ctx.app,
-      project = ctx.root,
-      entrypoint = ctx.server_bin,
-      args = { js_bundle.entry_path(M.provision), '--stdio' },
-      env = ctx.resolved.env,
-      name = ctx.name,
-      bin_mount = ctx.bin_mount,
-      extra_mounts = ctx.extra_mounts,
-    }),
-    root_dir = ctx.root,
-    filetypes = M.filetypes,
-    -- Same reason as pyright: it is the same `vscode-languageserver` client
-    -- pid watchdog, and the host pid is not in the container's namespace.
-    before_init = function(params)
-      params.processId = vim.NIL
-    end,
-    settings = vim.deepcopy(adapters.overrides(ctx.cfg, M.name).settings or {}),
-  }
+  return adapters.config(ctx, M, { args = { js_bundle.entry_path(M.provision), '--stdio' } })
 end
 
 return M

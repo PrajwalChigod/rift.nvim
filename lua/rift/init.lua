@@ -3,6 +3,10 @@ local log = require('rift.log')
 
 local M = {}
 
+--- The plugin version, for `:checkhealth rift` and bug reports. Bumped by
+--- the release; `-dev` between tags.
+M.version = '0.1.0-dev'
+
 local defaults = {
   log_level = 'info',
   --- Connect on startup when the project is already bound.
@@ -43,6 +47,7 @@ function M.setup(opts)
   end
 
   M.options = vim.tbl_deep_extend('force', vim.deepcopy(defaults), opts or {})
+  log.set_level(M.options.log_level)
 
   if not M.options.auto_connect then
     return

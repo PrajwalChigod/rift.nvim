@@ -19,6 +19,16 @@ function M.argv(cfg, ...)
   return argv
 end
 
+--- An argv as one line, for messages and the log.
+---@param argv any
+---@return string
+function M.describe(argv)
+  if type(argv) == 'table' then
+    return table.concat(vim.tbl_map(tostring, argv), ' ')
+  end
+  return tostring(argv)
+end
+
 --- Run an already-built argv. The single place `vim.system` is called for
 --- the container engine, so `run.argv` output (which carries its own
 --- `cfg.docker.bin`) goes through the same logging and never throws either.
@@ -53,6 +63,48 @@ end
 ---@return string stderr
 function M.run(cfg, args, opts)
   return M.exec(M.argv(cfg, unpack(args)), opts)
+end
+
+--- `docker ps` as rows of fields.
+---
+--- `fields` are Go template expressions (`'.ID'`, `'.Label "rift.session"'`)
+--- and come back tab-split in that order, one row per container; a field
+--- the daemon leaves empty is `''`, never nil. `filters` are `docker ps
+--- --filter` values. An error is an empty list: callers have nothing useful
+--- to do with a `ps` that failed beyond carrying on.
+---@param cfg table
+---@param opts { fields: string[], filters: string[]?, all: boolean?, timeout: integer? }
+---@return string[][] rows
+function M.ps(cfg, opts)
+  local args = { 'ps' }
+  if opts.all then
+    args[#args + 1] = '-a'
+  end
+  for _, filter in ipairs(opts.filters or {}) do
+    vim.list_extend(args, { '--filter', filter })
+  end
+  local template = {}
+  for _, field in ipairs(opts.fields) do
+    template[#template + 1] = '{{' .. field .. '}}'
+  end
+  vim.list_extend(args, { '--format', table.concat(template, '\t') })
+
+  local stdout, code = M.run(cfg, args, { timeout = opts.timeout })
+  if code ~= 0 then
+    return {}
+  end
+
+  local rows = {}
+  for line in vim.gsplit(vim.trim(stdout), '\n', { plain = true, trimempty = true }) do
+    local fields = vim.split(line, '\t', { plain = true })
+    if fields[1] and fields[1] ~= '' then
+      for i = 1, #opts.fields do
+        fields[i] = fields[i] or ''
+      end
+      rows[#rows + 1] = fields
+    end
+  end
+  return rows
 end
 
 --- Run a docker command and decode its stdout as JSON. Handles both a

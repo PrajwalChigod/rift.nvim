@@ -2,14 +2,11 @@ local config = require('rift.config')
 local docker = require('rift.docker')
 local rift = require('rift')
 local session = require('rift.session')
+local H = require('tests.helpers')
 
 local IMAGE = 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
 
-local function scratch()
-  local dir = vim.fn.tempname()
-  vim.fn.mkdir(dir, 'p')
-  return dir
-end
+local scratch = H.scratch
 
 describe('rift commands', function()
   -- The test runner starts Neovim with `--noplugin`, so load the plugin file

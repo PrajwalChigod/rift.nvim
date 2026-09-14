@@ -16,6 +16,7 @@
 --- Neovim's internals, so it installs only when they look the way it expects
 --- and otherwise does nothing: `:RiftConnect` still repairs what it could not
 --- prevent, and `:checkhealth rift.lsp` says the guard is missing.
+local docker = require('rift.docker')
 local log = require('rift.log')
 
 local M = {}
@@ -36,15 +37,6 @@ local original
 
 --- Set while rift writes its own config, which re-enters the wrapper.
 local applying = false
-
----@param cmd any
----@return string
-local function describe_cmd(cmd)
-  if type(cmd) == 'table' then
-    return table.concat(vim.tbl_map(tostring, cmd), ' ')
-  end
-  return tostring(cmd)
-end
 
 --- Write `overlay` for `name` through the public call form, so Neovim merges
 --- it and invalidates its own caches. rift never touches `_configs`.
@@ -82,7 +74,7 @@ local function wrapper(self, name, cfg)
         string.format(
           "rift: kept rift's cmd for `%s` over a later vim.lsp.config write (cmd: %s)",
           name,
-          describe_cmd(cfg.cmd)
+          docker.describe(cfg.cmd)
         )
       )
     end

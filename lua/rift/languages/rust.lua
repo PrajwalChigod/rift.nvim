@@ -13,6 +13,7 @@
 local languages = require('rift.languages')
 local log = require('rift.log')
 local provision = require('rift.provision')
+local run = require('rift.run')
 
 local M = {}
 
@@ -74,7 +75,7 @@ function M.resolve(cfg, app, root)
     info.extra_mounts = {}
   end
 
-  local stdout, err = languages.probe(cfg, app, root, 'rustc', { '--print', 'sysroot' })
+  local stdout, err = run.probe(cfg, app, root, 'rustc', { '--print', 'sysroot' })
   if stdout then
     local sysroot = vim.trim(stdout)
     if sysroot ~= '' then

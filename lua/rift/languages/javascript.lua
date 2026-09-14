@@ -7,9 +7,9 @@
 --- report diagnostics the project's own CI disagrees with, which is worse
 --- than attaching nothing. So the project's declared TypeScript decides both
 --- which server attaches and which version of it -- see `M.default_servers`.
-local languages = require('rift.languages')
 local log = require('rift.log')
 local path = require('rift.path')
+local run = require('rift.run')
 
 local M = {}
 
@@ -153,7 +153,7 @@ function M.resolve(cfg, app, root)
   -- about dependencies from a working directory where they are not: a
   -- tooling container puts the project at its host path, and a volume
   -- `node_modules` arrives at the *app's* path instead.
-  local stdout, err = languages.probe(
+  local stdout, err = run.probe(
     cfg,
     app,
     root,

@@ -6,6 +6,7 @@ local lsp = require('rift.lsp')
 local provision = require('rift.provision')
 local release_dir = require('rift.provision.release_dir')
 local run = require('rift.run')
+local H = require('tests.helpers')
 local static_binary = require('rift.provision.static_binary')
 
 local APP = {
@@ -24,9 +25,7 @@ local APP = {
 local ROOT = '/Users/me/proj'
 local DESC = require('rift.adapters.lsp.clangd').provision
 
-local function cfg()
-  return { docker = { bin = 'docker', args = {} }, run = { extra_args = {} } }
-end
+local cfg = H.cfg
 
 ---@param info table?
 local function inject(info)

@@ -1,24 +1,13 @@
 local run = require('rift.run')
+local H = require('tests.helpers')
 
-local function scratch_dir()
-  local dir = vim.fn.tempname()
-  vim.fn.mkdir(dir, 'p')
-  return dir
-end
+local scratch_dir = H.scratch
 
 local function has(argv, flag)
   return vim.tbl_contains(argv, flag)
 end
 
---- Index of the first occurrence of `flag` in `argv`, or nil.
-local function index_of(argv, flag)
-  for i, a in ipairs(argv) do
-    if a == flag then
-      return i
-    end
-  end
-  return nil
-end
+local index_of = H.index_of
 
 local function read_lines(path)
   return vim.fn.readfile(path)

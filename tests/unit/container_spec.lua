@@ -1,4 +1,5 @@
 local container = require('rift.container')
+local H = require('tests.helpers')
 
 local function read_fixture(name)
   return table.concat(vim.fn.readfile('tests/fixtures/' .. name), '\n')
@@ -46,11 +47,7 @@ end
 
 local PLATFORM_HANDLER = { match = is_image_inspect, stdout = 'linux/arm64\n' }
 
-local function scratch_dir()
-  local dir = vim.fn.tempname()
-  vim.fn.mkdir(dir, 'p')
-  return dir
-end
+local scratch_dir = H.scratch
 
 local cfg = { docker = { bin = 'docker', args = {} } }
 
@@ -342,6 +339,56 @@ describe('rift.container', function()
       assert.is_nil(err)
       assert.equals('plain-run', app.name)
     end)
+
+    it(
+      'inspects every running container in one call, and the platform of candidates only',
+      function()
+        local root = '/Users/me/proj'
+        local calls = {}
+        local restore = stub_docker({
+          { match = is_ps, stdout = 'aaa\nbbb\n' },
+          {
+            match = function(argv)
+              if is_inspect(argv) then
+                calls[#calls + 1] = argv
+                return true
+              end
+              return false
+            end,
+            -- Two entries back, as `docker inspect a b` prints them; only the
+            -- first mounts the project.
+            stdout = (function()
+              local one = vim.json.decode(read_fixture('inspect_no_compose.json'))[1]
+              local other = vim.deepcopy(one)
+              other.Id = 'bbb'
+              other.Name = '/other'
+              other.Mounts = {}
+              return vim.json.encode({ one, other })
+            end)(),
+          },
+          {
+            match = function(argv)
+              if is_image_inspect(argv) then
+                calls[#calls + 1] = argv
+                return true
+              end
+              return false
+            end,
+            stdout = 'linux/arm64\n',
+          },
+        })
+
+        local app, err = container.discover(cfg, root)
+        restore()
+
+        assert.is_nil(err)
+        assert.equals('plain-run', app.name)
+        assert.equals('linux/arm64', app.platform)
+        assert.equals(2, #calls)
+        assert.same({ 'docker', 'inspect', 'aaa', 'bbb' }, calls[1])
+        assert.equals('image', calls[2][2])
+      end
+    )
 
     it('returns kind = "none" when no running container mounts root', function()
       local root = '/Users/me/somewhere-else'

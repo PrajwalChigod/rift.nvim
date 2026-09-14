@@ -7,43 +7,27 @@
 ---
 --- Not an adapter and not a delivery kind of its own: `js_bundle.ensure`
 --- calls this before it links a bundle, and it is the only caller.
+---
+--- Node is dynamically linked, so it is **libc-sensitive** like
+--- rust-analyzer and clangd: the C library is part of the cache path
+--- (`versions/node/<libc>/<version>`), and the hot path refuses a cached
+--- build installed for the other one. Without that, one `bin/<platform>`
+--- directory serving a Debian project and an Alpine project hands the
+--- second whichever Node arrived first, and it cannot exec.
+---
+--- Which libc the image has is `provision.libc`'s answer -- docker's own
+--- exit code for the musl loader -- and nothing else's. An earlier version
+--- read `/etc/os-release` and tested for `ID=alpine`, which was a second,
+--- weaker answer to the same question.
+
 local log = require('rift.log')
 local provision = require('rift.provision')
-local remote = require('rift.remote')
 
 local M = {}
 
 --- Node LTS. Bump deliberately -- a bundle that needs a newer runtime is a
 --- reason to move this, and nothing else is.
 M.VERSION = '24.21.0'
-
---- Whether the image's libc is musl, so the glibc build would not run.
----
---- Read from the app container's own `/etc/os-release`, daemon-side through
---- `remote.fetch`: no shell in the image, and one `docker cp` per image ever,
---- because `remote` caches under the image id. An image with no
---- `/etc/os-release` -- distroless, scratch -- is treated as glibc, which is
---- what those images are built against.
----@param cfg table
----@param app table
----@return boolean
-function M.is_musl(cfg, app)
-  local lines = remote.fetch(cfg, app, '/etc/os-release')
-  if not lines then
-    return false
-  end
-
-  for _, line in ipairs(lines) do
-    local id = line:match('^ID=(.*)$')
-    if id then
-      -- The value is optionally quoted.
-      id = id:gsub('^"(.*)"$', '%1')
-      return id == 'alpine'
-    end
-  end
-
-  return false
-end
 
 --- Where the tarball for this platform and libc lives.
 ---
@@ -84,12 +68,17 @@ end
 function M.ensure(ctx)
   local link = ctx.bin_dir .. '/node'
 
-  -- Hot path: whatever is at the link is what the container will run.
-  if vim.fn.filereadable(link) == 1 then
+  -- Hot path: whatever is at the link is what the container will run --
+  -- unless it was installed for a C library this image does not have.
+  if
+    vim.fn.filereadable(link) == 1
+    and not provision.wrong_libc(ctx, link, { libc_sensitive = true })
+  then
     return link, nil
   end
 
-  local musl = M.is_musl(ctx.cfg, ctx.app)
+  local libc = provision.libc(ctx.cfg, ctx.app, ctx.root)
+  local musl = libc == 'musl'
   local url = M.url(ctx.platform, musl)
   if not url then
     return nil, string.format('rift: no Node build for %s', ctx.platform.id)
@@ -112,7 +101,7 @@ function M.ensure(ctx)
 
   -- A fresh dir every time: a half-extracted one from an earlier failure
   -- must not be mistaken for a complete install.
-  local dir = ctx.bin_dir .. '/versions/node/' .. M.VERSION
+  local dir = string.format('%s/versions/node/%s/%s', ctx.bin_dir, libc, M.VERSION)
   vim.fn.delete(dir, 'rf')
   vim.fn.mkdir(dir, 'p')
 
@@ -132,7 +121,8 @@ function M.ensure(ctx)
   -- The container may run as a different user than the host.
   vim.uv.fs_chmod(found, 493) -- 0755
 
-  local lok, lerr = provision.link(link, 'versions/node/' .. M.VERSION .. '/bin/node')
+  local lok, lerr =
+    provision.link(link, string.format('versions/node/%s/%s/bin/node', libc, M.VERSION))
   if not lok then
     return nil, 'rift: ' .. lerr
   end

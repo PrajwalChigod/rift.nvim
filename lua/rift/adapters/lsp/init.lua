@@ -5,6 +5,8 @@
 --- (`requires`), and how to turn a resolved toolchain into a
 --- `vim.lsp.config()` table (`inject`). It never assembles docker flags of
 --- its own; `run.argv` does that, so Phase 2 can change them in one place.
+local run = require('rift.run')
+
 local M = {}
 
 --- Servers attached for a language when `.rift.json` does not say.
@@ -23,6 +25,47 @@ local DEFAULTS = {
   cpp = { 'clangd' },
 }
 
+--- Where `.rift.json` keeps the per-language server list, for `vim.tbl_get`.
+--- One definition, because `select` reads it and `session.adopt_servers`
+--- writes it; the two drifting apart would make a detection invisible to
+--- the very code that records it.
+M.SERVERS_KEY = { 'adapters', 'lsp', 'servers' }
+
+--- The `adapters.lsp.servers[lang]` entry, normalised to a list, or nil when
+--- `.rift.json` does not say.
+---@param cfg table
+---@param lang string
+---@return string[]?
+function M.configured(cfg, lang)
+  local value = vim.tbl_get(cfg, 'adapters', 'lsp', 'servers', lang)
+  if type(value) == 'string' then
+    value = { value }
+  end
+  if vim.islist(value) and #value > 0 then
+    return value
+  end
+  return nil
+end
+
+--- The `.rift.json` snippet that would attach `decision.servers` plus what
+--- the one-primary rule passed over, quoted the way the file wants them so
+--- the fix is copy-pasteable. Shared by the connect-time warning and
+--- `:checkhealth rift.lsp`, which must not disagree about the key path.
+---@param lang string
+---@param decision rift.lsp.Decision
+---@return string
+function M.explicit_list(lang, decision)
+  local all = vim.list_extend(vim.deepcopy(decision.servers), decision.passed_over)
+  local quoted = vim.tbl_map(function(name)
+    return '"' .. name .. '"'
+  end, all)
+  return string.format(
+    '"adapters": { "lsp": { "servers": { "%s": [%s] } } }',
+    lang,
+    table.concat(quoted, ', ')
+  )
+end
+
 --- What this Neovim had enabled the first time each language was asked
 --- about. See `M.detect`.
 local detected = {}
@@ -36,7 +79,13 @@ local detected = {}
 ---@field provision table delivery descriptor, see `provision.ensure`
 ---@field requires { bin: string, why: string }[] preflighted before attach
 ---@field state boolean? give the server a writable `/opt/rift-state/<name>`
----@field inject fun(ctx: rift.lsp.Ctx): table the `vim.lsp.config()` table
+---@field watches_client_pid boolean? the server exits when it cannot see the
+---  client pid, so `M.config` nulls `processId`; a property of the binary,
+---  measured, never inferred from its language or delivery kind
+---@field version fun(resolved: rift.Resolved): string?? a version derived
+---  from the project, which a `.rift.json` pin still beats
+---@field inject fun(ctx: rift.lsp.Ctx): table the `vim.lsp.config()` table,
+---  normally `M.config(ctx, adapter, { args = ... })`
 
 ---@class rift.lsp.Ctx
 ---@field cfg table
@@ -211,7 +260,8 @@ end
 --- Which servers to attach for `lang`, and why. Sources, in precedence
 --- order:
 ---
---- 1. `cfg.adapters.lsp[lang]` -- what `.rift.json` says, a string or a list;
+--- 1. `cfg.adapters.lsp.servers[lang]` -- what `.rift.json` says, a string
+---    or a list;
 --- 2. what this Neovim already has enabled for the language;
 --- 3. the language module's own rule, when it has one;
 --- 4. rift's static default.
@@ -237,11 +287,8 @@ end
 ---@param ctx { app: table, root: string }? enables the language's own rule
 ---@return rift.lsp.Decision
 function M.select(cfg, lang, ctx)
-  local configured = vim.tbl_get(cfg, 'adapters', 'lsp', lang)
-  if type(configured) == 'string' then
-    configured = { configured }
-  end
-  if vim.islist(configured) and #configured > 0 then
+  local configured = M.configured(cfg, lang)
+  if configured then
     local _, _, primary = one_primary(configured)
     return {
       servers = vim.deepcopy(configured),
@@ -279,6 +326,53 @@ end
 ---@return string[]
 function M.for_language(cfg, lang, ctx)
   return M.select(cfg, lang, ctx).servers
+end
+
+--- The `vim.lsp.config()` table every stdio server shares, so an adapter is
+--- a descriptor plus one call rather than fifteen lines that differ in the
+--- argv alone.
+---
+--- What every adapter contributes and nothing else: `cmd` through
+--- `run.argv`, the host path as `root_dir` (path parity: the project is
+--- mounted at itself, so the root the server reports back is one the editor
+--- already understands), its `filetypes`, and the user's `settings` from the
+--- override block. A server that watches the client pid gets `before_init`
+--- nulling `processId`, derived from `watches_client_pid` so the fact is
+--- declared once; `:checkhealth rift.lsp` still asks the resolved hook what
+--- it does rather than trusting the flag.
+---
+--- `spec.extra` is merged over the result for the rare adapter that needs
+--- another field.
+---@param ctx rift.lsp.Ctx
+---@param adapter rift.lsp.Adapter
+---@param spec { args: string[]?, extra: table? }?
+---@return table config for `vim.lsp.config()`
+function M.config(ctx, adapter, spec)
+  spec = spec or {}
+
+  local conf = {
+    cmd = run.argv(ctx.cfg, {
+      app = ctx.app,
+      project = ctx.root,
+      entrypoint = ctx.server_bin,
+      args = spec.args or {},
+      env = ctx.resolved.env,
+      name = ctx.name,
+      bin_mount = ctx.bin_mount,
+      extra_mounts = ctx.extra_mounts,
+    }),
+    root_dir = ctx.root,
+    filetypes = adapter.filetypes,
+    settings = vim.deepcopy(M.overrides(ctx.cfg, adapter.name).settings or {}),
+  }
+
+  if adapter.watches_client_pid then
+    conf.before_init = function(params)
+      params.processId = vim.NIL
+    end
+  end
+
+  return vim.tbl_extend('force', conf, spec.extra or {})
 end
 
 --- The user's `adapters.lsp.overrides.<name>` block, always a table.

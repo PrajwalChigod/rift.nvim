@@ -357,7 +357,7 @@ describe('rift integration (javascript, tsc + biome)', function()
     assert.is_true(
       config.save(FIXTURE, {
         version = 1,
-        adapters = { lsp = { javascript = { 'tsc', 'biome' } } },
+        adapters = { lsp = { servers = { javascript = { 'tsc', 'biome' } } } },
       }),
       'could not write the fixture .rift.json'
     )

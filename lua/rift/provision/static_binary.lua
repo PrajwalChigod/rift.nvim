@@ -35,24 +35,6 @@ function M.asset_name(desc, platform, tag)
   return string.format(desc.asset, platform.arch_name)
 end
 
---- Link `bin/<platform>/<bin>` at `found`, relative to the mount root.
----@param ctx rift.provision.Ctx
----@param found string absolute path inside `ctx.bin_dir`
----@return string? link
----@return string? err
-local function install(ctx, found)
-  local link = ctx.bin_dir .. '/' .. ctx.descriptor.bin
-  local relative = found:sub(#ctx.bin_dir + 2)
-  -- The container may run as a different user than the host: make sure
-  -- everyone can execute it.
-  vim.uv.fs_chmod(found, 493) -- 0755
-  local ok, err = provision.link(link, relative)
-  if not ok then
-    return nil, 'rift: ' .. err
-  end
-  return link, nil
-end
-
 ---@param ctx rift.provision.Ctx
 ---@return string? host_bin
 ---@return string? err
@@ -70,7 +52,7 @@ function M.ensure(ctx)
   else
     local pinned = provision.find_file(provision.version_dir(ctx, ctx.version), desc.bin, 2)
     if pinned then
-      return install(ctx, pinned)
+      return provision.install_bin(ctx, pinned)
     end
   end
 
@@ -107,12 +89,7 @@ function M.ensure(ctx)
   vim.fn.mkdir(dir, 'p')
 
   local found
-  if
-    archive:match('%.tar%.gz$')
-    or archive:match('%.tar%.xz$')
-    or archive:match('%.tgz$')
-    or archive:match('%.zip$')
-  then
+  if provision.is_archive(archive) then
     local xok, xerr = provision.extract(archive, dir, desc.strip)
     if not xok then
       vim.fn.delete(archive)
@@ -144,7 +121,7 @@ function M.ensure(ctx)
     return nil, msg
   end
 
-  local installed, ierr = install(ctx, found)
+  local installed, ierr = provision.install_bin(ctx, found)
   if not installed then
     log.error(ierr)
     return nil, ierr

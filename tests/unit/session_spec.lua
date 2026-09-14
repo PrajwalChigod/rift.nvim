@@ -5,6 +5,7 @@ local lsp = require('rift.lsp')
 local remote = require('rift.remote')
 local run = require('rift.run')
 local session = require('rift.session')
+local H = require('tests.helpers')
 
 local IMAGE = 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
 local IMAGE2 = 'sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
@@ -12,11 +13,7 @@ local IMAGE2 = 'sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 --- A pid that is certainly not running: above every platform's pid_max.
 local DEAD_PID = 4000000
 
-local function scratch()
-  local dir = vim.fn.tempname()
-  vim.fn.mkdir(dir, 'p')
-  return dir
-end
+local scratch = H.scratch
 
 local function app_table(over)
   return vim.tbl_extend('force', {
@@ -303,13 +300,13 @@ describe('rift.session', function()
       -- the old server answering on the buffer with its container still up,
       -- and :checkhealth reports it as healthy because the per-server checks
       -- only ever walk the desired set.
-      write_config(bound_config({ adapters = { lsp = { python = { 'ty' } } } }))
+      write_config(bound_config({ adapters = { lsp = { servers = { python = { 'ty' } } } } }))
       vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
 
       assert.is_true(session.connect(root))
       assert.same({ 'ty' }, attached)
 
-      write_config(bound_config({ adapters = { lsp = { python = { 'pyright' } } } }))
+      write_config(bound_config({ adapters = { lsp = { servers = { python = { 'pyright' } } } } }))
       assert.is_true(session.connect(root))
 
       assert.same({ 'ty' }, detached)
@@ -331,22 +328,22 @@ describe('rift.session', function()
         order[#order + 1] = 'detach ' .. server
       end
 
-      write_config(bound_config({ adapters = { lsp = { python = { 'ty' } } } }))
+      write_config(bound_config({ adapters = { lsp = { servers = { python = { 'ty' } } } } }))
       vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
       assert.is_true(session.connect(root))
 
-      write_config(bound_config({ adapters = { lsp = { python = { 'pyright' } } } }))
+      write_config(bound_config({ adapters = { lsp = { servers = { python = { 'pyright' } } } } }))
       assert.is_true(session.connect(root))
 
       assert.same({ 'attach ty', 'detach ty', 'attach pyright' }, order)
     end)
 
     it('says which server it stopped, rather than letting a container just vanish', function()
-      write_config(bound_config({ adapters = { lsp = { python = { 'ty' } } } }))
+      write_config(bound_config({ adapters = { lsp = { servers = { python = { 'ty' } } } } }))
       vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
       assert.is_true(session.connect(root))
 
-      write_config(bound_config({ adapters = { lsp = { python = { 'pyright' } } } }))
+      write_config(bound_config({ adapters = { lsp = { servers = { python = { 'pyright' } } } } }))
       assert.is_true(session.connect(root))
 
       assert.equals(1, #notified('ty is no longer configured for this project'))
@@ -529,7 +526,7 @@ describe('rift.session', function()
     it('force-removes a container that outlived its client', function()
       write_config(bound_config())
       assert.is_true(session.connect(root))
-      ps_output = 'dead1\trift-proj-ty-1'
+      ps_output = 'dead1\t' .. vim.fn.getpid() .. '\trift-proj-ty-1'
 
       session.disconnect(root)
 
@@ -656,7 +653,7 @@ describe('rift.session', function()
     it('ignores the exit of a server that dropped out of the desired set', function()
       -- Same rule as a restart: rift asked for this exit, so it must not
       -- spend a retry. `ensure_servers` marks it through `stop_client`.
-      write_config(bound_config({ adapters = { lsp = { python = { 'ty' } } } }))
+      write_config(bound_config({ adapters = { lsp = { servers = { python = { 'ty' } } } } }))
       vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
       session.connect = originals.connect
 
@@ -664,7 +661,7 @@ describe('rift.session', function()
       assert.is_true(session.connect(root))
       assert.same({ 'ty' }, attached)
 
-      write_config(bound_config({ adapters = { lsp = { python = { 'pyright' } } } }))
+      write_config(bound_config({ adapters = { lsp = { servers = { python = { 'pyright' } } } } }))
       assert.is_true(session.connect(root))
       assert.same({ 'ty' }, detached)
 
@@ -761,7 +758,7 @@ describe('rift.session', function()
 
       session.init()
 
-      assert.same({ 'ty' }, config.load(root).adapters.lsp.python)
+      assert.same({ 'ty' }, config.load(root).adapters.lsp.servers.python)
       assert.equals(1, #notified('already enabled in this Neovim'))
     end)
 
@@ -782,7 +779,7 @@ describe('rift.session', function()
 
       session.init()
 
-      assert.same({ 'ty' }, config.load(root).adapters.lsp.python)
+      assert.same({ 'ty' }, config.load(root).adapters.lsp.servers.python)
       assert.equals(1, #notified('pyright was enabled for python too'))
     end)
 
@@ -800,7 +797,7 @@ describe('rift.session', function()
 
       session.init()
 
-      assert.same({ 'ruff', 'ty' }, config.load(root).adapters.lsp.python)
+      assert.same({ 'ruff', 'ty' }, config.load(root).adapters.lsp.servers.python)
     end)
 
     it('writes no server block when the user enabled none of them', function()
@@ -817,12 +814,12 @@ describe('rift.session', function()
 
       session.init()
 
-      assert.is_nil(vim.tbl_get(config.load(root), 'adapters', 'lsp', 'python'))
+      assert.is_nil(vim.tbl_get(config.load(root), 'adapters', 'lsp', 'servers', 'python'))
       assert.equals(0, #notified('already enabled in this Neovim'))
     end)
 
     it('never writes over a server the user chose in .rift.json', function()
-      write_config({ version = 1, adapters = { lsp = { python = 'pyright' } } })
+      write_config({ version = 1, adapters = { lsp = { servers = { python = 'pyright' } } } })
       vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
       enabled.ty = true
       container.discover = function()
@@ -834,7 +831,7 @@ describe('rift.session', function()
 
       session.init()
 
-      assert.equals('pyright', config.load(root).adapters.lsp.python)
+      assert.equals('pyright', config.load(root).adapters.lsp.servers.python)
     end)
 
     it('warns when the container has no bind mount covering the project', function()

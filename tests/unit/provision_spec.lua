@@ -1,6 +1,7 @@
 local provision = require('rift.provision')
 local run = require('rift.run')
 local static_binary = require('rift.provision.static_binary')
+local H = require('tests.helpers')
 
 local APP = {
   id = '3f2a9c1b7e44',
@@ -23,15 +24,9 @@ local ARM =
 local AMD =
   { id = 'linux/amd64', os = 'linux', arch = 'amd64', arch_name = 'x86_64', arch_npm = 'x64' }
 
-local function cfg(overrides)
-  return vim.tbl_deep_extend('force', { docker = { bin = 'docker', args = {} } }, overrides or {})
-end
+local cfg = H.cfg
 
-local function scratch()
-  local dir = vim.fn.tempname()
-  vim.fn.mkdir(dir, 'p')
-  return dir
-end
+local scratch = H.scratch
 
 describe('rift.provision', function()
   local cache, fixtures, original_cache_dir, original_system, calls
@@ -231,8 +226,7 @@ describe('rift.provision', function()
         error('unexpected vim.system call: ' .. table.concat(argv, ' '))
       end
 
-      local pinned = cfg({ adapters = { lsp = { overrides = { ty = { version = 'v0.0.70' } } } } })
-      assert.equals('/opt/rift/ty', provision.ensure(pinned, APP, ADAPTER))
+      assert.equals('/opt/rift/ty', provision.ensure(cfg(), APP, ADAPTER, { version = 'v0.0.70' }))
       assert.equals('versions/ty/v0.0.70/ty', vim.uv.fs_readlink(cache .. '/bin/linux-arm64/ty'))
     end)
 
@@ -240,8 +234,7 @@ describe('rift.provision', function()
       local archive = fixture_tarball('ty.tar.gz', 'ty-aarch64-unknown-linux-musl', 'ty')
       stub_network({ archive = archive })
 
-      local pinned = cfg({ adapters = { lsp = { overrides = { ty = { version = 'v0.0.70' } } } } })
-      assert.equals('/opt/rift/ty', provision.ensure(pinned, APP, ADAPTER))
+      assert.equals('/opt/rift/ty', provision.ensure(cfg(), APP, ADAPTER, { version = 'v0.0.70' }))
 
       assert.equals(1, #curls())
       assert.is_truthy(curls()[1][#curls()[1]]:find('/download/v0.0.70/', 1, true))

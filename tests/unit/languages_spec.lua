@@ -1,5 +1,6 @@
 local languages = require('rift.languages')
 local run = require('rift.run')
+local H = require('tests.helpers')
 
 local APP = {
   id = '3f2a9c1b7e44d8b6a1e2f3a4c5d6e7f8091a2b3c4d5e6f7a8b9c0d1e2f3a4b5c',
@@ -22,13 +23,7 @@ local PY_JSON = vim.json.encode({
   version = '3.11.4 (main, Jun  7 2023, 12:45:03) [GCC 12.2.0]',
 })
 
-local function cfg(overrides)
-  return vim.tbl_deep_extend(
-    'force',
-    { docker = { bin = 'docker', args = {} }, run = { extra_args = {} } },
-    overrides or {}
-  )
-end
+local cfg = H.cfg
 
 local function with_venv(path)
   local app = vim.deepcopy(APP)
@@ -36,54 +31,9 @@ local function with_venv(path)
   return app
 end
 
---- Index of `flag` in `argv`, or nil.
-local function index_of(argv, flag)
-  for i, a in ipairs(argv) do
-    if a == flag then
-      return i
-    end
-  end
-  return nil
-end
+local entrypoint = H.entrypoint
 
---- The `--entrypoint` value of a captured argv.
-local function entrypoint(argv)
-  return argv[index_of(argv, '--entrypoint') + 1]
-end
-
---- Fake `vim.system`, dispatching on the container entrypoint.
---- `results` is a list of `{ entrypoint = "python3", code = 0, stdout = ... }`
---- consulted in order; the first whose entrypoint matches wins. An argv
---- nothing matches exits 127, as docker does for a missing entrypoint.
----@param results table[]
----@return table calls every argv passed to `vim.system`, in order
----@return function restore
-local function stub_system(results)
-  local original = vim.system
-  local calls = {}
-
-  vim.system = function(argv, opts)
-    calls[#calls + 1] = { argv = argv, opts = opts }
-    for _, r in ipairs(results) do
-      if r.entrypoint == entrypoint(argv) then
-        return {
-          wait = function()
-            return { code = r.code or 0, stdout = r.stdout or '', stderr = r.stderr or '' }
-          end,
-        }
-      end
-    end
-    return {
-      wait = function()
-        return { code = 127, stdout = '', stderr = 'docker: executable file not found in $PATH' }
-      end,
-    }
-  end
-
-  return calls, function()
-    vim.system = original
-  end
-end
+local stub_system = H.stub_system
 
 describe('rift.languages', function()
   local cache, original_cache_dir, restore
@@ -149,12 +99,12 @@ describe('rift.languages', function()
     end)
   end)
 
-  describe('probe()', function()
+  describe('run.probe()', function()
     it('runs a one-shot tooling container built by run.argv', function()
       local calls
       calls, restore = stub_system({ { entrypoint = 'go', stdout = 'go1.23\n' } })
 
-      local stdout, err = languages.probe(cfg(), APP, ROOT, 'go', { 'version' })
+      local stdout, err = run.probe(cfg(), APP, ROOT, 'go', { 'version' })
 
       assert.is_nil(err)
       assert.equals('go1.23\n', stdout)
@@ -170,7 +120,7 @@ describe('rift.languages', function()
       local calls
       calls, restore = stub_system({ { entrypoint = 'go' } })
 
-      languages.probe(cfg(), APP, ROOT, 'go', {})
+      run.probe(cfg(), APP, ROOT, 'go', {})
 
       local mount = cache .. '/bin/linux-arm64'
       assert.is_true(vim.tbl_contains(calls[1].argv, mount .. ':/opt/rift:ro'))
@@ -181,10 +131,10 @@ describe('rift.languages', function()
       local calls
       calls, restore = stub_system({ { entrypoint = 'go' } })
 
-      languages.probe(cfg(), APP, ROOT, 'go', { 'version' })
+      run.probe(cfg(), APP, ROOT, 'go', { 'version' })
       assert.equals(10000, calls[1].opts.timeout)
 
-      languages.probe(cfg(), APP, ROOT, 'go', { 'version' }, { timeout = 500 })
+      run.probe(cfg(), APP, ROOT, 'go', { 'version' }, { timeout = 500 })
       assert.equals(500, calls[2].opts.timeout)
     end)
 
@@ -197,11 +147,11 @@ describe('rift.languages', function()
         })
       )
 
-      local stdout, err = languages.probe(cfg(), APP, ROOT, 'gone', {})
+      local stdout, err = run.probe(cfg(), APP, ROOT, 'gone', {})
       assert.is_nil(stdout)
       assert.equals('missing', err)
 
-      stdout, err = languages.probe(cfg(), APP, ROOT, 'noexec', {})
+      stdout, err = run.probe(cfg(), APP, ROOT, 'noexec', {})
       assert.is_nil(stdout)
       assert.equals('not-executable', err)
     end)
@@ -209,7 +159,7 @@ describe('rift.languages', function()
     it('returns stderr for any other non-zero exit', function()
       restore = select(2, stub_system({ { entrypoint = 'python3', code = 1, stderr = 'boom\n' } }))
 
-      local stdout, err = languages.probe(cfg(), APP, ROOT, 'python3', {})
+      local stdout, err = run.probe(cfg(), APP, ROOT, 'python3', {})
       assert.is_nil(stdout)
       assert.equals('boom', err)
     end)
@@ -217,7 +167,7 @@ describe('rift.languages', function()
     it('names the exit code when a failing probe says nothing', function()
       restore = select(2, stub_system({ { entrypoint = 'python3', code = 3 } }))
 
-      local _, err = languages.probe(cfg(), APP, ROOT, 'python3', {})
+      local _, err = run.probe(cfg(), APP, ROOT, 'python3', {})
       assert.equals('probe exited 3', err)
     end)
 
@@ -225,7 +175,7 @@ describe('rift.languages', function()
       local calls
       calls, restore = stub_system({ { entrypoint = 'go' } })
 
-      languages.probe(cfg(), APP, ROOT, 'go', {}, { bin_mount = '/cache/bin/linux-amd64' })
+      run.probe(cfg(), APP, ROOT, 'go', {}, { bin_mount = '/cache/bin/linux-amd64' })
 
       local argv = calls[1].argv
       assert.is_true(vim.tbl_contains(argv, '/cache/bin/linux-amd64:/opt/rift:ro'))

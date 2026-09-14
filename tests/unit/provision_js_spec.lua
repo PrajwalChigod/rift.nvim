@@ -4,8 +4,9 @@
 --- the layout these tests assert is the layout a container would see.
 local js_bundle = require('rift.provision.js_bundle')
 local node = require('rift.provision.node')
-local remote = require('rift.remote')
+local provision = require('rift.provision')
 local run = require('rift.run')
+local H = require('tests.helpers')
 
 local ARM =
   { id = 'linux/arm64', os = 'linux', arch = 'arm64', arch_name = 'aarch64', arch_npm = 'arm64' }
@@ -29,15 +30,13 @@ local function cfg()
   return { docker = { bin = 'docker', args = {} } }
 end
 
-local function scratch()
-  local dir = vim.fn.tempname()
-  vim.fn.mkdir(dir, 'p')
-  return dir
-end
+local scratch = H.scratch
 
 describe('rift.provision js_bundle', function()
-  local cache, fixtures, original_system, original_cache_dir, original_fetch
-  local curls, os_release
+  local cache, fixtures, original_system, original_cache_dir, original_libc
+  local curls
+  --- What `provision.libc` answers for the image: `gnu` unless a test says.
+  local libc
 
   --- A tarball built with the real `tar`. `flag` is `-cJf` for xz.
   ---@param name string
@@ -116,7 +115,7 @@ describe('rift.provision js_bundle', function()
     cache, fixtures = scratch(), scratch()
     vim.fn.mkdir(cache .. '/bin/linux-arm64', 'p')
     curls = {}
-    os_release = nil
+    libc = 'gnu'
 
     original_system = vim.system
     original_cache_dir = run.cache_dir
@@ -124,17 +123,19 @@ describe('rift.provision js_bundle', function()
       return cache
     end
 
-    -- `is_musl` reads the app container's /etc/os-release through `remote`.
-    original_fetch = remote.fetch
-    remote.fetch = function()
-      return os_release
+    -- Node follows the image's C library, and `provision.libc` is the one
+    -- place that is decided (a probe container, which a unit test cannot
+    -- run). Stubbed here; its own tests cover the probe.
+    original_libc = provision.libc
+    provision.libc = function()
+      return libc
     end
   end)
 
   after_each(function()
     vim.system = original_system
     run.cache_dir = original_cache_dir
-    remote.fetch = original_fetch
+    provision.libc = original_libc
     vim.fn.delete(cache, 'rf')
     vim.fn.delete(fixtures, 'rf')
   end)
@@ -170,27 +171,6 @@ describe('rift.provision js_bundle', function()
     end)
   end)
 
-  describe('node.is_musl()', function()
-    it('is true for alpine, quoted or not', function()
-      os_release = { 'NAME="Alpine Linux"', 'ID=alpine' }
-      assert.is_true(node.is_musl(cfg(), APP))
-
-      os_release = { 'ID="alpine"' }
-      assert.is_true(node.is_musl(cfg(), APP))
-    end)
-
-    it('is false for a glibc distro', function()
-      os_release = { 'ID=debian', 'VERSION_ID="12"' }
-      assert.is_false(node.is_musl(cfg(), APP))
-    end)
-
-    it('is false when the image has no os-release at all', function()
-      -- distroless and scratch: both are built against glibc
-      os_release = nil
-      assert.is_false(node.is_musl(cfg(), APP))
-    end)
-  end)
-
   describe('node.ensure()', function()
     it('extracts the tarball and links node at the mount root', function()
       stub_curl({ archive = node_tarball('arm64') })
@@ -202,10 +182,53 @@ describe('rift.provision js_bundle', function()
       -- relative, because the link is read inside the container where the
       -- host cache path does not exist
       assert.equals(
-        'versions/node/' .. node.VERSION .. '/bin/node',
+        'versions/node/gnu/' .. node.VERSION .. '/bin/node',
         vim.uv.fs_readlink(cache .. '/bin/linux-arm64/node')
       )
       assert.equals(1, vim.fn.filereadable(cache .. '/bin/linux-arm64/node'))
+    end)
+
+    it('takes the musl build when the image has a musl loader, keyed by libc', function()
+      libc = 'musl'
+      stub_curl({ archive = node_tarball('arm64') })
+
+      local bin, err = node.ensure(ctx())
+
+      assert.is_nil(err)
+      assert.equals(cache .. '/bin/linux-arm64/node', bin)
+      assert.is_truthy(curls[1][#curls[1]]:find('unofficial-builds.nodejs.org', 1, true))
+      assert.equals(
+        'versions/node/musl/' .. node.VERSION .. '/bin/node',
+        vim.uv.fs_readlink(cache .. '/bin/linux-arm64/node')
+      )
+    end)
+
+    it('does not hand a cached glibc node to a musl image', function()
+      -- Install for a glibc image first, as a developer's other project
+      -- would have. Then the same platform, same cache, a musl image: the
+      -- hot path is a stat on that link, and without the libc check it
+      -- would be reused and fail to exec in the container.
+      stub_curl({ archive = node_tarball('arm64') })
+      node.ensure(ctx())
+      local before = #curls
+
+      libc = 'musl'
+      local bin, err = node.ensure(ctx())
+
+      assert.is_nil(err)
+      assert.equals(cache .. '/bin/linux-arm64/node', bin)
+      assert.equals(before + 1, #curls)
+      assert.equals(
+        'versions/node/musl/' .. node.VERSION .. '/bin/node',
+        vim.uv.fs_readlink(cache .. '/bin/linux-arm64/node')
+      )
+      -- The glibc build is still there for the next glibc project.
+      assert.equals(
+        1,
+        vim.fn.filereadable(
+          cache .. '/bin/linux-arm64/versions/node/gnu/' .. node.VERSION .. '/bin/node'
+        )
+      )
     end)
 
     it('makes it executable for whatever user the container runs as', function()

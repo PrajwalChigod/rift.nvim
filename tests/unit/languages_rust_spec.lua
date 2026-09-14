@@ -3,6 +3,7 @@
 local languages = require('rift.languages')
 local rust = require('rift.languages.rust')
 local run = require('rift.run')
+local H = require('tests.helpers')
 
 local APP = {
   id = '3f2a9c1b7e44d8b6a1e2f3a4c5d6e7f8091a2b3c4d5e6f7a8b9c0d1e2f3a4b5c',
@@ -20,52 +21,13 @@ local APP = {
 local ROOT = '/Users/me/proj'
 local SYSROOT = '/usr/local/rustup/toolchains/1.83.0-aarch64-unknown-linux-gnu'
 
-local function cfg()
-  return { docker = { bin = 'docker', args = {} }, run = { extra_args = {} } }
-end
+local cfg = H.cfg
 
-local function index_of(argv, flag)
-  for i, a in ipairs(argv) do
-    if a == flag then
-      return i
-    end
-  end
-  return nil
-end
+local index_of = H.index_of
 
-local function entrypoint(argv)
-  return argv[index_of(argv, '--entrypoint') + 1]
-end
+local entrypoint = H.entrypoint
 
---- Fake `vim.system`, answering one entrypoint and exiting 127 for anything
---- else, as docker does when the entrypoint is not in the image.
----@param results table[] `{ entrypoint, code?, stdout?, stderr? }`
-local function stub_system(results)
-  local original = vim.system
-  local calls = {}
-
-  vim.system = function(argv, opts)
-    calls[#calls + 1] = { argv = argv, opts = opts }
-    for _, r in ipairs(results) do
-      if r.entrypoint == entrypoint(argv) then
-        return {
-          wait = function()
-            return { code = r.code or 0, stdout = r.stdout or '', stderr = r.stderr or '' }
-          end,
-        }
-      end
-    end
-    return {
-      wait = function()
-        return { code = 127, stdout = '', stderr = 'docker: executable file not found in $PATH' }
-      end,
-    }
-  end
-
-  return calls, function()
-    vim.system = original
-  end
-end
+local stub_system = H.stub_system
 
 ---@param env string[] `KEY=value` lines, as `.Config.Env` has them
 ---@return table app

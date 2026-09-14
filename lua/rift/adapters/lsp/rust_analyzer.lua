@@ -16,7 +16,6 @@
 --- hands back a `CARGO_TARGET_DIR` in rift's host cache so the server never
 --- builds into the developer's own `target/`.
 local adapters = require('rift.adapters.lsp')
-local run = require('rift.run')
 
 local M = {}
 
@@ -69,30 +68,15 @@ M.requires = {
   { bin = 'cargo', why = 'rust-analyzer loads the crate graph via `cargo metadata`' },
 }
 
+--- No `watches_client_pid`: rust-analyzer is a Rust binary on `lsp-server`,
+--- which never looks at `processId`.
+
 ---@param ctx rift.lsp.Ctx
 ---@return table config for `vim.lsp.config()`
 function M.inject(ctx)
-  return {
-    cmd = run.argv(ctx.cfg, {
-      app = ctx.app,
-      project = ctx.root,
-      -- rust-analyzer speaks LSP over stdio with no subcommand.
-      entrypoint = ctx.server_bin,
-      args = {},
-      env = ctx.resolved.env,
-      name = ctx.name,
-      bin_mount = ctx.bin_mount,
-      -- The cargo build directory, mounted out of rift's host cache.
-      extra_mounts = ctx.extra_mounts,
-    }),
-    root_dir = ctx.root,
-    filetypes = M.filetypes,
-    -- No `before_init` nulling `processId`: that fixup is for servers built
-    -- on `vscode-languageserver`, which watch the client pid and exit when
-    -- they cannot see it. rust-analyzer is a Rust binary on `lsp-server`,
-    -- which never looks at it.
-    settings = vim.deepcopy(adapters.overrides(ctx.cfg, M.name).settings or {}),
-  }
+  -- rust-analyzer speaks LSP over stdio with no subcommand. The cargo build
+  -- directory arrives through `ctx.extra_mounts`, from `languages/rust.lua`.
+  return adapters.config(ctx, M)
 end
 
 return M

@@ -41,6 +41,9 @@ local MAX_RETRIES = 3
 --- `{ cfg, app, root }` while bound, `nil` otherwise.
 local state = nil
 
+-- Assigned at the bottom of this file, once `M.on_server_exit` exists:
+-- `lsp` reports exits through that hook rather than requiring this module.
+
 local function new_retry()
   return { count = 0, first = 0, exhausted = false }
 end
@@ -197,28 +200,16 @@ local function report_selection(lang, decision)
   end
   reported[lang] = true
 
-  -- The explicit list that would bring the dropped ones back, quoted the
-  -- way `.rift.json` wants them, so the fix is copy-pasteable.
-  local all = vim.list_extend(vim.deepcopy(decision.servers), decision.passed_over)
-  local quoted = table.concat(
-    vim.tbl_map(function(name)
-      return '"' .. name .. '"'
-    end, all),
-    ', '
-  )
-
   log.warn(
     string.format(
       'rift: attaching %s for %s, not %s. Two type checkers on one buffer publish '
         .. 'contradictory diagnostics over each other, so rift runs the '
         .. 'highest-priority one. To run them all anyway, say so in .rift.json -- an '
-        .. 'explicit list is a decision rift does not second-guess: '
-        .. '"adapters": { "lsp": { "%s": [%s] } }',
+        .. 'explicit list is a decision rift does not second-guess: %s',
       decision.primary,
       lang,
       table.concat(decision.passed_over, ', '),
-      lang,
-      quoted
+      adapters.explicit_list(lang, decision)
     )
   )
 end
@@ -305,8 +296,7 @@ local function ensure_servers(cfg, app, root)
             'rift: `%s` was configured again after rift connected, so Neovim would start `%s` '
               .. "instead of rift's container; restoring rift's config",
             server,
-            type(registered) == 'table' and table.concat(vim.tbl_map(tostring, registered), ' ')
-              or tostring(registered)
+            docker.describe(registered)
           )
         )
       end
@@ -356,38 +346,29 @@ end
 ---@param root string
 ---@return rift.session.Container[]
 function M.containers(cfg, root)
-  local stdout, code = docker.run(cfg, {
-    'ps',
-    '--filter',
-    'label=rift.project=' .. root,
-    '--format',
-    '{{.ID}}\t{{.Label "rift.session"}}\t{{.Names}}',
+  local rows = docker.ps(cfg, {
+    filters = { 'label=rift.project=' .. root },
+    fields = { '.ID', '.Label "rift.session"', '.Names' },
   })
-  if code ~= 0 then
-    return {}
-  end
 
   local mine = vim.fn.getpid()
   local out = {}
 
-  for line in vim.gsplit(vim.trim(stdout), '\n', { plain = true, trimempty = true }) do
-    local fields = vim.split(line, '\t', { plain = true })
-    local id, label, name = fields[1], fields[2] or '', fields[3] or ''
+  for _, row in ipairs(rows) do
+    local id, label, name = row[1], row[2], row[3]
     local pid = tonumber(label)
 
-    if id and id ~= '' then
-      out[#out + 1] = {
-        id = id,
-        name = name,
-        session = label,
-        pid = pid,
-        mine = pid == mine,
-        -- An unlabelled or unparseable session is treated as dead: rift wrote
-        -- the label, so a container carrying the project label without one is
-        -- not something a live session is using.
-        alive = pid ~= nil and pid_alive(pid),
-      }
-    end
+    out[#out + 1] = {
+      id = id,
+      name = name,
+      session = label,
+      pid = pid,
+      mine = pid == mine,
+      -- An unlabelled or unparseable session is treated as dead: rift wrote
+      -- the label, so a container carrying the project label without one is
+      -- not something a live session is using.
+      alive = pid ~= nil and pid_alive(pid),
+    }
   end
 
   return out
@@ -524,31 +505,14 @@ function M.connect(root, opts)
 end
 
 --- Containers rift started for this project and this Neovim, still running.
+--- `M.containers` already knows which are this session's.
 ---@param cfg table
 ---@param root string
----@return { id: string, name: string }[]
+---@return rift.session.Container[]
 local function own_containers(cfg, root)
-  local stdout, code = docker.run(cfg, {
-    'ps',
-    '--filter',
-    'label=rift.project=' .. root,
-    '--filter',
-    'label=rift.session=' .. vim.fn.getpid(),
-    '--format',
-    '{{.ID}}\t{{.Names}}',
-  })
-  if code ~= 0 then
-    return {}
-  end
-
-  local out = {}
-  for line in vim.gsplit(vim.trim(stdout), '\n', { plain = true, trimempty = true }) do
-    local fields = vim.split(line, '\t', { plain = true })
-    if fields[1] and fields[1] ~= '' then
-      out[#out + 1] = { id = fields[1], name = fields[2] or fields[1] }
-    end
-  end
-  return out
+  return vim.tbl_filter(function(c)
+    return c.mine
+  end, M.containers(cfg, root))
 end
 
 --- Stop every rift client, make sure their containers are really gone and
@@ -718,7 +682,7 @@ local function adopt_servers(root)
   -- messages below should come out in it.
   local chosen = {}
   for _, lang in ipairs(M.languages(cfg, root)) do
-    if not vim.tbl_get(cfg, 'adapters', 'lsp', lang) then
+    if not adapters.configured(cfg, lang) then
       local enabled = adapters.detect(lang)
       if #enabled > 0 then
         local decision = adapters.select(cfg, lang)
@@ -736,10 +700,13 @@ local function adopt_servers(root)
   end
 
   local written = config.update(root, function(tbl)
-    tbl.adapters = tbl.adapters or {}
-    tbl.adapters.lsp = tbl.adapters.lsp or {}
+    local servers = tbl
+    for _, key in ipairs(adapters.SERVERS_KEY) do
+      servers[key] = servers[key] or {}
+      servers = servers[key]
+    end
     for _, c in ipairs(chosen) do
-      tbl.adapters.lsp[c.lang] = c.servers
+      servers[c.lang] = c.servers
     end
   end)
   if not written then
@@ -760,7 +727,7 @@ local function adopt_servers(root)
       log.warn(
         string.format(
           'rift: %s %s enabled for %s too, but %s the primary and only one type checker '
-            .. 'can answer for a buffer. Add %s to adapters.lsp.%s in .rift.json to run '
+            .. 'can answer for a buffer. Add %s to adapters.lsp.servers.%s in .rift.json to run '
             .. 'them side by side anyway.',
           table.concat(c.passed_over, ', '),
           #c.passed_over > 1 and 'were' or 'was',
@@ -890,28 +857,24 @@ function M.complete(arg_lead)
     return {}
   end
 
-  local stdout, code = docker.run(cfg, {
-    'ps',
-    '--format',
-    '{{.Names}}\t{{.Label "rift.project"}}',
-  }, { timeout = 3000 })
-  if code ~= 0 then
-    return {}
-  end
+  local rows = docker.ps(cfg, {
+    fields = { '.Names', '.Label "rift.project"' },
+    timeout = 3000,
+  })
 
   local names = {}
-  for line in vim.gsplit(vim.trim(stdout), '\n', { plain = true, trimempty = true }) do
-    local fields = vim.split(line, '\t', { plain = true })
-    local name, rift_label = fields[1], fields[2] or ''
-    if name and name ~= '' and rift_label == '' then
-      if arg_lead == '' or vim.startswith(name, arg_lead) then
-        names[#names + 1] = name
-      end
+  for _, row in ipairs(rows) do
+    local name, rift_label = row[1], row[2]
+    if rift_label == '' and (arg_lead == '' or vim.startswith(name, arg_lead)) then
+      names[#names + 1] = name
     end
   end
 
   table.sort(names)
   return names
 end
+
+-- `lsp` requires nothing of `session`; exits reach it through this hook.
+lsp.on_server_exit = M.on_server_exit
 
 return M

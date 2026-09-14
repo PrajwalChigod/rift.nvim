@@ -122,7 +122,7 @@ describe('rift integration (python, pyright + ruff)', function()
         version = 1,
         adapters = {
           lsp = {
-            python = { 'pyright', 'ruff' },
+            servers = { python = { 'pyright', 'ruff' } },
             overrides = {
               pyright = { version = PYRIGHT_VERSION },
               ruff = { version = RUFF_VERSION },

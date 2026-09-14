@@ -1,8 +1,10 @@
 local adapters = require('rift.adapters.lsp')
 local guard = require('rift.lsp.guard')
 local lsp = require('rift.lsp')
+local provision = require('rift.provision')
 local run = require('rift.run')
 local ty = require('rift.adapters.lsp.ty')
+local H = require('tests.helpers')
 
 local APP = {
   id = '3f2a9c1b7e44d8b6a1e2f3a4c5d6e7f8091a2b3c4d5e6f7a8b9c0d1e2f3a4b5c',
@@ -25,22 +27,9 @@ local PY_JSON = vim.json.encode({
   version = '3.11.4 (main) [GCC]',
 })
 
-local function cfg(overrides)
-  return vim.tbl_deep_extend(
-    'force',
-    { docker = { bin = 'docker', args = {} }, run = { extra_args = {} } },
-    overrides or {}
-  )
-end
+local cfg = H.cfg
 
-local function index_of(argv, flag)
-  for i, a in ipairs(argv) do
-    if a == flag then
-      return i
-    end
-  end
-  return nil
-end
+local index_of = H.index_of
 
 describe('rift.adapters.lsp', function()
   local original_is_enabled
@@ -208,12 +197,12 @@ describe('rift.adapters.lsp', function()
     end)
 
     it('takes a single configured server as a list', function()
-      local conf = cfg({ adapters = { lsp = { python = 'pyright' } } })
+      local conf = cfg({ adapters = { lsp = { servers = { python = 'pyright' } } } })
       assert.same({ 'pyright' }, adapters.for_language(conf, 'python'))
     end)
 
     it('takes a configured list verbatim, so a linter can attach alongside', function()
-      local conf = cfg({ adapters = { lsp = { python = { 'ty', 'ruff' } } } })
+      local conf = cfg({ adapters = { lsp = { servers = { python = { 'ty', 'ruff' } } } } })
       assert.same({ 'ty', 'ruff' }, adapters.for_language(conf, 'python'))
     end)
 
@@ -283,7 +272,7 @@ describe('rift.adapters.lsp', function()
     )
 
     it('honours an explicit list of two checkers -- the file is a decision', function()
-      local conf = cfg({ adapters = { lsp = { python = { 'ty', 'pyright' } } } })
+      local conf = cfg({ adapters = { lsp = { servers = { python = { 'ty', 'pyright' } } } } })
       local decision = adapters.select(conf, 'python')
 
       assert.same({ 'ty', 'pyright' }, decision.servers)
@@ -294,13 +283,13 @@ describe('rift.adapters.lsp', function()
     it('keeps a name it has no adapter for, so attach can report it', function()
       -- Swallowing it here would turn a typo in .rift.json into a server
       -- that silently never attaches and never explains why.
-      local conf = cfg({ adapters = { lsp = { python = { 'ty', 'sourcekit' } } } })
+      local conf = cfg({ adapters = { lsp = { servers = { python = { 'ty', 'sourcekit' } } } } })
       assert.same({ 'ty', 'sourcekit' }, adapters.for_language(conf, 'python'))
     end)
 
     it('lets .rift.json override what the user enabled', function()
       enabled.ty = true
-      local conf = cfg({ adapters = { lsp = { python = 'pyright' } } })
+      local conf = cfg({ adapters = { lsp = { servers = { python = 'pyright' } } } })
 
       assert.same({ 'pyright' }, adapters.for_language(conf, 'python'))
     end)
@@ -310,10 +299,64 @@ describe('rift.adapters.lsp', function()
     end)
 
     it('does not hand out the config table itself', function()
-      local conf = cfg({ adapters = { lsp = { python = { 'ty' } } } })
+      local conf = cfg({ adapters = { lsp = { servers = { python = { 'ty' } } } } })
       local list = adapters.for_language(conf, 'python')
       list[#list + 1] = 'ruff'
-      assert.same({ 'ty' }, conf.adapters.lsp.python)
+      assert.same({ 'ty' }, conf.adapters.lsp.servers.python)
+    end)
+  end)
+
+  describe('config()', function()
+    -- `run.argv` writes the env file under the cache: keep that out of the
+    -- developer's real one.
+    local cache, original_cache_dir
+    before_each(function()
+      cache = vim.fn.tempname()
+      original_cache_dir = run.cache_dir
+      run.cache_dir = function()
+        return cache
+      end
+    end)
+    after_each(function()
+      run.cache_dir = original_cache_dir
+      vim.fn.delete(cache, 'rf')
+    end)
+
+    local ctx = {
+      cfg = cfg(),
+      app = APP,
+      root = ROOT,
+      resolved = { env = { X = '1' }, workdir = ROOT, info = {} },
+      server_bin = '/opt/rift/fake',
+      name = 'rift-proj-fake-1',
+      bin_mount = '/cache/bin/linux-arm64',
+      extra_mounts = {},
+    }
+    local fake = { name = 'fake', filetypes = { 'python' } }
+
+    it('builds cmd through run.argv with the args after the entrypoint', function()
+      local conf = adapters.config(ctx, fake, { args = { 'server', '--x' } })
+      assert.equals('docker', conf.cmd[1])
+      assert.equals('/opt/rift/fake', conf.cmd[index_of(conf.cmd, '--entrypoint') + 1])
+      assert.same({ 'server', '--x' }, vim.list_slice(conf.cmd, #conf.cmd - 1))
+      assert.equals(ROOT, conf.root_dir)
+      assert.same({ 'python' }, conf.filetypes)
+      assert.same({}, conf.settings)
+    end)
+
+    it('nulls processId only for a server that watches the client pid', function()
+      assert.is_nil(adapters.config(ctx, fake).before_init)
+
+      local watching = vim.tbl_extend('force', fake, { watches_client_pid = true })
+      local conf = adapters.config(ctx, watching)
+      local params = { processId = 123 }
+      conf.before_init(params)
+      assert.equals(vim.NIL, params.processId)
+    end)
+
+    it('merges spec.extra over the result', function()
+      local conf = adapters.config(ctx, fake, { extra = { root_dir = '/elsewhere' } })
+      assert.equals('/elsewhere', conf.root_dir)
     end)
   end)
 
@@ -581,6 +624,65 @@ describe('rift.lsp', function()
     end, calls.system)
     assert.equals(1, #probes)
     assert.equals('python3', probes[1][index_of(probes[1], '--entrypoint') + 1])
+  end)
+
+  it('lets a .rift.json pin beat the version the adapter derives from the project', function()
+    place_binary()
+    stub_system()
+    stub_lsp()
+
+    -- The adapter derives one version; the developer pinned another. What
+    -- reaches `provision.ensure` is the pin: that precedence is decided
+    -- here, so `provision` never has to read the LSP override block.
+    local seen = {}
+    local original_ensure = provision.ensure
+    provision.ensure = function(_, _, adapter, opts)
+      seen[#seen + 1] = { adapter = adapter.name, version = opts and opts.version }
+      return '/opt/rift/ty', nil
+    end
+    local original_version = ty.version
+    ty.version = function()
+      return 'derived'
+    end
+
+    local ok = pcall(function()
+      assert.is_true(lsp.attach(cfg(), APP, ROOT, 'ty'))
+      assert.same({ { adapter = 'ty', version = 'derived' } }, seen)
+
+      seen = {}
+      lsp.forget()
+      local pinned = cfg({ adapters = { lsp = { overrides = { ty = { version = 'v0.0.70' } } } } })
+      assert.is_true(lsp.attach(pinned, APP, ROOT, 'ty'))
+      assert.same({ { adapter = 'ty', version = 'v0.0.70' } }, seen)
+    end)
+
+    provision.ensure = original_ensure
+    ty.version = original_version
+    assert.is_true(ok)
+  end)
+
+  it('reports a non-zero exit through the hook the session installs', function()
+    place_binary()
+    stub_system()
+    stub_lsp()
+
+    local reported = {}
+    local original_hook = lsp.on_server_exit
+    lsp.on_server_exit = function(name, code, signal)
+      reported[#reported + 1] = { name = name, code = code, signal = signal }
+    end
+
+    assert.is_true(lsp.attach(cfg(), APP, ROOT, 'ty'))
+    local conf = calls.config[1].conf
+    conf.on_exit(0, 0, 7)
+    conf.on_exit(1, 15, 7)
+    vim.wait(100, function()
+      return #reported == 1
+    end)
+    lsp.on_server_exit = original_hook
+
+    -- A clean exit is logged but is nobody's business to reconnect from.
+    assert.same({ { name = 'ty', code = 1, signal = 15 } }, reported)
   end)
 
   it('refuses to attach when provisioning fails', function()

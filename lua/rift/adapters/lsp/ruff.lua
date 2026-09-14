@@ -5,7 +5,6 @@
 --- A single musl-static Rust binary, like `ty`, so it runs straight from the
 --- read-only mount on Alpine, Debian and `scratch` alike.
 local adapters = require('rift.adapters.lsp')
-local run = require('rift.run')
 
 local M = {}
 
@@ -30,21 +29,7 @@ M.requires = {}
 ---@param ctx rift.lsp.Ctx
 ---@return table config for `vim.lsp.config()`
 function M.inject(ctx)
-  return {
-    cmd = run.argv(ctx.cfg, {
-      app = ctx.app,
-      project = ctx.root,
-      entrypoint = ctx.server_bin,
-      args = { 'server' },
-      env = ctx.resolved.env,
-      name = ctx.name,
-      bin_mount = ctx.bin_mount,
-      extra_mounts = ctx.extra_mounts,
-    }),
-    root_dir = ctx.root,
-    filetypes = M.filetypes,
-    settings = vim.deepcopy(adapters.overrides(ctx.cfg, M.name).settings or {}),
-  }
+  return adapters.config(ctx, M, { args = { 'server' } })
 end
 
 return M

@@ -18,7 +18,6 @@
 --- has to know which case it is in.
 local adapters = require('rift.adapters.lsp')
 local js_bundle = require('rift.provision.js_bundle')
-local run = require('rift.run')
 
 local M = {}
 
@@ -45,37 +44,15 @@ M.provision = {
 --- which is a *project* dependency rather than an image one.
 M.requires = {}
 
---- Whether the server exits when it cannot see the client pid, so rift must
---- null `processId`. A property of the server, never of its language or its
---- delivery kind: see `inject`.
+--- vtsls is built on `vscode-languageserver`, which watches the client pid
+--- and exits when it cannot see it. The host pid is not in the container's
+--- namespace, so it would exit seconds after every attach.
 M.watches_client_pid = true
 
 ---@param ctx rift.lsp.Ctx
 ---@return table config for `vim.lsp.config()`
 function M.inject(ctx)
-  local overrides = adapters.overrides(ctx.cfg, M.name)
-
-  return {
-    cmd = run.argv(ctx.cfg, {
-      app = ctx.app,
-      project = ctx.root,
-      entrypoint = ctx.server_bin,
-      args = { js_bundle.entry_path(M.provision), '--stdio' },
-      env = ctx.resolved.env,
-      name = ctx.name,
-      bin_mount = ctx.bin_mount,
-      extra_mounts = ctx.extra_mounts,
-    }),
-    root_dir = ctx.root,
-    filetypes = M.filetypes,
-    -- vtsls is built on `vscode-languageserver`, which watches the client pid
-    -- and exits when it cannot see it. The host pid is not in the container's
-    -- namespace, so it would exit seconds after every attach.
-    before_init = function(params)
-      params.processId = vim.NIL
-    end,
-    settings = vim.deepcopy(overrides.settings or {}),
-  }
+  return adapters.config(ctx, M, { args = { js_bundle.entry_path(M.provision), '--stdio' } })
 end
 
 return M

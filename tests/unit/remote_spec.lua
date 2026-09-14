@@ -1,14 +1,11 @@
 local remote = require('rift.remote')
 local run = require('rift.run')
+local H = require('tests.helpers')
 
 local IMAGE = 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
 local SITE = '/usr/local/lib/python3.11/site-packages/requests/api.py'
 
-local function scratch()
-  local dir = vim.fn.tempname()
-  vim.fn.mkdir(dir, 'p')
-  return dir
-end
+local scratch = H.scratch
 
 describe('rift.remote', function()
   local cache, host_project, original_cache_dir, original_system, calls

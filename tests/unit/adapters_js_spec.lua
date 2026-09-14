@@ -3,6 +3,7 @@
 local adapters = require('rift.adapters.lsp')
 local lsp = require('rift.lsp')
 local run = require('rift.run')
+local H = require('tests.helpers')
 
 local APP = {
   id = '3f2a9c1b7e44d8b6a1e2f3a4c5d6e7f8091a2b3c4d5e6f7a8b9c0d1e2f3a4b5c',
@@ -19,9 +20,7 @@ local APP = {
 
 local ROOT = '/Users/me/web'
 
-local function cfg()
-  return { docker = { bin = 'docker', args = {} }, run = { extra_args = {} } }
-end
+local cfg = H.cfg
 
 ---@param info table?
 ---@return rift.Resolved

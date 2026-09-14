@@ -12,9 +12,9 @@
 --- free where a container probe is not.
 ---
 --- **Where the background index goes.** See `index_dir`.
-local languages = require('rift.languages')
 local log = require('rift.log')
 local provision = require('rift.provision')
+local run = require('rift.run')
 
 local M = {}
 
@@ -103,7 +103,7 @@ function M.resolve_for(compiler, cfg, app, root)
     )
   end
 
-  local stdout, err = languages.probe(cfg, app, root, compiler, { '--version' })
+  local stdout, err = run.probe(cfg, app, root, compiler, { '--version' })
   if stdout then
     info.compiler = compiler
     -- First line, which is where every cc/c++ puts its identity.

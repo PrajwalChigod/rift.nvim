@@ -5,11 +5,54 @@ local M = {}
 
 local FILENAME = '.rift.json'
 
+--- The `.rift.json` schema this build reads and writes. A file from a newer
+--- rift is refused rather than misread; a file from an older one is
+--- migrated in memory by `migrate` and rewritten in the current shape on
+--- the next write.
+M.SCHEMA_VERSION = 1
+
 local defaults = {
-  version = 1,
+  version = M.SCHEMA_VERSION,
   docker = { bin = 'docker', args = {} },
   run = { extra_args = {} },
 }
+
+--- Bring a decoded table up to the current shape, in place. Returns what
+--- was changed, in words, for the log -- or nil when nothing was.
+---
+--- `adapters.lsp` once held language keys and `overrides` side by side
+--- (`"python": "ty"` beside `"overrides": {...}`). Servers now live under
+--- `adapters.lsp.servers`, so the two namespaces cannot collide and Phase 2's
+--- `adapters.dap` copies a shape that has room for both.
+---@param tbl table
+---@return string? changed
+local function migrate(tbl)
+  local lsp = vim.tbl_get(tbl, 'adapters', 'lsp')
+  if type(lsp) ~= 'table' or lsp.servers ~= nil then
+    return nil
+  end
+
+  local servers, moved = {}, {}
+  for key, value in pairs(lsp) do
+    if key ~= 'overrides' then
+      servers[key] = value
+      moved[#moved + 1] = key
+    end
+  end
+  if #moved == 0 then
+    return nil
+  end
+
+  for _, key in ipairs(moved) do
+    lsp[key] = nil
+  end
+  lsp.servers = servers
+  table.sort(moved)
+  return 'moved adapters.lsp.{' .. table.concat(moved, ',') .. '} under adapters.lsp.servers'
+end
+
+--- Files whose migration has been reported this session.
+local migrated = {}
 
 --- Fill in missing keys from `defaults` without touching keys the caller set.
 ---@param tbl table
@@ -103,6 +146,36 @@ function M.load(root)
     log.error(string.format('rift: failed to parse %s: %s', file, decoded))
     return nil
   end
+  if type(decoded) ~= 'table' or vim.islist(decoded) then
+    log.error(string.format('rift: %s is not a JSON object', file))
+    return nil
+  end
+
+  -- A newer schema is refused, not guessed at: a key this build does not
+  -- know how to read could mean anything, and "do not proceed" is the one
+  -- answer that cannot start the wrong container.
+  if type(decoded.version) == 'number' and decoded.version > M.SCHEMA_VERSION then
+    log.error(
+      string.format(
+        'rift: %s is schema version %d, but this rift reads version %d; upgrade rift.nvim',
+        file,
+        decoded.version,
+        M.SCHEMA_VERSION
+      )
+    )
+    return nil
+  end
+
+  local changed = migrate(decoded)
+  if changed and not migrated[file] then
+    -- Once per file per session: `load` runs on every connect, and the file
+    -- keeps its old shape until something writes it back.
+    migrated[file] = true
+    log.info(
+      string.format('rift: migrated %s in memory (%s); rewritten on next save', file, changed)
+    )
+  end
+  decoded.version = M.SCHEMA_VERSION
 
   return with_defaults(decoded)
 end
@@ -115,6 +188,9 @@ end
 function M.save(root, tbl)
   local file = M.path(root)
   local tmp = string.format('%s.tmp.%d', file, vim.fn.getpid())
+
+  -- What is written is always the current shape: `load` migrated it.
+  tbl.version = M.SCHEMA_VERSION
 
   local fd = io.open(tmp, 'w')
   if not fd then

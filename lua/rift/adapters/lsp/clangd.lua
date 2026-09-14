@@ -20,7 +20,6 @@
 --- The index lands in rift's cache and the repo stays clean.
 local adapters = require('rift.adapters.lsp')
 local c = require('rift.languages.c')
-local run = require('rift.run')
 
 local M = {}
 
@@ -69,6 +68,10 @@ M.requires = {
   { bin = 'cc', why = 'clangd needs the system headers that come with a compiler' },
 }
 
+--- No `watches_client_pid`: measured 2026-09-12 against 22.1.6, clangd
+--- answers `initialize` with a `processId` that is not in its namespace and
+--- keeps running.
+
 ---@param ctx rift.lsp.Ctx
 ---@return table config for `vim.lsp.config()`
 function M.inject(ctx)
@@ -85,25 +88,9 @@ function M.inject(ctx)
     args[#args + 1] = '--compile-commands-dir=' .. info.compile_commands
   end
 
-  return {
-    cmd = run.argv(ctx.cfg, {
-      app = ctx.app,
-      project = ctx.root,
-      entrypoint = ctx.server_bin,
-      args = args,
-      env = ctx.resolved.env,
-      name = ctx.name,
-      bin_mount = ctx.bin_mount,
-      -- Carries the index directory mounted over `<project>/.cache/clangd`.
-      extra_mounts = ctx.extra_mounts,
-    }),
-    root_dir = ctx.root,
-    filetypes = M.filetypes,
-    -- No `before_init` nulling `processId`: measured 2026-09-12 against
-    -- 22.1.6, clangd answers `initialize` with a `processId` that is not in
-    -- its namespace and keeps running.
-    settings = vim.deepcopy(adapters.overrides(ctx.cfg, M.name).settings or {}),
-  }
+  -- The index directory mounted over `<project>/.cache/clangd` arrives
+  -- through `ctx.extra_mounts`, from `languages/c.lua`.
+  return adapters.config(ctx, M, { args = args })
 end
 
 --- Where clangd's index goes, for `:checkhealth` and for tests. The layout

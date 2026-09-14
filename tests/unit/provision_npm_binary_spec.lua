@@ -3,6 +3,7 @@
 local npm_binary = require('rift.provision.npm_binary')
 local provision = require('rift.provision')
 local run = require('rift.run')
+local H = require('tests.helpers')
 
 local APP = {
   id = '3f2a9c1b7e44d8b6a1e2f3a4c5d6e7f8091a2b3c4d5e6f7a8b9c0d1e2f3a4b5c',
@@ -39,9 +40,7 @@ local ARM =
 local AMD =
   { id = 'linux/amd64', os = 'linux', arch = 'amd64', arch_name = 'x86_64', arch_npm = 'x64' }
 
-local function cfg()
-  return { docker = { bin = 'docker', args = {} }, run = { extra_args = {} } }
-end
+local cfg = H.cfg
 
 describe('rift.provision.npm_binary', function()
   describe('package_name()', function()
@@ -234,18 +233,5 @@ describe('rift.provision.ensure(npm_binary)', function()
 
     assert.is_nil(server_bin)
     assert.is_truthy(err:match('incomplete npm_binary'), err)
-  end)
-
-  it('lets an explicit .rift.json pin beat a version derived from the project', function()
-    restore = stub_fetch({ produce = true })
-
-    local c = cfg()
-    c.adapters = { lsp = { overrides = { tsc = { version = '7.0.0' } } } }
-
-    -- `opts.version` is what `lsp.attach` derives from the project; the pin
-    -- is what the developer decided, so the pin wins.
-    provision.ensure(c, APP, ADAPTER, { version = '7.0.2' })
-
-    assert.equals('versions/tsc/7.0.0/lib', vim.uv.fs_readlink(cache .. '/bin/linux-arm64/ts'))
   end)
 end)

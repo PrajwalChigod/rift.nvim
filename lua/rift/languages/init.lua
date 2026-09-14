@@ -4,15 +4,9 @@
 ---
 --- Nothing here knows about a language server. Adapters consume `resolved`;
 --- they never introspect for themselves, and no value in it is ever guessed
---- host-side — every fact came out of the toolchain's own mouth.
-local docker = require('rift.docker')
-local run = require('rift.run')
-
+--- host-side — every fact came out of the toolchain's own mouth, through
+--- `run.probe`.
 local M = {}
-
---- A probe is a one-shot container: bounded, so a wedged image cannot hang
---- the editor on the attach path.
-local PROBE_TIMEOUT_MS = 10000
 
 ---@class rift.Resolved
 ---@field language string
@@ -62,55 +56,6 @@ function M.env(app, key)
     end
   end
   return found
-end
-
---- Run `entrypoint args...` in a one-shot tooling container cloned from
---- `app` and return its stdout.
----
---- Docker itself answers before anything in the image runs: **127** when the
---- entrypoint does not exist, **126** when it is not executable. That is the
---- whole mechanism behind both toolchain introspection and the adapters'
---- `requires` preflight, so it lives here rather than in either caller.
----@param cfg table from `config.load`
----@param app table from `container.inspect`
----@param root string host project path
----@param entrypoint string
----@param args string[]?
----@param opts { bin_mount: string?, timeout: integer?, name: string?, extra_mounts: table[]? }?
----@return string? stdout
----@return string? err `"missing"` (127), `"not-executable"` (126), else stderr
----@return integer? code docker's own exit code, for callers that need to
----  tell "the entrypoint ran and failed" from "docker could not run it"
-function M.probe(cfg, app, root, entrypoint, args, opts)
-  opts = opts or {}
-
-  local argv = run.argv(cfg, {
-    app = app,
-    project = root,
-    entrypoint = entrypoint,
-    args = args or {},
-    name = opts.name or run.name(root, 'probe-' .. vim.fs.basename(entrypoint)),
-    -- A probe reads nothing from `/opt/rift`, but `run.argv` always mounts it.
-    bin_mount = opts.bin_mount or run.bin_mount(app),
-    -- A probe that asks about the project's dependencies has to see them
-    -- where the server will: JavaScript's `node_modules` is often on a
-    -- volume that only arrives through an extra mount.
-    extra_mounts = opts.extra_mounts,
-  })
-
-  local stdout, code, stderr = docker.exec(argv, { timeout = opts.timeout or PROBE_TIMEOUT_MS })
-  if code == 0 then
-    return stdout, nil, code
-  end
-  if code == 127 then
-    return nil, 'missing', code
-  end
-  if code == 126 then
-    return nil, 'not-executable', code
-  end
-
-  stderr = vim.trim(stderr)
-  return nil, (stderr ~= '' and stderr or ('probe exited ' .. code)), code
 end
 
 --- Resolutions for this session, keyed `<image id>\0<language>\0<root>`.

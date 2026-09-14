@@ -133,7 +133,7 @@ auto_connect                                               *rift-auto_connect*
         It makes the set of running servers match what the project asks
         for. That means both directions: a server the project wants and
         does not have is attached, and a server that is running but is no
-        longer in `adapters.lsp` -- because you edited `.rift.json`, or
+        longer in `adapters.lsp.servers` -- because you edited `.rift.json`, or
         re-ran |:RiftInit| after enabling a different one -- is stopped,
         its tooling container with it, and rift says which and why.
         Detaching happens before attaching, so a server being replaced by
@@ -146,7 +146,7 @@ auto_connect                                               *rift-auto_connect*
 
         It runs itself at startup when `auto_connect` is on. Run it by
         hand after restarting your container, after a server dies, after
-        changing `adapters.lsp`, or to clear strays. With no binding it
+        changing `adapters.lsp.servers`, or to clear strays. With no binding it
         stops and tells you to run |:RiftInit|; it never discovers on its
         own.
 
@@ -203,7 +203,7 @@ changes the `container` block and writes it back.
       },
       "adapters": {
         "lsp": {
-          "python": "ty",
+          "servers": { "python": "ty" },
           "overrides": {
             "ty": { "version": "0.0.79", "settings": {} }
           }
@@ -215,7 +215,10 @@ changes the `container` block and writes it back.
     }
 <
 version~
-        Schema version. Always `1` today.
+        Schema version, `1` today. rift writes it on every save and refuses
+        to read a file from a newer schema rather than misread it. A file
+        from an older shape is migrated in memory and rewritten in the
+        current shape the next time rift writes it.
 
 container.compose_service~
         The compose service name, preferred over `name` when the project
@@ -263,7 +266,7 @@ languages.python.interpreter~
         is taken verbatim and is the only candidate tried, so a typo is an
         error rather than a silent fallback to a different interpreter.
 
-adapters.lsp.<language>~
+adapters.lsp.servers.<language>~
         The server, or list of servers, to attach for a language --
         `"ty"`, or `["ty", "ruff"]`. This entry always wins, and it is
         taken verbatim: see |rift-one-primary|.
@@ -300,7 +303,7 @@ One checker per language~
         This applies only when rift is inferring. A list you wrote in
         `.rift.json` is a decision, and rift does not second-guess it: >
 
-            "adapters": { "lsp": { "python": ["ty", "pyright"] } }
+            "adapters": { "lsp": { "servers": { "python": ["ty", "pyright"] } } }
 <
         attaches both, whatever they are.
 
@@ -343,7 +346,7 @@ JavaScript and TypeScript~
         code actions (extract to function, move to new file) that `tsc`
         7.0 does not implement yet.
 
-        Name a server in `adapters.lsp.javascript` to override all of
+        Name a server in `adapters.lsp.servers.javascript` to override all of
         this.
 
         If your `node_modules` is a named volume rather than part of the
@@ -356,7 +359,7 @@ JavaScript and TypeScript~
         *alongside* a checker the way `ruff` does for Python -- never
         instead of one, and never by rift's choice. Ask for it: >json
 
-            { "adapters": { "lsp": { "javascript": ["tsc", "biome"] } } }
+            { "adapters": { "lsp": { "servers": { "javascript": ["tsc", "biome"] } } } }
 <
         or enable it in Neovim and |:RiftInit| will record it.
 

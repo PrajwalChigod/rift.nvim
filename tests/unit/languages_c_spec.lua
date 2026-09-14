@@ -3,6 +3,7 @@
 local c = require('rift.languages.c')
 local languages = require('rift.languages')
 local run = require('rift.run')
+local H = require('tests.helpers')
 
 local APP = {
   id = '3f2a9c1b7e44d8b6a1e2f3a4c5d6e7f8091a2b3c4d5e6f7a8b9c0d1e2f3a4b5c',
@@ -17,26 +18,9 @@ local APP = {
   platform = 'linux/amd64',
 }
 
-local function cfg(overrides)
-  return vim.tbl_deep_extend(
-    'force',
-    { docker = { bin = 'docker', args = {} }, run = { extra_args = {} } },
-    overrides or {}
-  )
-end
+local cfg = H.cfg
 
-local function index_of(argv, flag)
-  for i, a in ipairs(argv) do
-    if a == flag then
-      return i
-    end
-  end
-  return nil
-end
-
-local function entrypoint(argv)
-  return argv[index_of(argv, '--entrypoint') + 1]
-end
+local entrypoint = H.entrypoint
 
 --- Answer one entrypoint; exit 127 for anything else, as docker does.
 local function stub_system(results)

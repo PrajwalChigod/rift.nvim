@@ -5,6 +5,7 @@ local adapters = require('rift.adapters.lsp')
 local javascript = require('rift.languages.javascript')
 local languages = require('rift.languages')
 local run = require('rift.run')
+local H = require('tests.helpers')
 
 local APP = {
   id = '3f2a9c1b7e44d8b6a1e2f3a4c5d6e7f8091a2b3c4d5e6f7a8b9c0d1e2f3a4b5c',
@@ -19,18 +20,9 @@ local APP = {
   platform = 'linux/arm64',
 }
 
-local function cfg()
-  return { docker = { bin = 'docker', args = {} }, run = { extra_args = {} } }
-end
+local cfg = H.cfg
 
-local function index_of(argv, flag)
-  for i, a in ipairs(argv) do
-    if a == flag then
-      return i
-    end
-  end
-  return nil
-end
+local index_of = H.index_of
 
 local function entrypoint(argv)
   local i = index_of(argv, '--entrypoint')
@@ -360,7 +352,7 @@ describe('rift.languages.javascript', function()
       adapters.forget()
 
       local c = cfg()
-      c.adapters = { lsp = { javascript = { 'vtsls', 'tsc' } } }
+      c.adapters = { lsp = { servers = { javascript = { 'vtsls', 'tsc' } } } }
 
       assert.same(
         { 'vtsls', 'tsc' },

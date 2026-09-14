@@ -2,10 +2,20 @@
 --- NeoTest) starts its server as PID 1 of a throwaway container cloned from
 --- the app container's inspect table; this module turns that clone spec into
 --- an argv and writes the env file it points at.
+local docker = require('rift.docker')
+
 local M = {}
 
-local RIFT_BIN = '/opt/rift'
+--- Where the host cache is mounted inside every tooling container. The one
+--- definition: `provision` re-exports it for the delivery kinds.
+M.RIFT_BIN = '/opt/rift'
+local RIFT_BIN = M.RIFT_BIN
+
 local DEFAULT_PATH = '/usr/local/bin:/usr/bin:/bin'
+
+--- A probe is a one-shot container: bounded, so a wedged image cannot hang
+--- the editor on the attach path.
+local PROBE_TIMEOUT_MS = 10000
 
 --- Root of rift's host cache. A function so tests can redirect it.
 ---@return string
@@ -31,6 +41,15 @@ function M.bin_mount(app)
   return dir
 end
 
+--- `s` restricted to `[a-zA-Z0-9_.-]`, the charset docker accepts in a
+--- container name; every other byte becomes `-`. Also what keeps a project
+--- basename safe as a cache directory segment.
+---@param s string
+---@return string
+function M.sanitise(s)
+  return (s:gsub('[^%w_.%-]', '-'))
+end
+
 --- Container name for `server` in `project`: `rift-<project>-<server>-<pid>`,
 --- restricted to `[a-zA-Z0-9_.-]` and starting alphanumerically, as docker
 --- requires.
@@ -39,11 +58,7 @@ end
 ---@return string
 function M.name(project, server)
   local base = vim.fs.basename(vim.fs.normalize(project))
-  local function sanitise(s)
-    s = s:gsub('[^%w_.%-]', '-')
-    return s
-  end
-  local name = string.format('rift-%s-%s-%d', sanitise(base), sanitise(server), vim.fn.getpid())
+  local name = string.format('rift-%s-%s-%d', M.sanitise(base), M.sanitise(server), vim.fn.getpid())
   if not name:match('^%w') then
     name = 'r' .. name
   end
@@ -359,6 +374,56 @@ function M.argv(cfg, spec)
   vim.list_extend(argv, spec.args or {})
 
   return argv
+end
+
+--- Run `entrypoint args...` in a one-shot tooling container cloned from
+--- `app` and return its stdout.
+---
+--- Docker itself answers before anything in the image runs: **127** when the
+--- entrypoint does not exist, **126** when it is not executable. That is the
+--- whole mechanism behind toolchain introspection, the adapters' `requires`
+--- preflight and the libc probe, so it lives beside `argv` rather than in
+--- any one of those callers.
+---@param cfg table from `config.load`
+---@param app table from `container.inspect`
+---@param root string host project path
+---@param entrypoint string
+---@param args string[]?
+---@param opts { bin_mount: string?, timeout: integer?, name: string?, extra_mounts: table[]? }?
+---@return string? stdout
+---@return string? err `"missing"` (127), `"not-executable"` (126), else stderr
+---@return integer? code docker's own exit code, for callers that need to
+---  tell "the entrypoint ran and failed" from "docker could not run it"
+function M.probe(cfg, app, root, entrypoint, args, opts)
+  opts = opts or {}
+
+  local argv = M.argv(cfg, {
+    app = app,
+    project = root,
+    entrypoint = entrypoint,
+    args = args or {},
+    name = opts.name or M.name(root, 'probe-' .. vim.fs.basename(entrypoint)),
+    -- A probe reads nothing from `/opt/rift`, but `argv` always mounts it.
+    bin_mount = opts.bin_mount or M.bin_mount(app),
+    -- A probe that asks about the project's dependencies has to see them
+    -- where the server will: JavaScript's `node_modules` is often on a
+    -- volume that only arrives through an extra mount.
+    extra_mounts = opts.extra_mounts,
+  })
+
+  local stdout, code, stderr = docker.exec(argv, { timeout = opts.timeout or PROBE_TIMEOUT_MS })
+  if code == 0 then
+    return stdout, nil, code
+  end
+  if code == 127 then
+    return nil, 'missing', code
+  end
+  if code == 126 then
+    return nil, 'not-executable', code
+  end
+
+  stderr = vim.trim(stderr)
+  return nil, (stderr ~= '' and stderr or ('probe exited ' .. code)), code
 end
 
 return M

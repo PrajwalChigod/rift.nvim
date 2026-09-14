@@ -26,7 +26,6 @@
 --- bind-mounted one answers `initialize` with
 --- `serverInfo: {"name":"biome_lsp","version":"2.5.13"}`.
 local adapters = require('rift.adapters.lsp')
-local run = require('rift.run')
 
 local M = {}
 
@@ -65,30 +64,17 @@ M.requires = {}
 --- The daemon's log directory, mounted writable at `/opt/rift-state/biome`.
 M.state = true
 
+--- No `watches_client_pid`: that fixup is for servers built on
+--- `vscode-languageserver`, which watch the client pid and exit when they
+--- cannot see it. This is a Rust binary with no such watchdog.
+
 ---@param ctx rift.lsp.Ctx
 ---@return table config for `vim.lsp.config()`
 function M.inject(ctx)
-  return {
-    cmd = run.argv(ctx.cfg, {
-      app = ctx.app,
-      project = ctx.root,
-      entrypoint = ctx.server_bin,
-      -- `--log-path` must name a directory that already exists. `state_dir`
-      -- created it before this argv was built, so by the time the client
-      -- spawns the container the daemon has somewhere to write.
-      args = { 'lsp-proxy', '--log-path=' .. ctx.state_dir },
-      env = ctx.resolved.env,
-      name = ctx.name,
-      bin_mount = ctx.bin_mount,
-      extra_mounts = ctx.extra_mounts,
-    }),
-    root_dir = ctx.root,
-    filetypes = M.filetypes,
-    -- No `before_init` nulling `processId`: that fixup is for servers built
-    -- on `vscode-languageserver`, which watch the client pid and exit when
-    -- they cannot see it. This is a Rust binary with no such watchdog.
-    settings = vim.deepcopy(adapters.overrides(ctx.cfg, M.name).settings or {}),
-  }
+  -- `--log-path` must name a directory that already exists. `state_dir`
+  -- created it before this argv was built, so by the time the client spawns
+  -- the container the daemon has somewhere to write.
+  return adapters.config(ctx, M, { args = { 'lsp-proxy', '--log-path=' .. ctx.state_dir } })
 end
 
 return M

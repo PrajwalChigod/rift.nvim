@@ -13,7 +13,6 @@
 --- `golang/tools` publishes source tags only; there is no release binary to
 --- download. See `provision/go_install.lua`.
 local adapters = require('rift.adapters.lsp')
-local run = require('rift.run')
 
 local M = {}
 
@@ -42,22 +41,8 @@ M.requires = {
 ---@param ctx rift.lsp.Ctx
 ---@return table config for `vim.lsp.config()`
 function M.inject(ctx)
-  return {
-    cmd = run.argv(ctx.cfg, {
-      app = ctx.app,
-      project = ctx.root,
-      -- gopls speaks LSP over stdio with no subcommand.
-      entrypoint = ctx.server_bin,
-      args = {},
-      env = ctx.resolved.env,
-      name = ctx.name,
-      bin_mount = ctx.bin_mount,
-      extra_mounts = ctx.extra_mounts,
-    }),
-    root_dir = ctx.root,
-    filetypes = M.filetypes,
-    settings = vim.deepcopy(adapters.overrides(ctx.cfg, M.name).settings or {}),
-  }
+  -- gopls speaks LSP over stdio with no subcommand.
+  return adapters.config(ctx, M)
 end
 
 return M

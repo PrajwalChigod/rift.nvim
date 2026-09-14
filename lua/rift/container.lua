@@ -58,6 +58,47 @@ local function image_platform(cfg, image)
   return trimmed, nil
 end
 
+--- One `docker inspect` entry as the `app` table, minus `platform`, which
+--- costs a second daemon call and is added by `with_platform`.
+---@param raw table
+---@return table? app
+local function build_app(raw)
+  if type(raw) ~= 'table' or raw.Id == nil then
+    return nil
+  end
+
+  return {
+    id = raw.Id,
+    name = (raw.Name or ''):gsub('^/', ''),
+    image = raw.Image,
+    image_ref = vim.tbl_get(raw, 'Config', 'Image'),
+    running = vim.tbl_get(raw, 'State', 'Running') == true,
+    user = vim.tbl_get(raw, 'Config', 'User') or '',
+    env = vim.tbl_get(raw, 'Config', 'Env') or {},
+    workdir = vim.tbl_get(raw, 'Config', 'WorkingDir') or '',
+    mounts = parse_mounts(raw.Mounts),
+    compose = parse_compose(vim.tbl_get(raw, 'Config', 'Labels')),
+  }
+end
+
+--- Fill in `app.platform` from the image. A failure is a warning and a nil
+--- platform, which `provision` refuses later with a message of its own.
+---@param cfg table
+---@param app table
+local function with_platform(cfg, app)
+  local platform, perr = image_platform(cfg, app.image)
+  if platform then
+    app.platform = platform
+  else
+    log.warn(
+      'rift: failed to determine platform for image '
+        .. tostring(app.image)
+        .. ': '
+        .. tostring(perr)
+    )
+  end
+end
+
 --- `docker inspect <ref>` for one container, as the `app` table every other
 --- module clones from.
 ---@param cfg table
@@ -74,36 +115,60 @@ function M.inspect(cfg, ref)
   if vim.islist(raw) then
     raw = raw[1]
   end
-  if type(raw) ~= 'table' or raw.Id == nil then
+  local app = build_app(raw)
+  if not app then
     return nil, 'unexpected `docker inspect` output for ' .. ref
   end
 
-  local app = {
-    id = raw.Id,
-    name = (raw.Name or ''):gsub('^/', ''),
-    image = raw.Image,
-    image_ref = vim.tbl_get(raw, 'Config', 'Image'),
-    running = vim.tbl_get(raw, 'State', 'Running') == true,
-    user = vim.tbl_get(raw, 'Config', 'User') or '',
-    env = vim.tbl_get(raw, 'Config', 'Env') or {},
-    workdir = vim.tbl_get(raw, 'Config', 'WorkingDir') or '',
-    mounts = parse_mounts(raw.Mounts),
-    compose = parse_compose(vim.tbl_get(raw, 'Config', 'Labels')),
-  }
+  with_platform(cfg, app)
+  return app, nil
+end
 
-  local platform, perr = image_platform(cfg, app.image)
-  if platform then
-    app.platform = platform
-  else
-    log.warn(
-      'rift: failed to determine platform for image '
-        .. tostring(app.image)
-        .. ': '
-        .. tostring(perr)
-    )
+--- `docker inspect` for many containers in one daemon call, **without**
+--- `platform`: discovery inspects every running container to find the ones
+--- that mount the project, and the platform is only worth asking for those.
+---
+--- Docker exits non-zero if any id has gone away since it was listed, even
+--- though it prints the rest; that case falls back to one inspect per id,
+--- so a container vanishing mid-discovery costs a few calls rather than the
+--- whole answer.
+---@param cfg table
+---@param ids string[]
+---@return table[] apps in `ids` order, minus any that could not be read
+function M.inspect_many(cfg, ids)
+  if #ids == 0 then
+    return {}
   end
 
-  return app, nil
+  local args = { 'inspect' }
+  vim.list_extend(args, ids)
+  local decoded = docker.json(cfg, args)
+
+  local apps = {}
+  if decoded then
+    if not vim.islist(decoded) then
+      decoded = { decoded }
+    end
+    for _, raw in ipairs(decoded) do
+      apps[#apps + 1] = build_app(raw)
+    end
+    return apps
+  end
+
+  for _, id in ipairs(ids) do
+    local decoded_one = docker.json(cfg, { 'inspect', id })
+    local raw = decoded_one
+    if vim.islist(raw) then
+      raw = raw[1]
+    end
+    local app = build_app(raw)
+    if app then
+      apps[#apps + 1] = app
+    else
+      log.debug('rift: failed to inspect ' .. id)
+    end
+  end
+  return apps
 end
 
 --- Inspect `ref` and translate a failure into a discovery-shaped error.
@@ -303,13 +368,13 @@ local function discover_bind_mount(cfg, root)
     return nil, { kind = 'none', message = 'rift: no running containers found' }
   end
 
+  -- One inspect for all of them; the platform lookup only for the ones that
+  -- turn out to be candidates.
   local candidates = {}
-  for _, id in ipairs(ids) do
-    local app, err = M.inspect(cfg, id)
-    if app and M.project_mount(app, root) then
+  for _, app in ipairs(M.inspect_many(cfg, ids)) do
+    if M.project_mount(app, root) then
+      with_platform(cfg, app)
       candidates[#candidates + 1] = app
-    elseif not app then
-      log.debug('rift: failed to inspect ' .. id .. ': ' .. tostring(err))
     end
   end
 

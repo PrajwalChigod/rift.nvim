@@ -16,4 +16,7 @@ vim.opt.runtimepath:append(plenary_dir)
 vim.opt.runtimepath:append(repo_root)
 vim.opt.packpath = vim.env.VIMRUNTIME
 
+-- `require('tests.helpers')` from any spec, whatever the cwd.
+package.path = repo_root .. '/?.lua;' .. package.path
+
 vim.cmd('runtime plugin/plenary.vim')
