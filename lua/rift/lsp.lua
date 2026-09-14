@@ -8,6 +8,7 @@
 local adapters = require('rift.adapters.lsp')
 local container = require('rift.container')
 local docker = require('rift.docker')
+local guard = require('rift.lsp.guard')
 local languages = require('rift.languages')
 local log = require('rift.log')
 local path = require('rift.path')
@@ -464,7 +465,10 @@ function M.attach(cfg, app, root, server_name)
     end,
   })
 
-  vim.lsp.config(server_name, conf)
+  -- Through the guard rather than `vim.lsp.config` directly: a config that
+  -- writes this server after rift connected would otherwise replace rift's
+  -- `cmd`, and start the host server in the same breath.
+  guard.apply(server_name, conf)
   vim.lsp.enable(server_name)
   M.attached[server_name] = { cfg = cfg, root = root, container = name, cmd = conf.cmd }
 
@@ -482,6 +486,8 @@ end
 function M.detach(server_name)
   local state = M.attached[server_name]
   M.attached[server_name] = nil
+  -- A server rift no longer manages is the user's to configure again.
+  guard.clear(server_name)
 
   vim.lsp.enable(server_name, false)
   for _, client in ipairs(vim.lsp.get_clients({ name = server_name })) do

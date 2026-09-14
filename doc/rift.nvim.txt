@@ -569,9 +569,20 @@ run". Later phases add `rift.dap` and `rift.neotest` beside them.
 
     vim.lsp.config is rift's
             Neovim's registered `cmd` for the server is the one rift
-            wrote. A warning means another plugin (or an `lsp/<server>.lua`
-            on your |'runtimepath'|) set `cmd` afterwards and Neovim will
-            spawn that instead, so no tooling container is ever created.
+            wrote. A warning means something configured the server after
+            rift did -- usually your own config -- and Neovim will start
+            that instead of the tooling container. |:RiftConnect| puts
+            rift's config back. An `lsp/<server>.lua` on your
+            |'runtimepath'| cannot cause this: those rank below every
+            explicit `vim.lsp.config` call.
+
+    later vim.lsp.config writes keep rift's cmd
+            While rift has servers attached, it keeps its `cmd` over any
+            later write to them, so a host server never starts in their
+            place. "kept rift's cmd over N later writes" names a server
+            your config registers after rift connects. A warning that
+            writes are not guarded means this Neovim's internals are not
+            what rift expects; see |rift-faq|.
 
     tooling container is running
             For each attached client, the container it is talking to is
@@ -649,6 +660,28 @@ container is built from the image. Anything on a volume is fine
 (`--volumes-from` brings it along); anything in the writable layer is not
 visible. Add the dependency to your image, or rebuild, and run
 |:RiftConnect|.
+
+A host server runs instead of rift's.~
+
+Neovim knows a server's config by name, and the last explicit
+`vim.lsp.config` write wins. A config that registers its servers after rift
+connected -- typically on their first `FileType` -- replaces rift's `cmd`,
+and the host server starts in place of the tooling container. While rift
+has servers attached it keeps its `cmd` over such writes; your `settings`,
+`on_attach` and capabilities still apply. `:checkhealth rift.lsp` counts
+the writes it overrode.
+
+Two cases that cannot be prevented, only repaired:
+
+- Neovim started with a file, when your config enables the server on that
+  file's `FileType`. That happens before rift has loaded, so the host
+  server starts and runs until rift connects and replaces its client.
+- A server started with `vim.lsp.start()` directly. |:RiftConnect|
+  replaces it.
+
+Defining servers in `lsp/<server>.lua` files on your |'runtimepath'|
+removes the write ordering altogether: Neovim reads those only when it
+resolves a config, and they rank below rift's write.
 
 ==============================================================================
  vim:tw=78:ts=8:noet:ft=help:norl:

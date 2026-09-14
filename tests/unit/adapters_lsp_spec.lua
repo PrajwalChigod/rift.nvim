@@ -1,4 +1,5 @@
 local adapters = require('rift.adapters.lsp')
+local guard = require('rift.lsp.guard')
 local lsp = require('rift.lsp')
 local run = require('rift.run')
 local ty = require('rift.adapters.lsp.ty')
@@ -538,6 +539,7 @@ describe('rift.lsp', function()
     run.cache_dir = original_cache_dir
     vim.fn.delete(cache, 'rf')
     lsp.attached = {}
+    guard.reset()
   end)
 
   local function place_binary()
@@ -940,6 +942,18 @@ describe('rift.lsp', function()
       assert.equals(1, #warned, 'expected one rift notification: ' .. vim.inspect(warned))
       assert.equals(vim.log.levels.WARN, warned[1].level)
       assert.is_truthy(warned[1].msg:find('stdin EOF', 1, true))
+    end)
+
+    it('guards the server while attached, and stops guarding it on detach', function()
+      place_binary()
+      stub_system()
+      stub_lsp()
+
+      lsp.attach(cfg(), APP, ROOT, 'ty')
+      assert.is_true(guard.guards('ty'))
+
+      lsp.detach('ty')
+      assert.is_false(guard.guards('ty'))
     end)
 
     it('is safe for a server that was never attached', function()

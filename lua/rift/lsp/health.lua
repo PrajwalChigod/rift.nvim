@@ -8,6 +8,7 @@
 local adapters = require('rift.adapters.lsp')
 local config = require('rift.config')
 local container = require('rift.container')
+local guard = require('rift.lsp.guard')
 local languages = require('rift.languages')
 local lsp = require('rift.lsp')
 local provision = require('rift.provision')
@@ -121,10 +122,30 @@ local function check_registration(cfg, adapter)
   if M.owns_cmd(cfg, registered.cmd) then
     health.ok(string.format("%s: vim.lsp.config is rift's", name))
   else
-    health.warn(string.format('another plugin has configured `%s`', name), {
-      "rift's config will not be used until you remove that, or run :RiftInit after it loads",
+    -- Not "another plugin": the usual writer is the user's own config,
+    -- registering its servers after rift connected.
+    health.warn(string.format('%s: configured with a cmd rift did not write', name), {
+      "Neovim will start that instead of rift's container",
+      "run :RiftConnect to put rift's config back",
       'registered cmd: ' .. table.concat(vim.tbl_map(tostring, registered.cmd), ' '),
     })
+  end
+
+  local overridden = guard.overridden(name)
+  if overridden > 0 then
+    health.info(
+      string.format(
+        "%s: kept rift's cmd over %d later vim.lsp.config %s",
+        name,
+        overridden,
+        overridden == 1 and 'write' or 'writes'
+      ),
+      {
+        'something registers this server after rift connects, often a config that '
+          .. 'registers its servers on their first FileType',
+        string.format('defining it in lsp/%s.lua instead avoids the ordering altogether', name),
+      }
+    )
   end
 
   -- Servers that watch the client pid exit when it is not in their
@@ -204,6 +225,22 @@ local function report_selection(lang, decision)
   end
 end
 
+--- Say whether a later `vim.lsp.config` write can take a server from rift.
+--- Silent with nothing attached: there is nothing to guard yet, and the
+--- attached-clients report below already says so.
+local function report_guard()
+  local status = guard.status()
+  if status == 'installed' then
+    health.ok("later vim.lsp.config writes to rift's servers keep rift's cmd")
+  elseif status == 'unavailable' then
+    health.warn('vim.lsp.config writes are not guarded on this Neovim', {
+      'its internals are not what rift expects, so a config written after rift connects '
+        .. 'starts the host server',
+      "run :RiftConnect to put rift's config back when that happens",
+    })
+  end
+end
+
 function M.check()
   health.start('rift.lsp')
 
@@ -263,6 +300,8 @@ function M.check()
       end
     end
   end
+
+  report_guard()
 
   -- Clients this Neovim attached, against what the daemon actually has: a
   -- tooling container that is gone means the server died and nothing has

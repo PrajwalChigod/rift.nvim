@@ -4,6 +4,7 @@ local config = require('rift.config')
 local container = require('rift.container')
 local docker = require('rift.docker')
 local health = require('rift.health')
+local guard = require('rift.lsp.guard')
 local languages = require('rift.languages')
 local lsp = require('rift.lsp')
 local lsp_health = require('rift.lsp.health')
@@ -638,13 +639,59 @@ describe('rift.lsp.health', function()
       assert.equals(1, #matching("ty: vim.lsp.config is rift's"))
     end)
 
-    it('warns when another plugin owns the servers cmd', function()
+    it("warns when the registered cmd is not rift's, without blaming a plugin", function()
+      -- The usual writer is the user's own config, registering its servers
+      -- after rift connected.
       install_artifact()
       vim.lsp.config('ty', { cmd = { 'ty', 'server' } })
 
       lsp_health.check()
 
-      assert.equals(1, #matching('another plugin has configured `ty`'))
+      local warned = matching('ty: configured with a cmd rift did not write')
+      assert.equals(1, #warned)
+      assert.equals(0, #matching('another plugin'))
+      assert.is_true(
+        vim.tbl_contains(warned[1].advice, "run :RiftConnect to put rift's config back")
+      )
+    end)
+
+    it("counts the later writes the guard kept rift's cmd over", function()
+      install_artifact()
+      guard.apply('ty', { cmd = { 'docker', 'run', '--rm', '-i' } })
+      vim.lsp.config['ty'] = { cmd = { 'ty', 'server' } }
+
+      lsp_health.check()
+      guard.reset()
+
+      assert.equals(1, #matching("ty: vim.lsp.config is rift's"))
+      assert.equals(1, #matching("ty: kept rift's cmd over 1 later vim.lsp.config write$"))
+    end)
+
+    it('says later writes are guarded while rift has servers attached', function()
+      install_artifact()
+      guard.apply('rift_health_guarded', { cmd = { 'docker', 'run' } })
+
+      lsp_health.check()
+      guard.reset()
+
+      local said = matching("later vim.lsp.config writes to rift's servers keep rift's cmd")
+      assert.equals(1, #said)
+      assert.equals('ok', said[1].level)
+    end)
+
+    it('warns when the guard could not install', function()
+      install_artifact()
+      local status = guard.status
+      guard.status = function()
+        return 'unavailable'
+      end
+
+      lsp_health.check()
+      guard.status = status
+
+      local warned = matching('vim.lsp.config writes are not guarded on this Neovim')
+      assert.equals(1, #warned)
+      assert.equals('warn', warned[1].level)
     end)
   end)
 end)
