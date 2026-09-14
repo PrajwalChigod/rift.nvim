@@ -8,7 +8,6 @@
 local adapters = require('rift.adapters.lsp')
 local config = require('rift.config')
 local container = require('rift.container')
-local docker = require('rift.docker')
 local languages = require('rift.languages')
 local lsp = require('rift.lsp')
 local provision = require('rift.provision')
@@ -19,29 +18,9 @@ local health = vim.health
 
 local M = {}
 
---- Whether `cmd` is a rift `docker run` argv.
----
---- `vim.lsp.config` merges every source, so the last writer of `cmd` wins:
---- if another plugin (or an `lsp/<server>.lua` on the runtimepath) set one,
---- Neovim spawns that instead and rift's container is never created. The
---- argv rift produces always starts with the configured engine and `run`,
---- `docker.args` included, so comparing that prefix is enough.
----@param cfg table
----@param cmd any as registered
----@return boolean
-function M.owns_cmd(cfg, cmd)
-  if type(cmd) ~= 'table' then
-    return false
-  end
-
-  local prefix = docker.argv(cfg, 'run')
-  for i = 1, #prefix do
-    if cmd[i] ~= prefix[i] then
-      return false
-    end
-  end
-  return true
-end
+--- Whether `cmd` is a rift `docker run` argv. Lives in `rift.lsp`, which
+--- needs it to tell a host client from a stale one of its own.
+M.owns_cmd = lsp.owns_cmd
 
 --- Report the server artifact in the host cache for the image's platform.
 ---@param app table

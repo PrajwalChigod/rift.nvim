@@ -16,9 +16,11 @@ local run = require('rift.run')
 
 local M = {}
 
---- Servers rift attached this session: name → `{ cfg, root, container }`.
+--- Servers rift attached this session: name → `{ cfg, root, container, cmd }`.
 --- `detach` needs the container name to verify it actually died, and
---- `session` (task 09) needs the list to tear everything down.
+--- `session` (task 09) needs the list to tear everything down. `cmd` is the
+--- argv rift registered: Neovim identifies clients and configs by name
+--- alone, so one is rift's only if it carries exactly that argv.
 M.attached = {}
 
 --- Whether a container with exactly this name exists (running or not).
@@ -32,25 +34,84 @@ local function container_exists(cfg, name)
   return code == 0 and vim.trim(stdout) ~= ''
 end
 
+--- Whether `cmd` is a rift `docker run` argv.
+---
+--- Neovim resolves the last explicit `vim.lsp.config` write of `cmd` over
+--- rift's, so a config written after rift connected starts its own server
+--- and rift's container is never created. An `lsp/<server>.lua` on the
+--- runtimepath cannot do this: those rank below every explicit write. The
+--- argv rift produces always starts with the configured engine and `run`,
+--- `docker.args` included, so comparing that prefix is enough.
+---@param cfg table
+---@param cmd any as registered
+---@return boolean
+function M.owns_cmd(cfg, cmd)
+  if type(cmd) ~= 'table' then
+    return false
+  end
+
+  local prefix = docker.argv(cfg, 'run')
+  for i = 1, #prefix do
+    if cmd[i] ~= prefix[i] then
+      return false
+    end
+  end
+  return true
+end
+
+---@param cmd any
+---@return string
+local function describe_cmd(cmd)
+  if type(cmd) == 'table' then
+    return table.concat(vim.tbl_map(tostring, cmd), ' ')
+  end
+  return tostring(cmd)
+end
+
 --- Re-trigger attach on buffers that are already open.
 ---
 --- `vim.lsp.enable()` only attaches on the next `FileType`, so without this
---- `:RiftConnect` would do nothing until the user reopened the file. A
---- client whose `cmd` no longer matches is stopped first: its container was
---- built from an app container that has since been replaced.
+--- `:RiftConnect` would do nothing until the user reopened the file.
+---
+--- Every client of this name whose `cmd` is not the one just registered is
+--- stopped first, or that `FileType` would reuse it: Neovim reuses a client
+--- by name and root and never looks at `cmd`. Two kinds turn up. A client of
+--- rift's own, built from an app container that has since been replaced. Or
+--- a host server the user's config started before rift connected, which a
+--- config that enables on `FileType` does whenever Neovim is started with a
+--- file -- that `FileType` fires before rift has loaded.
+---
+--- The query takes clients still initializing and is not scoped to a
+--- buffer. A client joins its buffers only once `initialize` returns, and a
+--- host server started a moment before rift connected is usually still in
+--- it: filtering by buffer is how that one survived.
+---@param cfg table
 ---@param server_name string
 ---@param conf table
-local function refresh_open_buffers(server_name, conf)
-  local filetypes = conf.filetypes or {}
+local function refresh_open_buffers(cfg, server_name, conf)
+  -- `_uninitialized` is the filter Neovim's own enable callback uses to see
+  -- starting clients. If it ever goes away this misses them again rather
+  -- than erroring.
+  for _, client in ipairs(vim.lsp.get_clients({ name = server_name, _uninitialized = true })) do
+    if not client:is_stopped() and not vim.deep_equal(client.config.cmd, conf.cmd) then
+      if M.owns_cmd(cfg, client.config.cmd) then
+        log.debug('rift: stopping stale ' .. server_name .. ' client ' .. client.id)
+      else
+        log.info(
+          string.format(
+            "rift: replacing a %s client that was not running in rift's container (cmd: %s)",
+            server_name,
+            describe_cmd(client.config.cmd)
+          )
+        )
+      end
+      client:stop()
+    end
+  end
 
+  local filetypes = conf.filetypes or {}
   for _, buf in ipairs(vim.api.nvim_list_bufs()) do
     if vim.api.nvim_buf_is_loaded(buf) and vim.tbl_contains(filetypes, vim.bo[buf].filetype) then
-      for _, client in ipairs(vim.lsp.get_clients({ bufnr = buf, name = server_name })) do
-        if not vim.deep_equal(client.config.cmd, conf.cmd) then
-          log.debug('rift: stopping stale ' .. server_name .. ' client ' .. client.id)
-          client:stop()
-        end
-      end
       vim.api.nvim_exec_autocmds('FileType', { buffer = buf })
     end
   end
@@ -405,9 +466,9 @@ function M.attach(cfg, app, root, server_name)
 
   vim.lsp.config(server_name, conf)
   vim.lsp.enable(server_name)
-  M.attached[server_name] = { cfg = cfg, root = root, container = name }
+  M.attached[server_name] = { cfg = cfg, root = root, container = name, cmd = conf.cmd }
 
-  refresh_open_buffers(server_name, conf)
+  refresh_open_buffers(cfg, server_name, conf)
   log.debug(string.format('rift: enabled %s (%s) for %s', server_name, lang, root))
   return true
 end
@@ -461,20 +522,48 @@ end
 --- entry behind and no client. A client on its way out does not count --
 --- `vim.lsp.start` will not reuse one either, so anybody who needs a server
 --- for a buffer needs a new client, not that one.
+---
+--- Nor does a client of the same name running some other `cmd`. A host
+--- server the user's config started counts for nothing here, or
+--- `:RiftConnect` would skip the server and leave that client answering.
 ---@param server_name string
 ---@return boolean
 function M.is_running(server_name)
-  if not M.attached[server_name] then
+  local state = M.attached[server_name]
+  if not state then
     return false
   end
 
   for _, client in ipairs(vim.lsp.get_clients({ name = server_name })) do
-    if not client:is_stopped() then
+    if not client:is_stopped() and vim.deep_equal(client.config.cmd, state.cmd) then
       return true
     end
   end
 
   return false
+end
+
+--- Whether Neovim's config for `server_name` still carries the `cmd` rift
+--- registered.
+---
+--- A later assignment to `vim.lsp.config[name]`, or a call that passes a
+--- `cmd`, replaces rift's without a word; the next buffer of that filetype
+--- then starts the host server. A running rift client does not prove the
+--- config is intact, so `:RiftConnect` asks this too.
+---@param server_name string
+---@return boolean owned
+---@return any registered the `cmd` Neovim would start now
+function M.owns_config(server_name)
+  local state = M.attached[server_name]
+  if not state or state.cmd == nil then
+    return false, nil
+  end
+
+  local ok, registered = pcall(function()
+    return vim.lsp.config[server_name]
+  end)
+  local cmd = ok and type(registered) == 'table' and registered.cmd or nil
+  return vim.deep_equal(cmd, state.cmd), cmd
 end
 
 --- Every server rift has attached this session.

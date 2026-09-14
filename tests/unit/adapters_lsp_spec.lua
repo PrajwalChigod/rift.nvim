@@ -457,19 +457,28 @@ describe('rift.lsp', function()
   --- 0.12, `vim.lsp.stop_client` being deprecated.
   ---@param id integer
   ---@param cmd string[]
-  local function fake_client(id, cmd)
+  ---@param state? { initialized?: boolean, stopped?: boolean, attached_buffers?: table }
+  local function fake_client(id, cmd, state)
+    state = state or {}
     return {
       id = id,
       name = 'ty',
       config = { cmd = cmd },
+      initialized = state.initialized ~= false,
+      attached_buffers = state.attached_buffers or {},
       stop = function(self)
         calls.stop[#calls.stop + 1] = self.id
+      end,
+      is_stopped = function()
+        return state.stopped == true
       end,
     }
   end
 
   --- Stub the three `vim.lsp` entry points the orchestrator uses. `clients`
-  --- is what `get_clients` returns until a stop is requested.
+  --- is what `get_clients` returns until a stop is requested, filtered the
+  --- way Neovim filters: a client joins a buffer only once initialized, and
+  --- a starting one is visible only when `_uninitialized` asks for it.
   local function stub_lsp(clients)
     vim.lsp.config = function(name, conf)
       calls.config[#calls.config + 1] = { name = name, conf = conf }
@@ -477,13 +486,17 @@ describe('rift.lsp', function()
     vim.lsp.enable = function(name, enable)
       calls.enable[#calls.enable + 1] = { name = name, enable = enable }
     end
-    vim.lsp.get_clients = function()
-      local current = clients or {}
+    vim.lsp.get_clients = function(filter)
+      filter = filter or {}
       -- a stopped client is gone from the next query, as it would be
       if #calls.stop > 0 then
-        current = {}
+        return {}
       end
-      return current
+      return vim.tbl_filter(function(client)
+        return (filter.name == nil or client.name == filter.name)
+          and (filter.bufnr == nil or client.attached_buffers[filter.bufnr] ~= nil)
+          and (filter._uninitialized or client.initialized)
+      end, clients or {})
     end
   end
 
@@ -656,6 +669,118 @@ describe('rift.lsp', function()
 
     assert.same({}, calls.stop)
     vim.api.nvim_buf_delete(buf, { force = true })
+  end)
+
+  it('stops a host client that is still starting and on no buffer yet', function()
+    -- The startup race. Neovim was opened on a Python file, the user's config
+    -- started `ty server` on its `FileType`, and rift connected before
+    -- `initialize` returned. That client is on no buffer yet, so a
+    -- buffer-scoped query never saw it and the `FileType` rift fires reused it.
+    place_binary()
+    stub_system()
+    stub_lsp({ fake_client(7, { 'ty', 'server' }, { initialized = false }) })
+
+    lsp.attach(cfg(), APP, ROOT, 'ty')
+
+    assert.same({ 7 }, calls.stop)
+  end)
+
+  it("says so when the client it replaces was not rift's", function()
+    place_binary()
+    stub_system()
+    stub_lsp({ fake_client(7, { 'ty', 'server' }) })
+
+    lsp.attach(cfg(), APP, ROOT, 'ty')
+
+    local said = vim.tbl_filter(function(n)
+      return n.msg:find("not running in rift's container (cmd: ty server)", 1, true) ~= nil
+    end, notifications)
+    assert.equals(1, #said)
+  end)
+
+  it('keeps quiet about a stale client of its own', function()
+    place_binary()
+    stub_system()
+    stub_lsp({ fake_client(7, { 'docker', 'run', 'stale' }) })
+
+    lsp.attach(cfg(), APP, ROOT, 'ty')
+
+    assert.same({ 7 }, calls.stop)
+    assert.same({}, notifications)
+  end)
+
+  it('does not stop a client that is already stopping', function()
+    -- A second stop sends a second `shutdown`, which the server answers with
+    -- "Shutdown already requested" on the user's screen.
+    place_binary()
+    stub_system()
+    stub_lsp({ fake_client(7, { 'ty', 'server' }, { stopped = true }) })
+
+    lsp.attach(cfg(), APP, ROOT, 'ty')
+
+    assert.same({}, calls.stop)
+  end)
+
+  describe('is_running()', function()
+    local RIFT_CMD = { 'docker', 'run', '--rm', '-i', 'rift' }
+
+    before_each(function()
+      lsp.attached =
+        { ty = { cfg = cfg(), root = ROOT, container = 'rift-proj-ty-1', cmd = RIFT_CMD } }
+    end)
+
+    it("counts rift's client", function()
+      stub_lsp({ fake_client(1, RIFT_CMD) })
+      assert.is_true(lsp.is_running('ty'))
+    end)
+
+    it('does not count a host client of the same name', function()
+      -- Counting any client by name is what let `:RiftConnect` skip a server
+      -- whose buffer was being answered by the host `ty`.
+      stub_lsp({ fake_client(1, { 'ty', 'server' }) })
+      assert.is_false(lsp.is_running('ty'))
+    end)
+
+    it('does not count a client on its way out', function()
+      stub_lsp({ fake_client(1, RIFT_CMD, { stopped = true }) })
+      assert.is_false(lsp.is_running('ty'))
+    end)
+  end)
+
+  describe('owns_config()', function()
+    -- Against the real `vim.lsp.config`, under a name no other spec uses: the
+    -- point is how Neovim's own writes behave.
+    local NAME = 'rift_spec_owned'
+    local RIFT_CMD = { 'docker', 'run', '--rm', '-i', 'rift' }
+
+    before_each(function()
+      vim.lsp.config[NAME] = { cmd = RIFT_CMD }
+      lsp.attached = { [NAME] = { cfg = cfg(), root = ROOT, container = 'c', cmd = RIFT_CMD } }
+    end)
+
+    it('holds across a later write that leaves cmd alone', function()
+      vim.lsp.config(NAME, { settings = { x = 1 } })
+      assert.is_true((lsp.owns_config(NAME)))
+    end)
+
+    it('fails after a later assignment, and names what replaced it', function()
+      vim.lsp.config[NAME] = { cmd = { 'ty', 'server' }, settings = {} }
+
+      local owned, registered = lsp.owns_config(NAME)
+
+      assert.is_false(owned)
+      assert.same({ 'ty', 'server' }, registered)
+    end)
+
+    it('fails after a later call that passes a cmd', function()
+      vim.lsp.config(NAME, { cmd = { 'ty', 'server' } })
+      assert.is_false((lsp.owns_config(NAME)))
+    end)
+
+    it('is false for a server rift never attached', function()
+      lsp.attached = {}
+      assert.is_false((lsp.owns_config(NAME)))
+    end)
   end)
 
   describe('file watcher registrations', function()

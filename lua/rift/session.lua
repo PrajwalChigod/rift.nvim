@@ -290,10 +290,29 @@ local function ensure_servers(cfg, app, root)
     end
   end
 
+  -- A running client is not enough to skip a server. Neovim knows clients
+  -- and configs by name alone, so a config written after rift connected
+  -- replaces rift's `cmd` without a word, and the next buffer of that
+  -- filetype starts the host server instead. Attaching again puts rift's
+  -- config back; `lsp.attach` then stops whichever client is not rift's.
   local attached = 0
   for _, server in ipairs(wanted) do
-    if not lsp.is_running(server) and lsp.attach(cfg, app, root, server) then
-      attached = attached + 1
+    local owned, registered = lsp.owns_config(server)
+    if not (lsp.is_running(server) and owned) then
+      if not owned and vim.tbl_contains(lsp.attached_servers(), server) then
+        log.warn(
+          string.format(
+            'rift: `%s` was configured again after rift connected, so Neovim would start `%s` '
+              .. "instead of rift's container; restoring rift's config",
+            server,
+            type(registered) == 'table' and table.concat(vim.tbl_map(tostring, registered), ' ')
+              or tostring(registered)
+          )
+        )
+      end
+      if lsp.attach(cfg, app, root, server) then
+        attached = attached + 1
+      end
     end
   end
 

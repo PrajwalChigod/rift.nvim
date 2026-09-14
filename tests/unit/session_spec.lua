@@ -73,7 +73,12 @@ describe('rift.session', function()
     }, over or {})
   end
 
+  --- Servers whose registered config no longer carries rift's `cmd`, mapped
+  --- to the `cmd` that replaced it. `lsp.attach` puts rift's back.
+  local hijacked
+
   before_each(function()
+    hijacked = {}
     root = scratch()
     cache = scratch()
     docker_calls, attached, detached, notifications = {}, {}, {}, {}
@@ -91,6 +96,7 @@ describe('rift.session', function()
       detach = lsp.detach,
       attached_servers = lsp.attached_servers,
       is_running = lsp.is_running,
+      owns_config = lsp.owns_config,
       remote_setup = remote.setup,
       remote_teardown = remote.teardown,
       envfile = run.envfile,
@@ -122,6 +128,7 @@ describe('rift.session', function()
 
     lsp.attach = function(_, _, _, server)
       attached[#attached + 1] = server
+      hijacked[server] = nil
       return true
     end
     lsp.detach = function(server)
@@ -139,6 +146,12 @@ describe('rift.session', function()
     end
     lsp.is_running = function(server)
       return vim.tbl_contains(lsp.attached_servers(), server) and not stopped[server]
+    end
+    lsp.owns_config = function(server)
+      if hijacked[server] then
+        return false, hijacked[server]
+      end
+      return true, nil
     end
 
     remote.setup = function() end
@@ -172,6 +185,7 @@ describe('rift.session', function()
     lsp.detach = originals.detach
     lsp.attached_servers = originals.attached_servers
     lsp.is_running = originals.is_running
+    lsp.owns_config = originals.owns_config
     remote.setup = originals.remote_setup
     remote.teardown = originals.remote_teardown
     run.envfile = originals.envfile
@@ -253,6 +267,27 @@ describe('rift.session', function()
       assert.same({ 'ty', 'ty' }, attached)
       assert.same({}, detached)
       assert.equals(0, #notified('was restarted'))
+    end)
+
+    it('puts back a server whose config was written over after connect', function()
+      write_config(bound_config())
+      vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
+      assert.is_true(session.connect(root))
+
+      -- rift's client is still up, but the user's config assigned `ty` again
+      -- on a later `FileType`: the next Python buffer would start the host
+      -- server. A running client alone must not make connect skip it.
+      hijacked.ty = { 'ty', 'server' }
+      assert.is_true(session.connect(root))
+
+      assert.same({ 'ty', 'ty' }, attached)
+      assert.same({}, detached)
+      assert.equals(
+        1,
+        #notified(
+          '`ty` was configured again after rift connected, so Neovim would start `ty server`'
+        )
+      )
     end)
 
     it('attaches nothing when no marker file names a language', function()
