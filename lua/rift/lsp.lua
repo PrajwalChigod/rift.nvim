@@ -475,7 +475,13 @@ function M.attach(cfg, app, root, server_name)
   -- `cmd`, and start the host server in the same breath.
   guard.apply(server_name, conf)
   vim.lsp.enable(server_name)
-  M.attached[server_name] = { cfg = cfg, root = root, container = name, cmd = conf.cmd }
+  M.attached[server_name] = {
+    cfg = cfg,
+    root = root,
+    container = name,
+    cmd = conf.cmd,
+    filetypes = conf.filetypes,
+  }
 
   refresh_open_buffers(cfg, server_name, conf)
   log.debug(string.format('rift: enabled %s (%s) for %s', server_name, lang, root))
@@ -575,6 +581,92 @@ function M.owns_config(server_name)
   end)
   local cmd = ok and type(registered) == 'table' and registered.cmd or nil
   return vim.deep_equal(cmd, state.cmd), cmd
+end
+
+---@class rift.lsp.Foreign
+---@field name string
+---@field cmd any as the client was started
+---@field filetypes string[] the filetypes rift serves that it is attached to
+---@field alongside string[] rift's servers for those filetypes
+---@field adapter rift.lsp.Adapter? rift's adapter of that name, when rift has one
+
+--- Clients on this project's buffers that are not rift's, for a filetype
+--- rift runs a server for.
+---
+--- rift takes over a server of the same name (`refresh_open_buffers`), but
+--- never disables one it did not attach. A host `pyright` enabled beside
+--- rift's `ty`, or a `pylsp` rift has no adapter for, keeps answering on the
+--- buffer -- from the host, where the container's dependencies are not.
+---
+--- A client named like a server rift attached is left out: that one is
+--- rift's to replace, and the config checks already report it. So is one
+--- still initializing, which has joined no buffer yet; its `LspAttach` comes
+--- later.
+---@param cfg table
+---@param root string host project path
+---@param filter { bufnr: integer?, client_id: integer? }?
+---@return rift.lsp.Foreign[] sorted by name, one entry per name
+function M.foreign_clients(cfg, root, filter)
+  filter = filter or {}
+
+  -- filetype -> set of rift's servers for it
+  local served = {}
+  for name, entry in pairs(M.attached) do
+    for _, ft in ipairs(entry.filetypes or {}) do
+      served[ft] = served[ft] or {}
+      served[ft][name] = true
+    end
+  end
+  if next(served) == nil then
+    return {}
+  end
+
+  local by_name = {}
+  for _, client in ipairs(vim.lsp.get_clients({ id = filter.client_id, bufnr = filter.bufnr })) do
+    if
+      not client:is_stopped()
+      and not M.attached[client.name]
+      and not M.owns_cmd(cfg, client.config.cmd)
+    then
+      for buf in pairs(client.attached_buffers or {}) do
+        local ft = vim.api.nvim_buf_is_valid(buf) and vim.bo[buf].filetype or nil
+        local file = ft and vim.api.nvim_buf_get_name(buf) or ''
+        if
+          served[ft]
+          and (filter.bufnr == nil or buf == filter.bufnr)
+          and vim.startswith(file, root .. '/')
+        then
+          local entry = by_name[client.name]
+          if not entry then
+            entry = { cmd = client.config.cmd, filetypes = {}, alongside = {} }
+            by_name[client.name] = entry
+          end
+          entry.filetypes[ft] = true
+          for server in pairs(served[ft]) do
+            entry.alongside[server] = true
+          end
+        end
+      end
+    end
+  end
+
+  local found = {}
+  for name, entry in pairs(by_name) do
+    local filetypes, alongside = vim.tbl_keys(entry.filetypes), vim.tbl_keys(entry.alongside)
+    table.sort(filetypes)
+    table.sort(alongside)
+    found[#found + 1] = {
+      name = name,
+      cmd = entry.cmd,
+      filetypes = filetypes,
+      alongside = alongside,
+      adapter = (adapters.get(name)),
+    }
+  end
+  table.sort(found, function(a, b)
+    return a.name < b.name
+  end)
+  return found
 end
 
 --- Every server rift has attached this session.

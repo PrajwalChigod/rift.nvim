@@ -203,6 +203,7 @@ end
 local function is_primary(adapter)
   return adapter.role ~= 'auxiliary'
 end
+M.is_primary = is_primary
 
 --- Tie-break between primaries; lower wins. The numbers are the priority
 --- column in `dev-docs/LSP_SUPPORT.md`, so the two stay in step.

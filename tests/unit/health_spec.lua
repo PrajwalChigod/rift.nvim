@@ -398,6 +398,7 @@ describe('rift.lsp.health', function()
       config_root = config.root,
       attached = lsp.attached,
       requires = adapters_ty.requires,
+      foreign_clients = lsp.foreign_clients,
     }
 
     stub_health()
@@ -434,6 +435,7 @@ describe('rift.lsp.health', function()
     config.root = originals.config_root
     lsp.attached = originals.attached
     adapters_ty.requires = originals.requires
+    lsp.foreign_clients = originals.foreign_clients
   end)
 
   describe('lsp.owns_cmd()', function()
@@ -591,6 +593,44 @@ describe('rift.lsp.health', function()
 
       assert.equals(1, #matching('tooling container rift%-proj%-ty%-1 is running'))
       assert.same({}, lines('error'))
+    end)
+
+    it('warns about a host type checker on the project, and only lists the rest', function()
+      install_artifact()
+      lsp.attached = { ty = { container = 'rift-proj-ty-1', cfg = {}, root = root } }
+      docker_responses.ps = { 'c0ffee01\t' .. vim.fn.getpid() .. '\trift-proj-ty-1', 0 }
+
+      local asked_root
+      lsp.foreign_clients = function(_, r)
+        asked_root = r
+        local function host(name, cmd)
+          return {
+            name = name,
+            cmd = cmd,
+            filetypes = { 'python' },
+            alongside = { 'ty' },
+            adapter = (adapters.get(name)),
+          }
+        end
+        return {
+          host('pylsp', { 'pylsp' }),
+          host('pyright', { 'pyright-langserver', '--stdio' }),
+          host('ruff', { 'ruff', 'server' }),
+        }
+      end
+
+      lsp_health.check()
+
+      assert.equals(root, asked_root)
+
+      local pyright =
+        matching("^pyright: attached to python buffers from the host, beside rift's ty")
+      assert.equals(1, #pyright)
+      assert.equals('warn', pyright[1].level)
+      assert.is_true(vim.tbl_contains(pyright[1].advice, 'cmd: pyright-langserver --stdio'))
+
+      assert.equals('info', matching('^pylsp: attached')[1].level)
+      assert.equals('info', matching('^ruff: attached')[1].level)
     end)
 
     it('names the primary that answers for the language', function()

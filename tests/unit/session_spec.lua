@@ -41,6 +41,8 @@ describe('rift.session', function()
   --- them: the user stopped it by hand, or it crashed.
   local stopped
   local resolved_app, resolve_err
+  --- What `lsp.foreign_clients` returns, and every filter it was asked with.
+  local foreign, foreign_filters
 
   --- Canned `docker ps` output for the reaper and for `disconnect`, keyed by
   --- the subcommand under test. Anything not listed exits 0 with no output.
@@ -83,8 +85,10 @@ describe('rift.session', function()
     enabled = {}
     ps_output = ''
     resolved_app, resolve_err = app_table(), nil
+    foreign, foreign_filters = {}, {}
 
     originals = {
+      foreign_clients = lsp.foreign_clients,
       docker_run = docker.run,
       resolve = container.resolve,
       inspect = container.inspect,
@@ -150,6 +154,10 @@ describe('rift.session', function()
       end
       return true, nil
     end
+    lsp.foreign_clients = function(_, _, filter)
+      foreign_filters[#foreign_filters + 1] = filter
+      return foreign
+    end
 
     remote.setup = function() end
     remote.teardown = function() end
@@ -183,6 +191,7 @@ describe('rift.session', function()
     lsp.attached_servers = originals.attached_servers
     lsp.is_running = originals.is_running
     lsp.owns_config = originals.owns_config
+    lsp.foreign_clients = originals.foreign_clients
     remote.setup = originals.remote_setup
     remote.teardown = originals.remote_teardown
     run.envfile = originals.envfile
@@ -454,6 +463,84 @@ describe('rift.session', function()
 
       assert.same(mtime_before, vim.fn.readfile(config.path(root)))
       assert.equals(before, vim.fn.getftime(config.path(root)))
+    end)
+  end)
+
+  describe('servers rift did not attach', function()
+    local adapters = require('rift.adapters.lsp')
+
+    --- A host client on the project's python buffers, as
+    --- `lsp.foreign_clients` reports it.
+    local function host(name)
+      return {
+        name = name,
+        cmd = { name .. '-langserver', '--stdio' },
+        filetypes = { 'python' },
+        alongside = { 'ty' },
+        adapter = (adapters.get(name)),
+      }
+    end
+
+    local function attach_event(buf, client_id)
+      vim.api.nvim_exec_autocmds('LspAttach', { buffer = buf, data = { client_id = client_id } })
+    end
+
+    local buf
+
+    before_each(function()
+      write_config(bound_config())
+      vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
+      buf = vim.api.nvim_create_buf(false, true)
+    end)
+
+    after_each(function()
+      vim.api.nvim_buf_delete(buf, { force = true })
+    end)
+
+    it("warns once about a host type checker beside rift's server, and says what to do", function()
+      foreign = { host('pyright') }
+
+      assert.is_true(session.connect(root))
+      assert.is_true(session.connect(root))
+
+      local warnings = notified('pyright is also attached to python buffers')
+      assert.equals(1, #warnings)
+      assert.equals(vim.log.levels.WARN, warnings[1].level)
+      assert.is_truthy(warnings[1].msg:find('pyright-langserver --stdio', 1, true))
+      assert.is_truthy(warnings[1].msg:find("beside rift's ty", 1, true))
+      assert.is_truthy(warnings[1].msg:find('adapters.lsp.servers.python', 1, true))
+    end)
+
+    it('says nothing about a linter, or a server rift has no adapter for', function()
+      foreign = { host('ruff'), host('pylsp') }
+
+      assert.is_true(session.connect(root))
+
+      assert.same({}, notified('is also attached'))
+    end)
+
+    it('warns about one that attaches after connect, checking only that client', function()
+      assert.is_true(session.connect(root))
+      assert.same({}, notified('is also attached'))
+
+      foreign = { host('basedpyright') }
+      attach_event(buf, 42)
+
+      assert.equals(1, #notified('basedpyright is also attached'))
+      assert.same({ bufnr = buf, client_id = 42 }, foreign_filters[#foreign_filters])
+    end)
+
+    it('stops watching once disconnected, and warns again in the next session', function()
+      foreign = { host('pyright') }
+      assert.is_true(session.connect(root))
+      session.disconnect(root)
+
+      local asked = #foreign_filters
+      attach_event(buf, 42)
+      assert.equals(asked, #foreign_filters)
+
+      assert.is_true(session.connect(root))
+      assert.equals(2, #notified('pyright is also attached'))
     end)
   end)
 

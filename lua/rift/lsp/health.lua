@@ -227,6 +227,49 @@ local function report_guard()
   end
 end
 
+--- Report servers on this project's buffers that rift did not start.
+---
+--- A type checker rift has an adapter for is a warning: it resolves imports
+--- on the host and disagrees with rift's server about every one of them. A
+--- linter, or a server rift does not know, is only listed -- rift cannot say
+--- whether it needs the container's dependencies.
+---@param cfg table
+---@param root string
+local function report_foreign(cfg, root)
+  for _, f in ipairs(lsp.foreign_clients(cfg, root)) do
+    local msg = string.format(
+      "%s: attached to %s buffers from the host, beside rift's %s",
+      f.name,
+      table.concat(f.filetypes, '/'),
+      table.concat(f.alongside, ', ')
+    )
+    local cmd = 'cmd: ' .. docker.describe(f.cmd)
+
+    if f.adapter and adapters.is_primary(f.adapter) then
+      health.warn(msg, {
+        "it resolves imports on the host, where the container's dependencies are not",
+        'stop enabling it in this project; see :h rift-faq',
+        string.format(
+          'or add it to adapters.lsp.servers.%s in .rift.json to run it in the container',
+          (f.adapter.languages or {})[1] or '<language>'
+        ),
+        cmd,
+      })
+    elseif f.adapter then
+      health.info(msg, {
+        'it lints or formats rather than type-checks, so it needs the dependencies less',
+        cmd,
+      })
+    else
+      health.info(msg, {
+        "rift has no adapter for it, so cannot say whether it needs the container's "
+          .. 'dependencies',
+        cmd,
+      })
+    end
+  end
+end
+
 function M.check()
   health.start('rift.lsp')
 
@@ -329,6 +372,8 @@ function M.check()
         )
       end
     end
+
+    report_foreign(cfg, root)
   end
 
   health.info('server stderr goes to :LspLog')

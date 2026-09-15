@@ -592,6 +592,18 @@ run". Later phases add `rift.dap` and `rift.neotest` beside them.
             still there. "gone" means the server process died: read
             the LSP log (|lsp-log|), then |:RiftConnect|.
 
+    attached from the host, beside rift's
+            Another client is attached to this project's buffers, for a
+            filetype rift runs a server for, and it is not rift's: your
+            config enabled it, and rift never disables a server it did not
+            attach. It runs on the host, where the container's
+            dependencies are not. A type checker rift has an adapter for
+            -- `pyright` beside rift's `ty`, say -- is a warning, and rift
+            also says so once per session when it attaches: stop enabling
+            it in the project (see |rift-faq|), or list it in
+            `adapters.lsp.servers` to run it in the container. A linter,
+            or a server rift has no adapter for, is only listed.
+
 ==============================================================================
 8. FAQ                                                              *rift-faq*
 

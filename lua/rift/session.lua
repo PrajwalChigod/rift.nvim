@@ -214,6 +214,47 @@ local function report_selection(lang, decision)
   )
 end
 
+--- Foreign servers already warned about this session, by name. Cleared by
+--- `disconnect`, like `reported`.
+local reported_foreign = {}
+
+--- The autocmd group that watches for foreign servers while bound.
+local FOREIGN_GROUP = 'rift.foreign'
+
+--- Warn about a type checker running from the host beside rift's servers.
+---
+--- rift never disables a server it did not attach, so a host `pyright`
+--- enabled beside rift's `ty` keeps publishing diagnostics resolved against
+--- the host, where the container's dependencies are not. Only a server rift
+--- has a primary adapter for is warned about: a linter needs the
+--- dependencies far less, and a server rift does not know (Copilot, a spell
+--- checker) may need nothing at all. `:checkhealth rift.lsp` lists those.
+---@param filter { bufnr: integer?, client_id: integer? }?
+local function report_foreign(filter)
+  if not state then
+    return
+  end
+
+  for _, f in ipairs(lsp.foreign_clients(state.cfg, state.root, filter)) do
+    if f.adapter and adapters.is_primary(f.adapter) and not reported_foreign[f.name] then
+      reported_foreign[f.name] = true
+      log.warn(
+        string.format(
+          'rift: %s is also attached to %s buffers in this project, running on the host (%s), '
+            .. "where the container's dependencies are not, beside rift's %s. Stop enabling it "
+            .. 'in this project (see :h rift-faq), or add it to adapters.lsp.servers.%s in '
+            .. '.rift.json to run it in the container.',
+          f.name,
+          table.concat(f.filetypes, '/'),
+          docker.describe(f.cmd),
+          table.concat(f.alongside, ', '),
+          (f.adapter.languages or {})[1] or '<language>'
+        )
+      )
+    end
+  end
+end
+
 --- The servers the enabled languages ask for, deduplicated, in language
 --- order. One adapter can serve two languages (`clangd` is both C and C++),
 --- so a name is attached once however many times it is asked for.
@@ -320,6 +361,15 @@ function M.bind(cfg, app, root)
   retry = new_retry()
 
   remote.setup(cfg, app, root)
+
+  -- A foreign server that starts after connect -- enabled on a later
+  -- `FileType`, say -- is only seen when it attaches.
+  vim.api.nvim_create_autocmd('LspAttach', {
+    group = vim.api.nvim_create_augroup(FOREIGN_GROUP, { clear = true }),
+    callback = function(ev)
+      report_foreign({ bufnr = ev.buf, client_id = ev.data and ev.data.client_id })
+    end,
+  })
 
   local attached = ensure_servers(cfg, app, root)
 
@@ -491,6 +541,10 @@ function M.connect(root, opts)
     M.bind(cfg, app, root)
   end
 
+  -- Clients already on the project's buffers attached before the watch
+  -- above existed.
+  report_foreign()
+
   if stored.id ~= app.id or stored.image ~= app.image or stored.name ~= app.name then
     config.update(root, function(tbl)
       tbl.container = tbl.container or {}
@@ -556,6 +610,8 @@ function M.disconnect(root, opts)
   state = nil
   retry = new_retry()
   reported = {}
+  reported_foreign = {}
+  pcall(vim.api.nvim_del_augroup_by_name, FOREIGN_GROUP)
 
   if opts.forget then
     local written = config.update(root, function(tbl)

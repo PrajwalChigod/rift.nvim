@@ -591,6 +591,15 @@ describe('rift.lsp', function()
     return path
   end
 
+  it('remembers the filetypes it attached for', function()
+    place_binary()
+    stub_system()
+    stub_lsp()
+
+    assert.is_true(lsp.attach(cfg(), APP, ROOT, 'ty'))
+    assert.same({ 'python' }, lsp.attached.ty.filetypes)
+  end)
+
   it('registers and enables the adapter config', function()
     place_binary()
     stub_system()
