@@ -674,17 +674,49 @@ has servers attached it keeps its `cmd` over such writes; your `settings`,
 `on_attach` and capabilities still apply. `:checkhealth rift.lsp` counts
 the writes it overrode.
 
-Two cases that cannot be prevented, only repaired:
+Two cases that rift cannot prevent, only repair:
 
-- Neovim started with a file, when your config enables the server on that
-  file's `FileType`. That happens before rift has loaded, so the host
-  server starts and runs until rift connects and replaces its client.
+- Neovim started with a file, or a session restored at startup, when your
+  config enables the server. The file's `FileType` fires before rift
+  connects, so the host server starts and runs until rift connects and
+  replaces its client: a second or two on a warm cache, longer while rift
+  is still downloading or building the server.
 - A server started with `vim.lsp.start()` directly. |:RiftConnect|
   replaces it.
 
 Defining servers in `lsp/<server>.lua` files on your |'runtimepath'|
-removes the write ordering altogether: Neovim reads those only when it
-resolves a config, and they rank below rift's write.
+removes the write ordering: Neovim reads those only when it resolves a
+config, and they rank below rift's write. It does not remove the first case
+above, because enabling a server, not writing its config, is what starts it.
+
+For most servers that first case is a moment of wrong diagnostics. For two
+it is more, because the host server works on your project from the host:
+
+- `rust_analyzer` loads the workspace with the host's `cargo`, which runs
+  build scripts and proc-macros -- your project's code, on the host -- and
+  writes into the project's `target/`.
+- `clangd` starts a background index in the project's `.cache/clangd`,
+  against the host's headers.
+
+rift's own servers do neither (see |rift-rust| and |rift-c|). To keep the
+host servers from starting at all in a bound project, do one of these:
+
+- Don't enable them there. rift enables the servers it attaches, so they
+  still run, in the container: >lua
+
+    if not vim.fs.root(0, '.rift.json') then
+      vim.lsp.enable({ 'rust_analyzer', 'clangd' })
+    end
+<
+  The check works at startup, where it looks from the file Neovim was
+  started with (or the current directory, without one), and in a
+  `FileType` callback, where it looks from that buffer's file. The cost is
+  the fallback: when rift cannot connect (daemon stopped, container
+  removed) that project gets no server instead of the host's. And for a
+  language with more than one server, rift picks from the ones you enabled,
+  so name yours in `adapters.lsp.servers` (|rift-rift.json|) instead.
+- Don't install a host binary for them. Neovim refuses to start a server
+  whose `cmd` is not executable, so only rift's copy in the container runs.
 
 ==============================================================================
  vim:tw=78:ts=8:noet:ft=help:norl:
