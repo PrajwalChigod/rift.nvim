@@ -612,12 +612,17 @@ Read the LSP log first (|lsp-log|, at `stdpath('state')/lsp.log`): rift
 sends the server's stderr there rather than discarding it. rift's own
 messages go to `stdpath('log')/rift.log`.
 
-Servers built on `vscode-languageserver` (pyright, vtsls,
-typescript-language-server) watch the client process id and exit when they
-cannot see it -- and the host pid is not in the container's pid
-namespace. Their adapters null `processId` out; `:checkhealth rift.lsp`
-verifies it. If you configured such a server yourself, that is the first
-thing to check.
+Some servers watch the client's process id and exit when they cannot see
+it -- and the host pid is not in the container's pid namespace. Of the
+servers rift runs, four do: `pyright`, `basedpyright`, `vtsls` and `tsc`.
+Their adapters null `processId` out; `:checkhealth rift.lsp` verifies it.
+If you configured such a server yourself, that is the first thing to
+check.
+
+Which servers do this was measured against each real binary, not inferred
+from what they are built with. Every `vscode-languageserver` server has the
+watchdog, but so does `tsc`, a Go binary, which exits about five seconds
+after attaching without the fix.
 
 I see `rift-...` containers after a crash.~
 
