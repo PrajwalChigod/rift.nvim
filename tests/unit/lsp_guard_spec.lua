@@ -215,6 +215,182 @@ describe('rift.lsp.guard', function()
     assert.same({ user = true }, clients[1].config.settings)
   end)
 
+  describe('hold', function()
+    local function fake_cmd(started, label)
+      return function()
+        started[#started + 1] = label
+        return {
+          request = function()
+            return true, 1
+          end,
+          notify = function()
+            return true
+          end,
+          is_closing = function()
+            return false
+          end,
+          terminate = function() end,
+        }
+      end
+    end
+
+    local function file_buffer(ft)
+      local buf = vim.api.nvim_create_buf(true, false)
+      vim.api.nvim_buf_set_name(buf, vim.fn.tempname() .. '.hold')
+      vim.bo[buf].filetype = ft
+      return buf
+    end
+
+    it('starts nothing while held, and the release starts what the config enables', function()
+      -- The startup shape: rift holds from setup(), then the file Neovim was
+      -- started with fires FileType, and the user's callback registers and
+      -- enables the server.
+      local name = fresh_name()
+      local ft = 'rift_hold_spec_ft'
+      local started = {}
+      local group = vim.api.nvim_create_augroup('rift_hold_spec', { clear = true })
+      vim.api.nvim_create_autocmd('FileType', {
+        group = group,
+        pattern = ft,
+        callback = function()
+          vim.lsp.config[name] = { cmd = fake_cmd(started, 'host'), filetypes = { ft } }
+          vim.lsp.enable(name)
+        end,
+      })
+
+      assert.same({ name }, guard.hold({ name }))
+      local buf = file_buffer(ft)
+      local while_held = #vim.lsp.get_clients({ name = name, _uninitialized = true })
+
+      assert.same({ name }, guard.release_all())
+      vim.wait(500, function()
+        return #started > 0
+      end, 10)
+
+      vim.lsp.enable(name, false)
+      vim.api.nvim_del_augroup_by_id(group)
+      vim.api.nvim_buf_delete(buf, { force = true })
+
+      assert.equals(0, while_held)
+      assert.same({ 'host' }, started)
+    end)
+
+    it('releases to exactly the config the user had', function()
+      local name = fresh_name()
+      vim.lsp.config[name] = { cmd = HOST_CMD, root_dir = '/theirs', settings = { a = 1 } }
+      local before = vim.deepcopy(vim.lsp.config[name])
+
+      guard.hold({ name })
+      assert.equals('function', type(vim.lsp.config[name].root_dir))
+      guard.release(name)
+
+      assert.same(before, vim.lsp.config[name])
+    end)
+
+    it('releases a server nobody configured back to nothing', function()
+      local name = fresh_name()
+      assert.is_nil(vim.lsp.config[name])
+
+      guard.hold({ name })
+      assert.is_not_nil(vim.lsp.config[name])
+      guard.release(name)
+
+      assert.is_nil(vim.lsp.config[name])
+      assert.is_nil(rawget(vim.lsp.config, '_configs')[name])
+    end)
+
+    it('keeps holding over a write during the hold, and releases to that write', function()
+      local name = fresh_name()
+      guard.hold({ name })
+
+      vim.lsp.config[name] = { cmd = HOST_CMD, settings = { a = 1 } }
+      assert.equals('function', type(vim.lsp.config[name].root_dir))
+      assert.same(HOST_CMD, vim.lsp.config[name].cmd)
+
+      guard.release(name)
+      local released = vim.lsp.config[name]
+      assert.same(HOST_CMD, released.cmd)
+      assert.same({ a = 1 }, released.settings)
+      assert.is_nil(released.root_dir)
+    end)
+
+    it('never carries the hold into the release through a merging write', function()
+      -- The call form merges into the entry as it stands, and during a hold
+      -- that entry carries the held root_dir.
+      local name = fresh_name()
+      vim.lsp.config[name] = { cmd = HOST_CMD, root_dir = '/theirs' }
+      guard.hold({ name })
+      vim.lsp.config(name, { settings = { b = 2 } })
+      guard.release(name)
+
+      assert.equals('/theirs', vim.lsp.config[name].root_dir)
+      assert.same({ b = 2 }, vim.lsp.config[name].settings)
+
+      local other = fresh_name()
+      guard.hold({ other })
+      vim.lsp.config(other, { cmd = HOST_CMD })
+      guard.release(other)
+
+      assert.is_nil(vim.lsp.config[other].root_dir)
+    end)
+
+    it("gives way to rift's own config, even one that sets no root_dir", function()
+      local name = fresh_name()
+      vim.lsp.config[name] = { cmd = HOST_CMD, settings = { user = true } }
+      guard.hold({ name })
+
+      guard.apply(name, { cmd = RIFT_CMD })
+
+      local resolved = vim.lsp.config[name]
+      assert.same(RIFT_CMD, resolved.cmd)
+      assert.same({ user = true }, resolved.settings)
+      assert.is_nil(resolved.root_dir)
+      assert.is_false(guard.holding(name))
+      assert.is_true(guard.guards(name))
+    end)
+
+    it('remembers a server that was already running when the hold began', function()
+      local name = fresh_name()
+      local ft = 'rift_hold_spec_late_ft'
+      vim.lsp.config[name] = { cmd = fake_cmd({}, 'host'), filetypes = { ft } }
+      vim.lsp.enable(name)
+      local buf = file_buffer(ft)
+
+      guard.hold({ name })
+      local late = guard.late()
+
+      vim.lsp.enable(name, false)
+      vim.api.nvim_buf_delete(buf, { force = true })
+
+      assert.same({ name }, late)
+    end)
+
+    it('uninstalls once the last hold is released', function()
+      local mt = getmetatable(vim.lsp.config)
+      local a, b = fresh_name(), fresh_name()
+      guard.hold({ a, b })
+
+      guard.release(a)
+      assert.are_not.equal(neovims, mt.__newindex)
+
+      guard.release(b)
+      assert.equals(neovims, mt.__newindex)
+      assert.same({}, guard.holding())
+    end)
+
+    it('holds nothing when vim.lsp.config is not shaped as expected', function()
+      local name = fresh_name()
+      local real = vim.lsp.config
+      vim.lsp.config = setmetatable({}, { __call = function() end })
+
+      local held = guard.hold({ name })
+      vim.lsp.config = real
+
+      assert.same({}, held)
+      assert.is_false(guard.holding(name))
+    end)
+  end)
+
   it('stays in the chain when something wrapped the handler after it', function()
     local mt = getmetatable(vim.lsp.config)
     local name = fresh_name()

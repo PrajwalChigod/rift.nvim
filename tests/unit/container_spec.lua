@@ -149,6 +149,26 @@ describe('rift.container', function()
       assert.equals('myapp-app-1', app.name)
     end)
 
+    it('says Docker is not running, rather than that the container is missing', function()
+      local restore = stub_docker({
+        {
+          match = is_inspect,
+          code = 1,
+          stderr = 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock. '
+            .. 'Is the docker daemon running?',
+        },
+      })
+      local bound = vim.tbl_extend('force', cfg, { container = { name = 'myapp-app-1' } })
+
+      local app, err = container.discover(bound, scratch_dir())
+      restore()
+
+      assert.is_nil(app)
+      assert.equals('docker', err.kind)
+      assert.is_truthy(err.message:find("Docker isn't running", 1, true))
+      assert.is_nil(err.message:find('not found', 1, true))
+    end)
+
     it('binds by name directly, skipping compose entirely', function()
       local explicit_cfg =
         vim.tbl_deep_extend('force', cfg, { container = { name = 'myapp-app-1' } })
@@ -403,6 +423,24 @@ describe('rift.container', function()
 
       assert.is_nil(app)
       assert.equals('none', err.kind)
+    end)
+
+    it('says Docker is not running when docker ps cannot reach the daemon', function()
+      local restore = stub_docker({
+        {
+          match = is_ps,
+          code = 1,
+          stderr = 'failed to connect to the docker API at unix:///tmp/x.sock; '
+            .. 'check if the path is correct and if the daemon is running',
+        },
+      })
+
+      local app, err = container.discover(cfg, scratch_dir())
+      restore()
+
+      assert.is_nil(app)
+      assert.equals('docker', err.kind)
+      assert.is_truthy(err.message:find("Docker isn't running", 1, true))
     end)
 
     it('returns kind = "none" when no containers are running at all', function()

@@ -147,6 +147,57 @@ describe('rift.docker', function()
     end)
   end)
 
+  describe('unreachable()', function()
+    it('tells an engine binary that cannot run from a daemon that is not running', function()
+      -- Real wording, one per engine and version.
+      assert.equals(
+        'cli',
+        docker.unreachable(
+          "vim/_core/system:324: ENOENT: no such file or directory (cmd): '/nonexistent/docker'"
+        )
+      )
+      for _, daemon in ipairs({
+        'Cannot connect to the Docker daemon at unix:///var/run/docker.sock. '
+          .. 'Is the docker daemon running?',
+        'failed to connect to the docker API at unix:///tmp/x.sock; check if the path is correct '
+          .. 'and if the daemon is running: dial unix /tmp/x.sock: '
+          .. 'connect: no such file or directory',
+        'error during connect: Get "http://127.0.0.1:2375/v1.47/containers/json": '
+          .. 'dial tcp 127.0.0.1:2375: connect: connection refused',
+        'Cannot connect to Podman. Please verify your connection to the Linux system',
+      }) do
+        assert.equals('daemon', docker.unreachable(daemon), daemon)
+      end
+    end)
+
+    it('leaves the command its own error when the daemon answered', function()
+      assert.is_nil(docker.unreachable('error: no such object: rift-q-does-not-exist'))
+      assert.is_nil(docker.unreachable('Error response from daemon: No such container: myapp'))
+      assert.is_nil(docker.unreachable(nil))
+    end)
+
+    it('names the fix for each, and nothing for the command own error', function()
+      local cfg = { docker = { bin = 'podman', args = {} } }
+
+      local cli = docker.unreachable_message(
+        cfg,
+        "vim/_core/system:324: ENOENT: no such file or directory (cmd): 'podman'"
+      )
+      assert.is_truthy(cli:find('`podman` could not be run (ENOENT:', 1, true))
+      assert.is_truthy(cli:find('docker.bin', 1, true))
+
+      local daemon = docker.unreachable_message(
+        cfg,
+        'Cannot connect to the Docker daemon at unix:///var/run/docker.sock.\nmore detail'
+      )
+      assert.is_truthy(daemon:find("Docker isn't running", 1, true))
+      assert.is_nil(daemon:find('more detail', 1, true))
+      assert.is_truthy(daemon:find(':RiftConnect', 1, true))
+
+      assert.is_nil(docker.unreachable_message(cfg, 'error: no such object: x'))
+    end)
+  end)
+
   it('describe() renders an argv as one line and anything else as a string', function()
     assert.equals('docker run --rm', docker.describe({ 'docker', 'run', '--rm' }))
     assert.equals('nil', docker.describe(nil))

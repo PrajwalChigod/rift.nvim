@@ -6,9 +6,20 @@ vim.g.loaded_rift = true
 -- Commands are registered eagerly and require nothing: the module tree loads
 -- on first use, so a Neovim that never touches a bound project pays for
 -- three command definitions and no docker call.
+--
+-- Each runs in the background, one at a time (`session.enqueue`): the editor
+-- stays usable while rift talks to docker, and the project is read when the
+-- command is typed, not when its turn comes.
+
+local WAITING = 'rift: waiting for the current connect to finish'
 
 vim.api.nvim_create_user_command('RiftInit', function(opts)
-  require('rift.session').init(opts.args ~= '' and opts.args or nil)
+  local session = require('rift.session')
+  local name = opts.args ~= '' and opts.args or nil
+  local root = require('rift.config').root()
+  session.enqueue(nil, function()
+    session.init(name, root)
+  end, { waiting = WAITING })
 end, {
   nargs = '?',
   complete = function(arg_lead)
@@ -18,13 +29,20 @@ end, {
 })
 
 vim.api.nvim_create_user_command('RiftConnect', function()
-  require('rift.session').connect()
+  local session = require('rift.session')
+  local root = require('rift.config').root()
+  session.enqueue('connect:' .. root, function()
+    session.connect(root)
+  end, { waiting = WAITING })
 end, {
   desc = 'rift: connect to the bound container, restarting stale servers',
 })
 
 vim.api.nvim_create_user_command('RiftDisconnect', function(opts)
-  require('rift.session').disconnect(nil, { forget = opts.bang })
+  local session = require('rift.session')
+  session.enqueue(nil, function()
+    session.disconnect(nil, { forget = opts.bang })
+  end, { waiting = WAITING })
 end, {
   bang = true,
   desc = 'rift: stop rift servers (with ! also drop the binding)',

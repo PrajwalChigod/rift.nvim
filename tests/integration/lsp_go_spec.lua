@@ -106,6 +106,10 @@ local function capturing_errors(fn)
   end
 
   local ok, err = pcall(fn)
+  -- Commands run in the background: the errors arrive once rift is done.
+  vim.wait(600000, function()
+    return not require('rift.session').busy()
+  end, 50)
   log.error = original
   if not ok then
     error(err, 0)

@@ -6,6 +6,7 @@
 --- `root_dir`, `filetypes` and `settings`; the user's `on_attach`, keymaps
 --- and capabilities keep working because `vim.lsp.config` merges.
 local adapters = require('rift.adapters.lsp')
+local async = require('rift.async')
 local container = require('rift.container')
 local docker = require('rift.docker')
 local guard = require('rift.lsp.guard')
@@ -505,7 +506,7 @@ function M.detach(server_name)
     client:stop()
   end
 
-  vim.wait(5000, function()
+  async.wait(5000, function()
     return #vim.lsp.get_clients({ name = server_name }) == 0
   end, 50)
 
@@ -515,7 +516,7 @@ function M.detach(server_name)
 
   -- M0 measured 130 ms from stdin close to container exit; poll rather than
   -- assume, but do not wait long.
-  local gone = vim.wait(2000, function()
+  local gone = async.wait(2000, function()
     return not container_exists(state.cfg, state.container)
   end, 250)
 

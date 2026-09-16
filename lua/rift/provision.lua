@@ -10,6 +10,7 @@
 ---   bin/<os>-<arch>/<name>              -> versions/<name>/<tag>/…/<name>
 ---   bin/<os>-<arch>/versions/<name>/<tag>/
 --- plus `downloads/` (transient) and `state/<server>/` beside `bin/`.
+local async = require('rift.async')
 local log = require('rift.log')
 local run = require('rift.run')
 
@@ -249,13 +250,10 @@ end
 function M.exec(argv, opts)
   opts = opts or {}
   log.debug('rift.provision: ' .. table.concat(argv, ' '))
-  local ok, result = pcall(function()
-    return vim
-      .system(argv, { text = true, timeout = opts.timeout or 120000, cwd = opts.cwd })
-      :wait()
-  end)
-  if not ok then
-    return '', 1, tostring(result)
+  local result, err =
+    async.system(argv, { text = true, timeout = opts.timeout or 120000, cwd = opts.cwd })
+  if not result then
+    return '', 1, tostring(err)
   end
   return result.stdout or '', result.code, result.stderr or ''
 end

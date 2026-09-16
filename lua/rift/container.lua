@@ -179,6 +179,10 @@ end
 local function inspect_and_report(cfg, ref)
   local app, err = M.inspect(cfg, ref)
   if not app then
+    local unreachable = docker.unreachable_message(cfg, err)
+    if unreachable then
+      return nil, { kind = 'docker', message = unreachable }
+    end
     return nil,
       { kind = 'none', message = string.format('rift: container `%s` not found: %s', ref, err) }
   end
@@ -277,7 +281,7 @@ local function discover_explicit(cfg, root)
   if c.compose_service then
     local services, err = compose_ps(cfg, root)
     if not services then
-      return nil, { kind = 'docker', message = err }
+      return nil, { kind = 'docker', message = docker.unreachable_message(cfg, err) or err }
     end
 
     local match = find_service(services, c.compose_service)
@@ -310,7 +314,7 @@ end
 local function discover_compose(cfg, root)
   local services, err = compose_ps(cfg, root)
   if not services then
-    return nil, { kind = 'docker', message = err }
+    return nil, { kind = 'docker', message = docker.unreachable_message(cfg, err) or err }
   end
 
   if #services == 0 then
@@ -356,7 +360,11 @@ local function discover_bind_mount(cfg, root)
   local stdout, code, stderr = docker.run(cfg, { 'ps', '--format', '{{.ID}}' })
   if code ~= 0 then
     return nil,
-      { kind = 'docker', message = stderr ~= '' and stderr or ('docker ps exited ' .. code) }
+      {
+        kind = 'docker',
+        message = docker.unreachable_message(cfg, stderr)
+          or (stderr ~= '' and stderr or ('docker ps exited ' .. code)),
+      }
   end
 
   local ids = {}

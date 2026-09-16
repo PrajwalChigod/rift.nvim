@@ -227,6 +227,29 @@ local function report_guard()
   end
 end
 
+--- Say what the startup hold is doing, and whether rift was set up too late
+--- for it to matter.
+local function report_hold()
+  local held = guard.holding()
+  ---@cast held string[]
+  if #held > 0 then
+    health.info('holding ' .. table.concat(held, ', ') .. ' until rift connects')
+  end
+
+  local late = guard.late()
+  if #late > 0 then
+    health.warn(
+      string.format('%s already running when rift was set up', table.concat(late, ', ')),
+      {
+        'rift holds servers back from setup() until it connects; these started before that, '
+          .. 'from the host',
+        'set rift up at startup: with lazy.nvim, `lazy = false`, or '
+          .. "`event = { 'BufReadPre', 'BufNewFile', 'VeryLazy' }`",
+      }
+    )
+  end
+end
+
 --- Report servers on this project's buffers that rift did not start.
 ---
 --- A type checker rift has an adapter for is a warning: it resolves imports
@@ -331,6 +354,11 @@ function M.check()
   end
 
   report_guard()
+  report_hold()
+
+  if session.busy() then
+    health.info('rift is connecting in the background; run this again once it has finished')
+  end
 
   -- Clients this Neovim attached, against what the daemon actually has: a
   -- tooling container that is gone means the server died and nothing has

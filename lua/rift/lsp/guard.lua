@@ -1,5 +1,6 @@
 --- Keep rift's config for a server when something writes to it after rift
---- connected.
+--- connected -- and, before rift has connected, keep the servers it may run
+--- from starting at all.
 ---
 --- Neovim resolves the last explicit `vim.lsp.config` write over the ones
 --- before it, and both write forms -- `vim.lsp.config[name] = {...}` and
@@ -11,8 +12,8 @@
 --- rift's fields back at the moment of the write, before anything can
 --- resolve or start the server.
 ---
---- Scoped to the servers rift has attached, for as long as they stay
---- attached; every other write goes straight through. This reaches into
+--- Scoped to the servers rift has attached or is holding, for as long as it
+--- does; every other write goes straight through. This reaches into
 --- Neovim's internals, so it installs only when they look the way it expects
 --- and otherwise does nothing: `:RiftConnect` still repairs what it could not
 --- prevent, and `:checkhealth rift.lsp` says the guard is missing.
@@ -28,6 +29,14 @@ local overlays = {}
 --- name → how many later writes carried a `cmd` other than rift's.
 local overridden = {}
 
+--- name → `{ snapshot = table? }` while held: the raw entry the user's own
+--- writes left, to give back on release. `nil` when there was none.
+local holds = {}
+
+--- name → true for a held server that already had a client when the hold
+--- began: rift was set up too late to keep it from starting.
+local late = {}
+
 --- The metatable whose `__newindex` rift wrapped, and the handler it
 --- replaced. Both nil while not installed.
 ---@type table?
@@ -38,8 +47,23 @@ local original
 --- Set while rift writes its own config, which re-enters the wrapper.
 local applying = false
 
+--- The `root_dir` a held server carries. It never calls `on_dir`, which is
+--- how `:h vim.lsp.enable` says to decide activation dynamically: Neovim's
+--- enable callback waits for it, starts nothing and logs nothing.
+local function hold_root(_, _) end
+
+--- The raw entries Neovim resolves explicit writes from, or nil when its
+--- internals are not shaped as expected. Only a hold needs them: merging
+--- cannot unset a key, so giving the user's config back means assigning the
+--- entry they wrote, and nothing else holds it.
+---@return table?
+local function configs()
+  local raw = rawget(vim.lsp.config, '_configs')
+  return type(raw) == 'table' and raw or nil
+end
+
 --- Write `overlay` for `name` through the public call form, so Neovim merges
---- it and invalidates its own caches. rift never touches `_configs`.
+--- it and invalidates its own caches.
 ---@param name string
 ---@param overlay table
 ---@return boolean ok
@@ -47,6 +71,47 @@ local applying = false
 local function write(name, overlay)
   applying = true
   local ok, err = pcall(vim.lsp.config, name, overlay)
+  applying = false
+  return ok, err
+end
+
+--- What the user's own writes left for `name`, without the hold.
+---
+--- A call-form write during a hold merges into an entry that already carries
+--- `hold_root`, so the function comes along unless the write brought a
+--- `root_dir` of its own. The hold is not the user's; what they had before
+--- it is.
+---@param name string
+---@param previous table? the snapshot this one replaces
+---@return table?
+local function capture(name, previous)
+  local raw = (configs() or {})[name]
+  if raw == nil then
+    return nil
+  end
+  local snapshot = vim.deepcopy(raw)
+  if rawequal(snapshot.root_dir, hold_root) then
+    snapshot.root_dir = previous and previous.root_dir
+  end
+  return snapshot
+end
+
+--- Give `name` back exactly the raw entry it had: assigned, not merged, so
+--- the hold's `root_dir` goes with it. An entry that did not exist is
+--- removed again once the assignment has invalidated Neovim's cache, so a
+--- server nobody configured resolves to nothing, as it did.
+---@param name string
+---@param snapshot table?
+---@return boolean ok
+---@return any err
+local function restore(name, snapshot)
+  applying = true
+  local ok, err = pcall(function()
+    vim.lsp.config[name] = snapshot or {}
+    if snapshot == nil then
+      configs()[name] = nil
+    end
+  end)
   applying = false
   return ok, err
 end
@@ -60,8 +125,30 @@ local function wrapper(self, name, cfg)
   ---@diagnostic disable-next-line: need-check-nil
   original(self, name, cfg)
 
+  if applying then
+    return
+  end
+
+  local hold = holds[name]
+  if hold then
+    -- The user's config, as it now stands, is what the release gives back;
+    -- until then the hold goes straight back on.
+    hold.snapshot = capture(name, hold.snapshot)
+    local ok, err = write(name, { root_dir = hold_root })
+    if not ok then
+      log.warn(
+        string.format(
+          'rift: could not keep holding `%s` after a vim.lsp.config write: %s',
+          name,
+          tostring(err)
+        )
+      )
+    end
+    return
+  end
+
   local overlay = overlays[name]
-  if applying or not overlay then
+  if not overlay then
     return
   end
 
@@ -126,14 +213,32 @@ local function uninstall()
   end
 end
 
+--- Uninstall once there is nothing left to guard or hold.
+local function uninstall_if_idle()
+  if next(overlays) == nil and next(holds) == nil then
+    uninstall()
+  end
+end
+
 --- Register rift's config for `name` and keep it over later writes.
 ---
 --- This *is* rift's write, not a note beside it: a reconnect registers a new
 --- `cmd` for a server that is already guarded, and a wrapper still holding
 --- the old overlay would put the old one straight back.
+---
+--- A held server is given its user config back first, so rift's write lands
+--- on exactly what it would have without the hold -- including for an
+--- adapter that sets no `root_dir`, which would otherwise keep the held one
+--- and never start.
 ---@param name string
 ---@param conf table as `lsp.attach` built it
 function M.apply(name, conf)
+  local hold = holds[name]
+  if hold then
+    holds[name] = nil
+    restore(name, hold.snapshot)
+  end
+
   overlays[name] = vim.deepcopy(conf)
   overridden[name] = overridden[name] or 0
   install()
@@ -145,21 +250,102 @@ function M.apply(name, conf)
   end
 end
 
---- Stop guarding `name`. Uninstalls once nothing is guarded.
+--- Stop guarding `name`. Uninstalls once nothing is guarded or held.
 ---@param name string
 function M.clear(name)
   overlays[name] = nil
   overridden[name] = nil
-  if next(overlays) == nil then
-    uninstall()
-  end
+  uninstall_if_idle()
 end
 
---- Stop guarding everything.
+--- Hold `names` until rift decides whether to run them.
+---
+--- Each keeps the user's config, with a `root_dir` that never resolves:
+--- their config can still enable it, and nothing starts. Holds nothing on a
+--- Neovim whose internals are not what this expects, which leaves startup
+--- as it was without the hold.
+---@param names string[]
+---@return string[] held the names now held
+function M.hold(names)
+  if #names == 0 or not configs() or not install() then
+    return {}
+  end
+
+  local held = {}
+  for _, name in ipairs(names) do
+    if not holds[name] and not overlays[name] then
+      holds[name] = { snapshot = capture(name, nil) }
+      local ok, err = write(name, { root_dir = hold_root })
+      if ok then
+        held[#held + 1] = name
+        for _, client in ipairs(vim.lsp.get_clients({ name = name, _uninitialized = true })) do
+          if not client:is_stopped() then
+            late[name] = true
+          end
+        end
+      else
+        holds[name] = nil
+        log.debug(string.format('rift: could not hold `%s`: %s', name, tostring(err)))
+      end
+    end
+  end
+
+  uninstall_if_idle()
+  return held
+end
+
+--- Give `name` back the user's config. Starts nothing by itself.
+---@param name string
+---@return boolean released whether it was held
+function M.release(name)
+  local hold = holds[name]
+  if not hold then
+    return false
+  end
+
+  holds[name] = nil
+  local ok, err = restore(name, hold.snapshot)
+  if not ok then
+    log.warn(string.format('rift: could not release `%s`: %s', name, tostring(err)))
+  end
+  uninstall_if_idle()
+  return true
+end
+
+--- Release everything still held, and let Neovim start what the user's
+--- config enables for the buffers already open -- through its own enable
+--- callback only, as `vim.lsp.enable` itself does, so no other `FileType`
+--- handler runs again.
+---@return string[] released, sorted
+function M.release_all()
+  local names = vim.tbl_keys(holds)
+  table.sort(names)
+  for _, name in ipairs(names) do
+    M.release(name)
+  end
+
+  if #names > 0 then
+    local ok, autocmds = pcall(vim.api.nvim_get_autocmds, {
+      group = 'nvim.lsp.enable',
+      event = 'FileType',
+    })
+    if ok and #autocmds > 0 then
+      pcall(vim.cmd, 'doautoall <nomodeline> nvim.lsp.enable FileType')
+    end
+  end
+
+  return names
+end
+
+--- Stop guarding and holding everything, starting nothing.
 function M.reset()
+  for name in pairs(holds) do
+    M.release(name)
+  end
   for name in pairs(overlays) do
     M.clear(name)
   end
+  late = {}
 end
 
 --- Whether rift is guarding `name`.
@@ -167,6 +353,26 @@ end
 ---@return boolean
 function M.guards(name)
   return overlays[name] ~= nil
+end
+
+--- Whether `name` is held, or with no name, every held server.
+---@param name string?
+---@return boolean|string[]
+function M.holding(name)
+  if name then
+    return holds[name] ~= nil
+  end
+  local names = vim.tbl_keys(holds)
+  table.sort(names)
+  return names
+end
+
+--- Servers that already had a client when rift began holding them.
+---@return string[] sorted
+function M.late()
+  local names = vim.tbl_keys(late)
+  table.sort(names)
+  return names
 end
 
 --- How many writes since `name` was attached carried a `cmd` that was not

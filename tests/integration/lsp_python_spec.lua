@@ -366,6 +366,9 @@ describe('rift integration (python, ty)', function()
     -- is nothing for rift to re-bind.
     sh('docker', 'restart', CONTAINER)
     vim.cmd('RiftConnect')
+    wait_for('the connect to finish', function()
+      return not require('rift.session').busy()
+    end)
 
     assert.equals(before, config.load(FIXTURE).container.id, 'a restart should not re-bind')
   end)

@@ -1,5 +1,6 @@
 local config = require('rift.config')
 local docker = require('rift.docker')
+local guard = require('rift.lsp.guard')
 local rift = require('rift')
 local session = require('rift.session')
 local H = require('tests.helpers')
@@ -42,19 +43,44 @@ end)
 describe('rift.setup()', function()
   local root
   local originals = {}
-  local docker_calls, connects
+  local docker_calls, connects, notifications
+  --- What `session.manageable_servers` names for the hold.
+  local servers
+
+  local function bound()
+    config.save(root, {
+      version = 1,
+      container = { name = 'myapp-app-1', id = 'aaa111', image = IMAGE },
+    })
+  end
+
+  local function notified(needle)
+    return vim.tbl_filter(function(n)
+      return n.msg:find(needle, 1, true) ~= nil
+    end, notifications)
+  end
 
   before_each(function()
     root = scratch()
-    docker_calls, connects = {}, {}
+    docker_calls, connects, notifications = {}, {}, {}
+    servers = {}
 
     originals = {
       docker_run = docker.run,
       docker_exec = docker.exec,
       config_root = config.root,
       connect = session.connect,
+      manageable_servers = session.manageable_servers,
       options = rift.options,
+      notify = vim.notify,
     }
+
+    session.manageable_servers = function()
+      return servers
+    end
+    vim.notify = function(msg, level)
+      notifications[#notifications + 1] = { msg = msg, level = level }
+    end
 
     docker.run = function(_, args)
       docker_calls[#docker_calls + 1] = args
@@ -78,7 +104,10 @@ describe('rift.setup()', function()
     docker.exec = originals.docker_exec
     config.root = originals.config_root
     session.connect = originals.connect
+    session.manageable_servers = originals.manageable_servers
     rift.options = originals.options
+    vim.notify = originals.notify
+    guard.reset()
     pcall(vim.api.nvim_del_augroup_by_name, 'rift')
     vim.fn.delete(root, 'rf')
   end)
@@ -137,5 +166,90 @@ describe('rift.setup()', function()
     settle()
 
     assert.same({}, connects)
+  end)
+
+  describe('the startup hold', function()
+    local HELD = 'rift_setup_spec_held'
+
+    local function released()
+      return vim.wait(500, function()
+        return not guard.holding(HELD)
+      end, 10)
+    end
+
+    it('holds from setup until connect, then releases what rift did not attach', function()
+      bound()
+      servers = { HELD }
+      local held_at_connect
+      session.connect = function(target)
+        held_at_connect = guard.holding(HELD)
+        connects[#connects + 1] = target
+        return true
+      end
+
+      rift.setup({})
+      assert.is_true(guard.holding(HELD), 'the hold must be in place before VimEnter')
+      settle()
+
+      assert.is_true(held_at_connect)
+      assert.is_true(released())
+    end)
+
+    it('releases when connecting fails outright, and says why', function()
+      bound()
+      servers = { HELD }
+      session.connect = function(target)
+        connects[#connects + 1] = target
+        error('the daemon went away')
+      end
+
+      rift.setup({})
+      settle()
+
+      assert.is_true(released())
+      assert.equals(1, #notified('the daemon went away'))
+    end)
+
+    it('releases after hold_timeout without a connect, and names what it started', function()
+      bound()
+      local quiet = 'rift_setup_spec_not_enabled'
+      servers = { HELD, quiet }
+      -- Only HELD is enabled in this Neovim; the hold covers both.
+      local is_enabled = vim.lsp.is_enabled
+      vim.lsp.is_enabled = function(name)
+        return name == HELD
+      end
+
+      -- VimEnter is never fired, so connect never runs.
+      rift.setup({ hold_timeout = 30 })
+      local held = guard.holding(HELD)
+      local was_released = released()
+      vim.lsp.is_enabled = is_enabled
+
+      assert.is_true(held)
+      assert.is_true(was_released)
+      assert.is_false(guard.holding(quiet))
+      assert.equals(1, #notified('not connected after 0.03s; starting your own ' .. HELD .. ' '))
+      assert.same({}, notified(quiet))
+      assert.same({}, connects)
+    end)
+
+    it('holds until connect however long it takes when hold_timeout is 0', function()
+      bound()
+      servers = { HELD }
+
+      rift.setup({ hold_timeout = 0 })
+      vim.wait(100)
+
+      assert.is_true(guard.holding(HELD))
+    end)
+
+    it('holds nothing in a project that is not bound', function()
+      servers = { HELD }
+
+      rift.setup({})
+
+      assert.is_false(guard.holding(HELD))
+    end)
   end)
 end)

@@ -71,6 +71,13 @@ With lazy.nvim: >lua
 
     { 'PrajwalChigod/rift.nvim', opts = {} }
 <
+Set rift up at startup, as that spec does. From `setup()` until it has
+connected, rift holds back every server it may run for the project, so a
+server your config enables for the file you opened does not start from the
+host first. A spec that loads rift later -- on `VeryLazy`, say -- misses
+that window; give it `event = { 'BufReadPre', 'BufNewFile', 'VeryLazy' }`,
+or `lazy = false`. `:checkhealth rift.lsp` says when it happened.
+
 rift makes no docker call at startup unless the project has a `.rift.json`
 naming a container, so it costs nothing in projects that do not use it.
 
@@ -93,8 +100,22 @@ auto_connect                                               *rift-auto_connect*
         on its own -- an unbound project stays unbound until you run
         |:RiftInit|. Set to `false` to connect only by hand.
 
+hold_timeout                                               *rift-hold_timeout*
+        number, in milliseconds. Default `30000`.
+
+        How long rift holds back the servers it may run while it connects
+        at startup (see |rift-setup|). If it has not connected by then, it
+        releases them and your own servers start as they would without
+        rift; it replaces them when it does connect. `0` holds until
+        connecting finishes, however long that takes. A connect that fails
+        always releases them at once.
+
 ==============================================================================
 4. Commands                                                    *rift-commands*
+
+All three run in the background: Neovim stays usable while rift talks to
+Docker, downloads a server or builds one. A command typed while another is
+still running waits for it to finish, and says so.
 
                                                                    *:RiftInit*
 :RiftInit [container]
@@ -691,23 +712,29 @@ has servers attached it keeps its `cmd` over such writes; your `settings`,
 `on_attach` and capabilities still apply. `:checkhealth rift.lsp` counts
 the writes it overrode.
 
-Two cases that rift cannot prevent, only repair:
+Defining servers in `lsp/<server>.lua` files on your |'runtimepath'|
+removes the write ordering: Neovim reads those only when it resolves a
+config, and they rank below rift's write.
 
-- Neovim started with a file, or a session restored at startup, when your
-  config enables the server. The file's `FileType` fires before rift
-  connects, so the host server starts and runs until rift connects and
-  replaces its client: a second or two on a warm cache, longer while rift
-  is still downloading or building the server.
+Starting Neovim with a file, or restoring a session, fires the file's
+`FileType` before rift has connected, and a config that enables the server
+there would start the host server. rift holds that back: from `setup()`
+until it has connected, every server it may run for the project stays
+enabled but does not start. Once connected, rift's servers attach, and any
+it held but did not attach start as your config says.
+
+Three cases the hold does not cover, which rift can only repair:
+
+- rift was set up after the server started -- a lazy.nvim spec on
+  `VeryLazy`, say (see |rift-setup|). `:checkhealth rift.lsp` names them.
+- rift could not connect (daemon stopped, container removed), or did not
+  within |rift-hold_timeout|. It releases the servers, so you still have
+  them, from the host.
 - A server started with `vim.lsp.start()` directly. |:RiftConnect|
   replaces it.
 
-Defining servers in `lsp/<server>.lua` files on your |'runtimepath'|
-removes the write ordering: Neovim reads those only when it resolves a
-config, and they rank below rift's write. It does not remove the first case
-above, because enabling a server, not writing its config, is what starts it.
-
-For most servers that first case is a moment of wrong diagnostics. For two
-it is more, because the host server works on your project from the host:
+For most servers that is a moment of wrong diagnostics. For two it is more,
+because the host server works on your project from the host:
 
 - `rust_analyzer` loads the workspace with the host's `cargo`, which runs
   build scripts and proc-macros -- your project's code, on the host -- and
@@ -716,7 +743,8 @@ it is more, because the host server works on your project from the host:
   against the host's headers.
 
 rift's own servers do neither (see |rift-rust| and |rift-c|). To keep the
-host servers from starting at all in a bound project, do one of these:
+host servers from starting in a bound project even in those cases, do one
+of these:
 
 - Don't enable them there. rift enables the servers it attaches, so they
   still run, in the container: >lua

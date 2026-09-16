@@ -1,5 +1,6 @@
 --- The one place every `docker` (or `podman`, via `.rift.json`) invocation
 --- goes through. No inspect parsing here — see `container.lua`.
+local async = require('rift.async')
 local log = require('rift.log')
 
 local M = {}
@@ -29,9 +30,10 @@ function M.describe(argv)
   return tostring(argv)
 end
 
---- Run an already-built argv. The single place `vim.system` is called for
---- the container engine, so `run.argv` output (which carries its own
+--- Run an already-built argv. The single place a command is run for the
+--- container engine, so `run.argv` output (which carries its own
 --- `cfg.docker.bin`) goes through the same logging and never throws either.
+--- Inside a rift task it yields to the editor while the command runs.
 ---@param argv string[]
 ---@param opts { timeout: integer?, cwd: string? }?
 ---@return string stdout
@@ -41,17 +43,82 @@ function M.exec(argv, opts)
   opts = opts or {}
   log.debug('rift.docker: ' .. table.concat(argv, ' '))
 
-  local ok, result = pcall(function()
-    return vim.system(argv, { text = true, timeout = opts.timeout or 10000, cwd = opts.cwd }):wait()
-  end)
+  local result, err =
+    async.system(argv, { text = true, timeout = opts.timeout or 10000, cwd = opts.cwd })
 
-  if not ok then
-    local err = tostring(result)
-    log.debug('rift.docker: failed to run: ' .. err)
-    return '', 1, err
+  if not result then
+    log.debug('rift.docker: failed to run: ' .. tostring(err))
+    return '', 1, tostring(err)
   end
 
   return result.stdout or '', result.code, result.stderr or ''
+end
+
+--- How the engine phrases "I could not reach my daemon", lowercased. It
+--- differs across docker versions, podman and remote engines, so each is
+--- listed; one that is missed falls back to the command's own error.
+local DAEMON_PHRASES = {
+  'cannot connect to the docker daemon', -- docker CLI, most versions
+  'failed to connect to the docker api', -- docker CLI 29
+  'is the docker daemon running',
+  'error during connect', -- docker over tcp or a named pipe
+  'cannot connect to podman',
+  'unable to connect to podman',
+}
+
+--- Why a docker call failed before it reached any container, from the error
+--- it returned: `'cli'` when the engine binary could not be run at all,
+--- `'daemon'` when it ran but could not reach its daemon, and nil when the
+--- daemon answered and the error is the command's own ("no such object").
+---
+--- Matched on wording, because that is all a failed CLI call leaves behind.
+---@param err string?
+---@return 'cli'|'daemon'|nil
+function M.unreachable(err)
+  err = err or ''
+  -- `vim.system` could not spawn the binary: libuv's own error names, which
+  -- no daemon message uses.
+  if err:find('ENOENT', 1, true) or err:find('EACCES', 1, true) then
+    return 'cli'
+  end
+
+  local lower = err:lower()
+  for _, phrase in ipairs(DAEMON_PHRASES) do
+    if lower:find(phrase, 1, true) then
+      return 'daemon'
+    end
+  end
+  return nil
+end
+
+--- A message for a docker call that failed because of the engine rather
+--- than the command, naming what to do about it -- or nil when the command
+--- itself failed and its own error is the right thing to show.
+---
+--- Without this a stopped Docker Desktop reads as "container not found",
+--- which sends the developer looking for a container that is fine.
+---@param cfg table
+---@param err string?
+---@return string?
+function M.unreachable_message(cfg, err)
+  local kind = M.unreachable(err)
+  if not kind then
+    return nil
+  end
+
+  local detail = vim.split(vim.trim(err or ''), '\n', { plain = true })[1] or ''
+  if kind == 'cli' then
+    return string.format(
+      'rift: `%s` could not be run (%s). Install Docker, or set docker.bin in .rift.json to the '
+        .. 'engine you use, then run :RiftConnect.',
+      cfg.docker.bin,
+      detail:match('(E%u+:.*)') or detail
+    )
+  end
+  return string.format(
+    "rift: Docker isn't running, or rift cannot reach it (%s). Start it, then run :RiftConnect.",
+    detail
+  )
 end
 
 --- Run a docker command. Never throws, even if the binary is missing.

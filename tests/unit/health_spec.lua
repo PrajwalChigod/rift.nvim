@@ -595,6 +595,22 @@ describe('rift.lsp.health', function()
       assert.same({}, lines('error'))
     end)
 
+    it('warns when rift was set up after a server it would have held had started', function()
+      install_artifact()
+      local late = guard.late
+      guard.late = function()
+        return { 'ty' }
+      end
+
+      local ok, err = pcall(lsp_health.check)
+      guard.late = late
+      assert.is_true(ok, tostring(err))
+
+      local warning = matching('^ty already running when rift was set up')
+      assert.equals(1, #warning)
+      assert.equals('warn', warning[1].level)
+    end)
+
     it('warns about a host type checker on the project, and only lists the rest', function()
       install_artifact()
       lsp.attached = { ty = { container = 'rift-proj-ty-1', cfg = {}, root = root } }

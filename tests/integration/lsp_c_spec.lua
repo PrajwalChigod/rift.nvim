@@ -127,6 +127,10 @@ local function capturing_errors(fn)
     errors[#errors + 1] = msg
   end
   local ok, err = pcall(fn)
+  -- Commands run in the background: the errors arrive once rift is done.
+  vim.wait(600000, function()
+    return not require('rift.session').busy()
+  end, 50)
   log.error = original
   if not ok then
     error(err, 0)
@@ -383,6 +387,10 @@ describe('rift integration (c, clangd)', function()
     end
 
     local ok, err = pcall(vim.cmd, 'RiftDisconnect')
+    -- The command runs in the background; its warnings arrive once it is done.
+    wait_for('the disconnect to finish', function()
+      return not require('rift.session').busy()
+    end)
     log.warn = original
     assert.is_true(ok, tostring(err))
 

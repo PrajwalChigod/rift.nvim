@@ -600,7 +600,138 @@ describe('rift.session', function()
     end)
   end)
 
+  describe('enqueue()', function()
+    local async = require('rift.async')
+
+    local function idle()
+      assert(
+        vim.wait(3000, function()
+          return not session.busy()
+        end, 10),
+        'the queue never emptied'
+      )
+    end
+
+    it('runs one operation at a time, in order, even when the first yields', function()
+      local order = {}
+      session.enqueue(nil, function()
+        order[#order + 1] = 'first starts'
+        async.sleep(50)
+        order[#order + 1] = 'first ends'
+      end)
+      session.enqueue(nil, function()
+        order[#order + 1] = 'second'
+      end)
+
+      assert.is_true(session.busy())
+      idle()
+      assert.same({ 'first starts', 'first ends', 'second' }, order)
+    end)
+
+    it(
+      'runs a waiting operation once however often it is asked for, and tells every caller',
+      function()
+        local runs, dones = 0, 0
+        session.enqueue(nil, function()
+          async.sleep(50)
+        end)
+        for _ = 1, 3 do
+          session.enqueue('connect:/p', function()
+            runs = runs + 1
+          end, {
+            done = function()
+              dones = dones + 1
+            end,
+          })
+        end
+
+        idle()
+        assert.equals(1, runs)
+        assert.equals(3, dones)
+      end
+    )
+
+    it('says a command is waiting only when something is running', function()
+      session.enqueue(nil, function() end, { waiting = 'rift: waiting for the spec' })
+      assert.same({}, notified('waiting for the spec'))
+
+      session.enqueue(nil, function()
+        async.sleep(50)
+      end)
+      session.enqueue(nil, function() end, { waiting = 'rift: waiting for the spec' })
+
+      assert.equals(1, #notified('waiting for the spec'))
+      idle()
+    end)
+
+    it('reports an operation that throws, and carries on with the next', function()
+      local reported, after = nil, false
+      session.enqueue(nil, function()
+        async.sleep(10)
+        error('exploded')
+      end, {
+        done = function(ok, err)
+          reported = { ok = ok, err = err }
+        end,
+      })
+      session.enqueue(nil, function()
+        error('unheard')
+      end)
+      session.enqueue(nil, function()
+        after = true
+      end)
+
+      idle()
+      assert.is_false(reported.ok)
+      assert.is_truthy(reported.err:find('exploded', 1, true))
+      assert.equals(1, #notified('unheard'))
+      assert.is_true(after)
+    end)
+  end)
+
+  describe('manageable_servers()', function()
+    it("names every candidate for the project's languages, and what .rift.json adds", function()
+      vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
+      local cfg = bound_config({
+        adapters = { lsp = { servers = { python = { 'ty', 'my_pylsp' } } } },
+      })
+
+      local names = session.manageable_servers(cfg, root)
+
+      for _, name in ipairs({ 'basedpyright', 'pyright', 'ruff', 'ty', 'my_pylsp' }) do
+        assert.is_true(vim.tbl_contains(names, name), name .. ' is not held')
+      end
+      assert.equals(1, #vim.tbl_filter(function(n)
+        return n == 'ty'
+      end, names))
+    end)
+
+    it('asks this Neovim nothing: what it enabled is decided at connect', function()
+      vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
+      local asked = false
+      vim.lsp.is_enabled = function()
+        asked = true
+        return false
+      end
+
+      session.manageable_servers(bound_config(), root)
+
+      assert.is_false(asked)
+      assert.same({}, docker_calls)
+    end)
+  end)
+
   describe('disconnect()', function()
+    it('releases servers still held from startup', function()
+      local guard = require('rift.lsp.guard')
+      guard.hold({ 'rift_session_spec_held' })
+      assert.is_true(guard.holding('rift_session_spec_held'))
+
+      session.disconnect(root)
+
+      assert.is_false(guard.holding('rift_session_spec_held'))
+    end)
+
     it('detaches every attached server', function()
       write_config(bound_config({ languages = { enabled = { 'python' } } }))
       assert.is_true(session.connect(root))

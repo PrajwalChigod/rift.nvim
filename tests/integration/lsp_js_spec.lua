@@ -490,6 +490,10 @@ describe('rift integration (javascript, tsc + biome)', function()
     end
 
     local ok, err = pcall(vim.cmd, 'RiftDisconnect')
+    -- The command runs in the background; its warnings arrive once it is done.
+    wait_for('the disconnect to finish', function()
+      return not require('rift.session').busy()
+    end)
     log.warn = original
     assert.is_true(ok, tostring(err))
 

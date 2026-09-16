@@ -1,4 +1,5 @@
 --- `.rift.json` read/write: the per-developer, per-project binding.
+local async = require('rift.async')
 local log = require('rift.log')
 
 local M = {}
@@ -240,8 +241,8 @@ function M.ensure_excluded(root)
     return
   end
 
-  local result = vim.system({ 'git', 'check-ignore', '-q', FILENAME }, { cwd = root }):wait()
-  if result.code == 0 then
+  local result = async.system({ 'git', 'check-ignore', '-q', FILENAME }, { cwd = root })
+  if not result or result.code == 0 then
     return
   end
 

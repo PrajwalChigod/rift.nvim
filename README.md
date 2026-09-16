@@ -35,7 +35,10 @@ With [lazy.nvim](https://github.com/folke/lazy.nvim):
 ```
 
 `setup()` is optional — the commands exist either way. It enables connecting
-automatically at startup for projects that are already bound.
+automatically at startup for projects that are already bound. Load rift at
+startup, as this spec does, rather than on `VeryLazy`: until it has connected
+it holds back the servers it runs, so your own config cannot start them from
+the host first.
 
 ## Use
 

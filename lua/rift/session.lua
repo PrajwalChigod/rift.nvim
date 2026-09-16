@@ -10,9 +10,11 @@
 --- `container.discover`; every later connect only re-resolves what
 --- `.rift.json` already names.
 local adapters = require('rift.adapters.lsp')
+local async = require('rift.async')
 local config = require('rift.config')
 local container = require('rift.container')
 local docker = require('rift.docker')
+local guard = require('rift.lsp.guard')
 local log = require('rift.log')
 local lsp = require('rift.lsp')
 local remote = require('rift.remote')
@@ -40,6 +42,75 @@ local MAX_RETRIES = 3
 
 --- `{ cfg, app, root }` while bound, `nil` otherwise.
 local state = nil
+
+--- Session operations waiting to run, and whether one is running now.
+---@type { key: string?, fn: fun(), dones: fun(ok: boolean, err: string?)[] }[]
+local queue = {}
+local running = false
+
+--- Take the next queued operation, if any, and run it as a background task.
+local function run_next()
+  local item = table.remove(queue, 1)
+  if not item then
+    running = false
+    return
+  end
+
+  running = true
+  async.run(item.fn, function(ok, err)
+    if #item.dones == 0 then
+      if not ok then
+        log.error('rift: ' .. tostring(err))
+      end
+    else
+      for _, done in ipairs(item.dones) do
+        done(ok, err)
+      end
+    end
+    run_next()
+  end)
+end
+
+--- Run `fn` in the background, after any session operation already running.
+---
+--- Every command, the startup connect and the reconnect after a server
+--- exits go through here. The docker calls inside yield to the editor, so
+--- Neovim stays usable while rift connects -- which also means a second
+--- operation could start halfway through the first, over the same binding.
+--- Running them one at a time is what keeps `state` consistent.
+---
+--- `key` coalesces: an operation already waiting under the same key is not
+--- queued twice, and every caller's `done` still hears how it went.
+---@param key string?
+---@param fn fun()
+---@param opts { done: fun(ok: boolean, err: string?)?, waiting: string? }?
+function M.enqueue(key, fn, opts)
+  opts = opts or {}
+
+  if key then
+    for _, item in ipairs(queue) do
+      if item.key == key then
+        item.dones[#item.dones + 1] = opts.done
+        return
+      end
+    end
+  end
+
+  queue[#queue + 1] = { key = key, fn = fn, dones = { opts.done } }
+  if running then
+    if opts.waiting then
+      log.info(opts.waiting)
+    end
+    return
+  end
+  run_next()
+end
+
+--- Whether a session operation is running or waiting to.
+---@return boolean
+function M.busy()
+  return running or #queue > 0
+end
 
 -- Assigned at the bottom of this file, once `M.on_server_exit` exists:
 -- `lsp` reports exits through that hook rather than requiring this module.
@@ -179,6 +250,32 @@ function M.languages(cfg, root)
     end
   end
   return found
+end
+
+--- Every server rift could attach for this project, decided without asking
+--- a container or this Neovim: each language's candidates, plus any server
+--- `.rift.json` names.
+---
+--- What the startup hold covers. It runs before the user's config has
+--- enabled anything, so it must not call `adapters.detect` (memoised: it
+--- would record "nothing enabled" for the session) or `adapters.select`
+--- (which may run a probe container). Naming too many is safe -- connect
+--- releases whatever it does not attach -- and naming too few is not.
+---@param cfg table
+---@param root string
+---@return string[]
+function M.manageable_servers(cfg, root)
+  local names, seen = {}, {}
+  for _, lang in ipairs(M.languages(cfg, root)) do
+    local servers = vim.list_extend(adapters.candidates(lang), adapters.configured(cfg, lang) or {})
+    for _, name in ipairs(servers) do
+      if not seen[name] then
+        seen[name] = true
+        names[#names + 1] = name
+      end
+    end
+  end
+  return names
 end
 
 --- Languages whose selection has been reported this session, so a decision
@@ -584,12 +681,15 @@ function M.disconnect(root, opts)
 
   cancel_reconnect()
   stop_clients()
+  -- A disconnect before the startup connect finished: whatever was held
+  -- goes back to the user's config.
+  guard.release_all()
 
   -- Only a session that bound something can have containers of its own, so
   -- an unbound `:RiftDisconnect` (a stray keypress, or `!` to drop a
   -- binding) makes no docker call at all.
   if bound and cfg then
-    vim.wait(M.shutdown_timeout(), function()
+    async.wait(M.shutdown_timeout(), function()
       return #own_containers(cfg, root) == 0
     end, 250)
 
@@ -679,7 +779,9 @@ function M.on_server_exit(name, code, signal)
   local target = state.root
   reconnect_timer = vim.defer_fn(function()
     reconnect_timer = nil
-    M.connect(target, { retry = true })
+    M.enqueue('connect:' .. target, function()
+      M.connect(target, { retry = true })
+    end)
   end, M.reconnect_delay())
 end
 
@@ -852,7 +954,10 @@ local function adopt_ref(cfg, root, ref)
   -- `:RiftInit` runs once per project and one code path is worth the call.
   local app, err = container.inspect(cfg, ref)
   if not app then
-    log.error(string.format('rift: container `%s` not found: %s', ref, tostring(err)))
+    log.error(
+      docker.unreachable_message(cfg, err)
+        or string.format('rift: container `%s` not found: %s', ref, tostring(err))
+    )
     return
   end
   adopt(app, root)
@@ -860,8 +965,9 @@ end
 
 --- `:RiftInit [name]`. The only command that chooses a container.
 ---@param name string? explicit container name or id; discovery when absent
-function M.init(name)
-  local root = config.root()
+---@param root string? defaults to the current buffer's project root
+function M.init(name, root)
+  root = root or config.root()
   local cfg = config.load(root)
   if not cfg then
     return
@@ -895,7 +1001,11 @@ function M.init(name)
         log.error('rift: that candidate has no container id to bind to')
         return
       end
-      adopt_ref(cfg, root, ref)
+      -- A picker answers whenever the user does, outside the task that
+      -- opened it; the inspect and connect that follow go back in the queue.
+      M.enqueue(nil, function()
+        adopt_ref(cfg, root, ref)
+      end)
     end)
     return
   end
