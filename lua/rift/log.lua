@@ -46,23 +46,77 @@ function M.level()
   return level
 end
 
+--- Messages held back while a session operation runs, or nil when nothing
+--- is holding them. One `:RiftConnect` can have several things to say, and
+--- a notifier that pops each `vim.notify` separately (noice, nvim-notify)
+--- turns that into a stack of popups.
+---@type { level: integer, msg: string }[]?
+local held = nil
+
+--- Start holding notifications until `release`. Nesting is not supported:
+--- session operations run one at a time, and that is the only caller.
+function M.hold()
+  held = held or {}
+end
+
+--- Stop holding and show everything held as a single notification, at the
+--- most severe level among them.
+function M.release()
+  local messages = held
+  held = nil
+  if not messages or #messages == 0 then
+    return
+  end
+
+  if #messages == 1 then
+    vim.notify(messages[1].msg, messages[1].level)
+    return
+  end
+
+  local worst = levels.DEBUG
+  local lines = { 'rift:' }
+  for _, m in ipairs(messages) do
+    worst = math.max(worst, m.level)
+    lines[#lines + 1] = '- ' .. (m.msg:gsub('^rift: ', ''))
+  end
+  vim.notify(table.concat(lines, '\n'), worst)
+end
+
+local function notify(msg, lvl)
+  if held then
+    held[#held + 1] = { level = lvl, msg = msg }
+  else
+    vim.notify(msg, lvl)
+  end
+end
+
 --- Log an error: notify + file.
 ---@param msg string
 function M.error(msg)
   write('ERROR', msg)
-  vim.notify(msg, levels.ERROR)
+  notify(msg, levels.ERROR)
 end
 
 --- Log a warning: notify + file.
 ---@param msg string
 function M.warn(msg)
   write('WARN', msg)
-  vim.notify(msg, levels.WARN)
+  notify(msg, levels.WARN)
 end
 
 --- Log info: file always, notify only when configured log_level is 'info' or lower.
 ---@param msg string
 function M.info(msg)
+  write('INFO', msg)
+  if order[level] <= order.info then
+    notify(msg, levels.INFO)
+  end
+end
+
+--- Log progress before a long wait (a download, a build): like `info`, but
+--- shown at once even while held, or the editor says nothing for minutes.
+---@param msg string
+function M.progress(msg)
   write('INFO', msg)
   if order[level] <= order.info then
     vim.notify(msg, levels.INFO)

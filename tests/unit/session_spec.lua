@@ -579,7 +579,7 @@ describe('rift.session', function()
       local removals = docker_calls_for('rm')
       assert.equals(1, #removals)
       assert.same({ 'rm', '-f', 'c0ffee02' }, removals[1])
-      assert.equals(1, #notified('removed stray container'))
+      assert.equals(0, #notified('removed stray container'))
     end)
 
     it('filters by this project, so another project is never touched', function()
@@ -977,7 +977,7 @@ describe('rift.session', function()
       session.init()
 
       assert.same({ 'ty' }, config.load(root).adapters.lsp.servers.python)
-      assert.equals(1, #notified('already enabled in this Neovim'))
+      assert.equals(1, #notified('running ty for python in the container'))
     end)
 
     it('records the resolved set, not both checkers the user had enabled', function()

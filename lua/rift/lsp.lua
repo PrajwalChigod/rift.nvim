@@ -90,7 +90,7 @@ local function refresh_open_buffers(cfg, server_name, conf)
       if M.owns_cmd(cfg, client.config.cmd) then
         log.debug('rift: stopping stale ' .. server_name .. ' client ' .. client.id)
       else
-        log.info(
+        log.debug(
           string.format(
             "rift: replacing a %s client that was not running in rift's container (cmd: %s)",
             server_name,
@@ -201,7 +201,9 @@ local function on_exit(server_name)
   return function(code, signal, client_id)
     -- `on_exit` can run in a fast event context, where notify is not safe.
     vim.schedule(function()
-      log.info(
+      -- File only: a clean stop is routine, and a failure is reported by
+      -- `on_server_exit` once it has decided what to do about it.
+      log.debug(
         string.format(
           'rift: %s (client %d) exited with code %d, signal %d',
           server_name,

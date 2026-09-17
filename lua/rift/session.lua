@@ -57,15 +57,15 @@ local function run_next()
   end
 
   running = true
+  -- Everything one operation has to say arrives as one notification.
+  log.hold()
   async.run(item.fn, function(ok, err)
-    if #item.dones == 0 then
-      if not ok then
-        log.error('rift: ' .. tostring(err))
-      end
-    else
-      for _, done in ipairs(item.dones) do
-        done(ok, err)
-      end
+    if not ok and #item.dones == 0 then
+      log.error('rift: ' .. tostring(err))
+    end
+    log.release()
+    for _, done in ipairs(item.dones) do
+      done(ok, err)
     end
     run_next()
   end)
@@ -99,7 +99,8 @@ function M.enqueue(key, fn, opts)
   queue[#queue + 1] = { key = key, fn = fn, dones = { opts.done } }
   if running then
     if opts.waiting then
-      log.info(opts.waiting)
+      -- Said now, not held into the running operation's summary.
+      log.progress(opts.waiting)
     end
     return
   end
@@ -541,7 +542,7 @@ function M.reap(cfg, root)
     else
       docker.run(cfg, { 'rm', '-f', c.id })
       removed = removed + 1
-      log.info(
+      log.debug(
         string.format('rift: removed stray container %s from dead session %s', c.name, c.session)
       )
     end
@@ -874,11 +875,9 @@ local function adopt_servers(root)
   for _, c in ipairs(chosen) do
     log.info(
       string.format(
-        'rift: using %s for %s -- already enabled in this Neovim. rift now runs %s in a '
-          .. 'container for this project, not on the host. Recorded in .rift.json.',
+        'rift: running %s for %s in the container (recorded in .rift.json)',
         table.concat(c.servers, ', '),
-        c.lang,
-        #c.servers > 1 and 'them' or 'it'
+        c.lang
       )
     )
     if #c.passed_over > 0 then

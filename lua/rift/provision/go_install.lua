@@ -130,7 +130,7 @@ function M.ensure(ctx)
   vim.fn.delete(dir, 'rf')
   vim.fn.mkdir(dir, 'p')
 
-  log.info(
+  log.progress(
     string.format(
       'rift: building %s %s for %s (a few minutes, once per version)…',
       name,
@@ -181,7 +181,7 @@ function M.ensure(ctx)
     return nil, ierr
   end
 
-  log.info(string.format('rift: installed %s %s at %s', name, version, installed))
+  log.debug(string.format('rift: installed %s %s at %s', name, version, installed))
   return installed, nil
 end
 

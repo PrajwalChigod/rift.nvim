@@ -73,7 +73,7 @@ function M.ensure(ctx)
   end
 
   local url = string.format('https://github.com/%s/releases/download/%s/%s', desc.repo, tag, asset)
-  log.info(string.format('rift: downloading %s %s for %s…', name, tag, ctx.platform.id))
+  log.progress(string.format('rift: downloading %s %s for %s…', name, tag, ctx.platform.id))
 
   local archive = ctx.downloads .. '/' .. asset
   local ok, derr = provision.download(url, archive)
@@ -127,7 +127,7 @@ function M.ensure(ctx)
     return nil, ierr
   end
 
-  log.info(string.format('rift: installed %s %s at %s', name, tag, installed))
+  log.debug(string.format('rift: installed %s %s at %s', name, tag, installed))
   return installed, nil
 end
 

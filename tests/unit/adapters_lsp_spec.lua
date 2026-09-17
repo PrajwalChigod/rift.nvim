@@ -798,7 +798,7 @@ describe('rift.lsp', function()
     assert.same({ 7 }, calls.stop)
   end)
 
-  it("says so when the client it replaces was not rift's", function()
+  it("replaces a client that was not rift's without a notification", function()
     place_binary()
     stub_system()
     stub_lsp({ fake_client(7, { 'ty', 'server' }) })
@@ -806,9 +806,11 @@ describe('rift.lsp', function()
     lsp.attach(cfg(), APP, ROOT, 'ty')
 
     local said = vim.tbl_filter(function(n)
-      return n.msg:find("not running in rift's container (cmd: ty server)", 1, true) ~= nil
+      return n.msg:find("not running in rift's container", 1, true) ~= nil
     end, notifications)
-    assert.equals(1, #said)
+    -- Routine on every startup where the host server beat rift to a buffer:
+    -- the logfile has it, a popup would not help.
+    assert.equals(0, #said)
   end)
 
   it('keeps quiet about a stale client of its own', function()

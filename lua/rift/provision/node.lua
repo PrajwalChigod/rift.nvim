@@ -84,7 +84,7 @@ function M.ensure(ctx)
     return nil, string.format('rift: no Node build for %s', ctx.platform.id)
   end
 
-  log.info(
+  log.progress(
     string.format(
       'rift: downloading Node %s for %s (%s)…',
       M.VERSION,
@@ -127,7 +127,7 @@ function M.ensure(ctx)
     return nil, 'rift: ' .. lerr
   end
 
-  log.info(string.format('rift: installed Node %s at %s', M.VERSION, link))
+  log.debug(string.format('rift: installed Node %s at %s', M.VERSION, link))
   return link, nil
 end
 

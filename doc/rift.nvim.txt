@@ -89,6 +89,9 @@ log_level                                                     *rift-log_level*
 
         How much rift says out loud. Errors and warnings always notify;
         informational messages notify only at `'debug'` or `'info'`.
+        Everything one command (or the startup connect) has to say is
+        shown as a single notification when it finishes; only progress
+        before a long download or build is shown straight away.
         Everything, including debug, is always appended to the logfile at
         `stdpath('log')/rift.log`, whatever this is set to.
 

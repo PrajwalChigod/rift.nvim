@@ -128,7 +128,7 @@ function M.ensure(ctx)
     return nil, 'rift: cannot resolve ' .. name .. ': ' .. rerr
   end
 
-  log.info(string.format('rift: downloading %s %s…', name, version))
+  log.progress(string.format('rift: downloading %s %s…', name, version))
 
   local archive = ctx.downloads .. '/' .. pkg .. '-' .. version .. '.tgz'
   local ok, derr = provision.download(tarball, archive)
@@ -161,7 +161,7 @@ function M.ensure(ctx)
     return nil, 'rift: ' .. lerr
   end
 
-  log.info(string.format('rift: installed %s %s', name, version))
+  log.debug(string.format('rift: installed %s %s', name, version))
   return node_bin, nil
 end
 
