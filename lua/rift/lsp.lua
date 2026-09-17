@@ -477,7 +477,7 @@ function M.attach(cfg, app, root, server_name)
   -- writes this server after rift connected would otherwise replace rift's
   -- `cmd`, and start the host server in the same breath.
   guard.apply(server_name, conf)
-  vim.lsp.enable(server_name)
+  guard.enable(server_name)
   M.attached[server_name] = {
     cfg = cfg,
     root = root,
@@ -503,7 +503,7 @@ function M.detach(server_name)
   -- A server rift no longer manages is the user's to configure again.
   guard.clear(server_name)
 
-  vim.lsp.enable(server_name, false)
+  guard.enable(server_name, false)
   for _, client in ipairs(vim.lsp.get_clients({ name = server_name })) do
     client:stop()
   end

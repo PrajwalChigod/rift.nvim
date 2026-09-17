@@ -29,6 +29,13 @@ local overlays = {}
 --- name → how many later writes carried a `cmd` other than rift's.
 local overridden = {}
 
+--- name → `{ snapshot = table? }` while guarded: the raw entry the user's own
+--- writes left, to give back once rift stops managing the server. Without
+--- it rift's `cmd` stays registered after a disconnect, and the next buffer
+--- the user's config enables the server for starts another tooling
+--- container. Absent when Neovim's internals are not shaped as expected.
+local owned = {}
+
 --- name → `{ snapshot = table? }` while held: the raw entry the user's own
 --- writes left, to give back on release. `nil` when there was none.
 local holds = {}
@@ -47,6 +54,21 @@ local original
 --- Set while rift writes its own config, which re-enters the wrapper.
 local applying = false
 
+--- name → whether the user's config has the server enabled, as far as rift
+--- saw: enabled before rift took it over, or through any `vim.lsp.enable`
+--- call that was not rift's while the guard was installed. rift's own
+--- detach disables the server, which takes the user's enable with it, so
+--- this is what `handed_back` gives back. Kept across a restart's detach
+--- and attach, which is rift's doing, not the user's.
+local user_enabled = {}
+
+--- The `vim.lsp.enable` rift wrapped, while installed.
+---@type function?
+local original_enable
+
+--- Set while rift calls `vim.lsp.enable` itself.
+local enabling = false
+
 --- The `root_dir` a held server carries. It never calls `on_dir`, which is
 --- how `:h vim.lsp.enable` says to decide activation dynamically: Neovim's
 --- enable callback waits for it, starts nothing and logs nothing.
@@ -58,6 +80,9 @@ local function hold_root(_, _) end
 --- entry they wrote, and nothing else holds it.
 ---@return table?
 local function configs()
+  if type(vim.lsp.config) ~= 'table' then
+    return nil
+  end
   local raw = rawget(vim.lsp.config, '_configs')
   return type(raw) == 'table' and raw or nil
 end
@@ -152,6 +177,21 @@ local function wrapper(self, name, cfg)
     return
   end
 
+  local own = owned[name]
+  if own and type(cfg) == 'table' then
+    -- The call form merges into the entry rift wrote, so a field still equal
+    -- to rift's came from rift, not from this write: keep what the user had.
+    local snapshot = {}
+    for k, v in pairs(cfg) do
+      if vim.deep_equal(v, overlay[k]) then
+        snapshot[k] = own.snapshot and own.snapshot[k]
+      else
+        snapshot[k] = v
+      end
+    end
+    own.snapshot = snapshot
+  end
+
   if type(cfg) == 'table' and cfg.cmd ~= nil and not vim.deep_equal(cfg.cmd, overlay.cmd) then
     overridden[name] = (overridden[name] or 0) + 1
     -- Behaviour is preserved, so this is for the logfile, once per server;
@@ -194,6 +234,19 @@ local function install()
 
   metatable, original = mt, mt.__newindex
   mt.__newindex = wrapper
+
+  if type(vim.lsp.enable) == 'function' then
+    local enable = vim.lsp.enable
+    original_enable = enable
+    vim.lsp.enable = function(name, on)
+      if not enabling then
+        for _, n in ipairs(type(name) == 'table' and name or { name }) do
+          user_enabled[n] = on ~= false
+        end
+      end
+      return enable(name, on)
+    end
+  end
   return true
 end
 
@@ -210,6 +263,12 @@ local function uninstall()
     ---@diagnostic disable-next-line: need-check-nil
     metatable.__newindex = original
     metatable, original = nil, nil
+    -- Put `vim.lsp.enable` back too. If something replaced it after rift,
+    -- leave that alone: rift's wrapper only records and passes calls on.
+    if original_enable then
+      vim.lsp.enable = original_enable
+      original_enable = nil
+    end
   end
 end
 
@@ -239,6 +298,15 @@ function M.apply(name, conf)
     restore(name, hold.snapshot)
   end
 
+  -- Only before rift's first write: a reconnect's entry already carries
+  -- rift's config, which is not the user's to get back.
+  if not overlays[name] and configs() then
+    owned[name] = { snapshot = hold and hold.snapshot or capture(name, nil) }
+  end
+  if user_enabled[name] == nil and type(vim.lsp.is_enabled) == 'function' then
+    user_enabled[name] = vim.lsp.is_enabled(name)
+  end
+
   overlays[name] = vim.deepcopy(conf)
   overridden[name] = overridden[name] or 0
   install()
@@ -250,11 +318,20 @@ function M.apply(name, conf)
   end
 end
 
---- Stop guarding `name`. Uninstalls once nothing is guarded or held.
+--- Stop guarding `name` and give it back the user's config. Starts nothing
+--- by itself. Uninstalls once nothing is guarded or held.
 ---@param name string
 function M.clear(name)
+  local own = owned[name]
   overlays[name] = nil
   overridden[name] = nil
+  owned[name] = nil
+  if own then
+    local ok, err = restore(name, own.snapshot)
+    if not ok then
+      log.warn(string.format('rift: could not give `%s` its config back: %s', name, tostring(err)))
+    end
+  end
   uninstall_if_idle()
 end
 
@@ -337,6 +414,40 @@ function M.release_all()
   return names
 end
 
+--- Enable or disable `name` on rift's behalf: not recorded as the user's.
+---@param name string
+---@param on boolean?
+function M.enable(name, on)
+  enabling = true
+  local ok, err = pcall(vim.lsp.enable, name, on)
+  enabling = false
+  if not ok then
+    error(err, 0)
+  end
+end
+
+--- Give `names` back to the user's config: enable again each one it had
+--- enabled, which starts its server on the buffers already open. Call only
+--- once rift has stopped managing them for good, and after `clear`, so the
+--- config Neovim resolves is the user's.
+---@param names string[]
+---@return string[] enabled the ones enabled again
+function M.hand_back(names)
+  local enabled = {}
+  for _, name in ipairs(names) do
+    if user_enabled[name] and not overlays[name] then
+      user_enabled[name] = nil
+      local ok, err = pcall(vim.lsp.enable, name)
+      if ok then
+        enabled[#enabled + 1] = name
+      else
+        log.warn(string.format('rift: could not enable `%s` again: %s', name, tostring(err)))
+      end
+    end
+  end
+  return enabled
+end
+
 --- Stop guarding and holding everything, starting nothing.
 function M.reset()
   for name in pairs(holds) do
@@ -346,6 +457,7 @@ function M.reset()
     M.clear(name)
   end
   late = {}
+  user_enabled = {}
 end
 
 --- Whether rift is guarding `name`.

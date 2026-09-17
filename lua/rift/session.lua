@@ -224,10 +224,13 @@ local function stop_client(name)
 end
 
 --- Stop every client rift attached.
+---@return string[] stopped
 local function stop_clients()
-  for _, name in ipairs(lsp.attached_servers()) do
+  local names = lsp.attached_servers()
+  for _, name in ipairs(names) do
     stop_client(name)
   end
+  return names
 end
 
 --- Languages to attach servers for: `languages.enabled` from `.rift.json`
@@ -416,6 +419,8 @@ local function ensure_servers(cfg, app, root)
         string.format('rift: %s is no longer configured for this project; stopping it', name)
       )
       stop_client(name)
+      -- For good, unlike a restart: the user's own server takes its buffers.
+      guard.hand_back({ name })
       detached = detached + 1
     end
   end
@@ -680,7 +685,7 @@ function M.disconnect(root)
   local bound = state ~= nil
 
   cancel_reconnect()
-  stop_clients()
+  local stopped = stop_clients()
   -- A disconnect before the startup connect finished: whatever was held
   -- goes back to the user's config.
   guard.release_all()
@@ -712,6 +717,11 @@ function M.disconnect(root)
   reported = {}
   reported_foreign = {}
   pcall(vim.api.nvim_del_augroup_by_name, FOREIGN_GROUP)
+
+  -- rift's detach disabled each server, and the user's enable went with it.
+  -- Without this the buffers already open have no server until the next
+  -- `FileType`, and their own host server never starts on them.
+  guard.hand_back(stopped)
 end
 
 --- Disconnect, then remove what rift keeps for this project: `.rift.json`,

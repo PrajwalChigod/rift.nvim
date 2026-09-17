@@ -18,13 +18,17 @@ end
 describe('rift.lsp.guard', function()
   local neovims
 
+  local neovims_enable
+
   before_each(function()
     neovims = getmetatable(vim.lsp.config).__newindex
+    neovims_enable = vim.lsp.enable
   end)
 
   after_each(function()
     guard.reset()
     assert.equals(neovims, getmetatable(vim.lsp.config).__newindex, 'the handler was not restored')
+    assert.equals(neovims_enable, vim.lsp.enable, 'vim.lsp.enable was not restored')
   end)
 
   it("registers rift's config and guards it", function()
@@ -57,6 +61,126 @@ describe('rift.lsp.guard', function()
 
     assert.same(RIFT_CMD, vim.lsp.config[name].cmd)
     assert.equals(1, guard.overridden(name))
+  end)
+
+  describe('hand_back', function()
+    -- A filetype no buffer has, so enabling a server here starts nothing.
+    local NO_FT = { 'rift_guard_spec_none' }
+
+    after_each(function()
+      for _, name in ipairs(vim.tbl_keys(vim.lsp._enabled_configs)) do
+        if name:match('^rift_guard_spec_') then
+          vim.lsp.enable(name, false)
+        end
+      end
+    end)
+
+    it('enables again a server the user had enabled before rift took it', function()
+      local name = fresh_name()
+      vim.lsp.config[name] = { cmd = HOST_CMD, filetypes = NO_FT }
+      vim.lsp.enable(name)
+
+      guard.apply(name, { cmd = RIFT_CMD, filetypes = NO_FT })
+      guard.enable(name, false)
+      guard.clear(name)
+      assert.is_false(vim.lsp.is_enabled(name))
+
+      assert.same({ name }, guard.hand_back({ name }))
+      assert.is_true(vim.lsp.is_enabled(name))
+      assert.same(HOST_CMD, vim.lsp.config[name].cmd)
+    end)
+
+    it('enables again a server the user enabled while rift ran it', function()
+      local name = fresh_name()
+      guard.apply(name, { cmd = RIFT_CMD, filetypes = NO_FT })
+      guard.enable(name)
+      vim.lsp.enable(name) -- the user's FileType callback, after rift connected
+
+      guard.enable(name, false)
+      guard.clear(name)
+
+      assert.same({ name }, guard.hand_back({ name }))
+    end)
+
+    it('leaves alone a server only rift enabled', function()
+      local name = fresh_name()
+      guard.apply(name, { cmd = RIFT_CMD, filetypes = NO_FT })
+      guard.enable(name)
+      guard.enable(name, false)
+      guard.clear(name)
+
+      assert.same({}, guard.hand_back({ name }))
+      assert.is_false(vim.lsp.is_enabled(name))
+    end)
+
+    it('gives nothing back while rift still manages the server', function()
+      local name = fresh_name()
+      vim.lsp.enable(name, false)
+      vim.lsp.config[name] = { cmd = HOST_CMD, filetypes = NO_FT }
+      vim.lsp.enable(name)
+      guard.apply(name, { cmd = RIFT_CMD, filetypes = NO_FT })
+
+      assert.same({}, guard.hand_back({ name }))
+    end)
+  end)
+
+  describe('clear', function()
+    it('gives back exactly the config the user had before rift wrote', function()
+      local name = fresh_name()
+      vim.lsp.config[name] = { cmd = HOST_CMD, root_dir = '/theirs', settings = { a = 1 } }
+      local before = vim.deepcopy(vim.lsp.config[name])
+
+      guard.apply(name, { cmd = RIFT_CMD, settings = { b = 2 } })
+      guard.clear(name)
+
+      assert.same(before, vim.lsp.config[name])
+    end)
+
+    it('gives a server nobody configured back to nothing', function()
+      local name = fresh_name()
+
+      guard.apply(name, { cmd = RIFT_CMD })
+      guard.clear(name)
+
+      assert.is_nil(vim.lsp.config[name])
+      assert.is_nil(rawget(vim.lsp.config, '_configs')[name])
+    end)
+
+    it("does not take rift's config for the user's on a reconnect", function()
+      local name = fresh_name()
+      vim.lsp.config[name] = { cmd = HOST_CMD }
+
+      guard.apply(name, { cmd = RIFT_CMD })
+      guard.apply(name, { cmd = { 'docker', 'run', 'rift-image-2' } })
+      guard.clear(name)
+
+      assert.same(HOST_CMD, vim.lsp.config[name].cmd)
+    end)
+
+    it('gives back what a later assignment wrote, not what came before it', function()
+      local name = fresh_name()
+      vim.lsp.config[name] = { cmd = HOST_CMD, settings = { old = true } }
+      guard.apply(name, { cmd = RIFT_CMD })
+
+      vim.lsp.config[name] = { cmd = { 'ty', 'server', '--new' } }
+      guard.clear(name)
+
+      assert.same({ 'ty', 'server', '--new' }, vim.lsp.config[name].cmd)
+      assert.is_nil(vim.lsp.config[name].settings)
+    end)
+
+    it("keeps the user's fields through a merging call, without rift's", function()
+      local name = fresh_name()
+      vim.lsp.config[name] = { cmd = HOST_CMD }
+      guard.apply(name, { cmd = RIFT_CMD, settings = { rift = true } })
+
+      vim.lsp.config(name, { root_markers = { 'pyproject.toml' } })
+      guard.clear(name)
+
+      assert.same(HOST_CMD, vim.lsp.config[name].cmd)
+      assert.same({ 'pyproject.toml' }, vim.lsp.config[name].root_markers)
+      assert.is_nil(vim.lsp.config[name].settings)
+    end)
   end)
 
   it('does not count a later write that leaves cmd alone', function()
@@ -407,6 +531,8 @@ describe('rift.lsp.guard', function()
     guard.clear(name)
     assert.equals(theirs, mt.__newindex, "restoring Neovim's handler would cut theirs out")
 
+    -- `clear` wrote the user's config back through the chain, so count from here.
+    seen = 0
     local other = fresh_name()
     vim.lsp.config[other] = { cmd = HOST_CMD }
     assert.same(HOST_CMD, vim.lsp.config[other].cmd)
@@ -415,6 +541,7 @@ describe('rift.lsp.guard', function()
     -- Undo the foreign wrapper, and load a fresh guard: this one rightly
     -- still believes it sits somewhere in that chain.
     mt.__newindex = neovims
+    vim.lsp.enable = neovims_enable
     package.loaded['rift.lsp.guard'] = nil
     guard = require('rift.lsp.guard')
   end)
