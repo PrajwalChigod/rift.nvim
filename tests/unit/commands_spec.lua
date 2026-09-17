@@ -16,18 +16,21 @@ describe('rift commands', function()
     vim.cmd('runtime plugin/rift.lua')
   end)
 
-  it('registers the three verbs without any module being loaded first', function()
+  it('registers the four verbs without any module being loaded first', function()
     local commands = vim.api.nvim_get_commands({})
     assert.is_truthy(commands.RiftInit)
     assert.is_truthy(commands.RiftConnect)
     assert.is_truthy(commands.RiftDisconnect)
+    assert.is_truthy(commands.RiftCleanup)
   end)
 
   it('takes an optional container name on :RiftInit only', function()
     local commands = vim.api.nvim_get_commands({})
     assert.equals('?', commands.RiftInit.nargs)
     assert.is_false(commands.RiftInit.bang)
-    assert.is_true(commands.RiftDisconnect.bang)
+    -- Cleanup is its own verb, not a bang on disconnect that is easy to miss.
+    assert.is_false(commands.RiftDisconnect.bang)
+    assert.is_false(commands.RiftCleanup.bang)
   end)
 
   it('runs nothing on quit: closing stdin is what stops the containers', function()

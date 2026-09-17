@@ -761,32 +761,60 @@ describe('rift.session', function()
       assert.same({}, docker_calls)
     end)
 
-    it('still forgets the binding when nothing was connected', function()
-      write_config(bound_config())
-
-      session.disconnect(root, { forget = true })
-      assert.is_nil(config.load(root).container)
-    end)
-
-    it('leaves .rift.json alone without a bang', function()
+    it('leaves .rift.json alone', function()
       write_config(bound_config({ languages = { enabled = { 'python' } } }))
       assert.is_true(session.connect(root))
 
       session.disconnect(root)
       assert.equals('myapp-app-1', config.load(root).container.name)
     end)
+  end)
 
-    it('forgets the binding with a bang, keeping every other key', function()
+  describe('cleanup()', function()
+    local function exclude_file()
+      vim.fn.mkdir(root .. '/.git/info', 'p')
+      return root .. '/.git/info/exclude'
+    end
+
+    it('disconnects and removes the config, exclude entry, env file and fetched files', function()
       write_config(bound_config({ languages = { enabled = { 'python' } } }))
       assert.is_true(session.connect(root))
+      vim.fn.writefile({ '# git ls-files --others', '.rift.json', '*.swp' }, exclude_file())
+      vim.fn.mkdir(cache .. '/env', 'p')
+      vim.fn.writefile({ 'SECRET=1' }, cache .. '/env/aaa111aaa111')
+      local files = remote.cache_dir({ image = IMAGE })
+      vim.fn.mkdir(files .. '/usr/lib', 'p')
+      vim.fn.mkdir(cache .. '/bin/linux-arm64', 'p')
 
-      session.disconnect(root, { forget = true })
+      session.cleanup(root)
 
-      local cfg = config.load(root)
-      assert.is_nil(cfg.container)
-      assert.same({ 'python' }, cfg.languages.enabled)
-      assert.equals(1, cfg.version)
-      assert.equals(1, #notified('unbound; run :RiftInit'))
+      assert.same({ 'ty' }, detached)
+      assert.is_nil(session.current())
+      assert.equals(0, vim.fn.filereadable(config.path(root)))
+      assert.same({ '# git ls-files --others', '*.swp' }, vim.fn.readfile(exclude_file()))
+      assert.equals(0, vim.fn.filereadable(cache .. '/env/aaa111aaa111'))
+      assert.equals(0, vim.fn.isdirectory(files))
+      -- Shared by every project on the machine.
+      assert.equals(1, vim.fn.isdirectory(cache .. '/bin/linux-arm64'))
+      assert.equals(1, #notified('run :RiftInit to start again'))
+    end)
+
+    it('works without a connected session, reading the binding from the file', function()
+      write_config(bound_config())
+      vim.fn.mkdir(cache .. '/env', 'p')
+      vim.fn.writefile({ 'SECRET=1' }, cache .. '/env/aaa111aaa111')
+
+      session.cleanup(root)
+
+      assert.same({}, docker_calls)
+      assert.equals(0, vim.fn.filereadable(config.path(root)))
+      assert.equals(0, vim.fn.filereadable(cache .. '/env/aaa111aaa111'))
+    end)
+
+    it('says so when there is nothing to clean up', function()
+      session.cleanup(root)
+
+      assert.equals(1, #notified('nothing to clean up'))
     end)
   end)
 

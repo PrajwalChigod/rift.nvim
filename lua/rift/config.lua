@@ -256,4 +256,36 @@ function M.ensure_excluded(root)
   log.info('rift: added ' .. FILENAME .. ' to .git/info/exclude')
 end
 
+--- Delete `root`'s `.rift.json`.
+---@param root string
+---@return boolean removed false when there was no file to remove
+function M.remove(root)
+  return os.remove(M.path(root)) ~= nil
+end
+
+--- Take the `.rift.json` line back out of `.git/info/exclude`: the one
+--- `ensure_excluded` adds. Every other line stays as it is.
+---@param root string
+---@return boolean removed
+function M.unexclude(root)
+  local exclude_file = root .. '/.git/info/exclude'
+  if vim.fn.filereadable(exclude_file) == 0 then
+    return false
+  end
+
+  local lines = vim.fn.readfile(exclude_file)
+  local kept = vim.tbl_filter(function(line)
+    return line ~= FILENAME
+  end, lines)
+  if #kept == #lines then
+    return false
+  end
+
+  if vim.fn.writefile(kept, exclude_file) ~= 0 then
+    log.error('rift: failed to write ' .. exclude_file)
+    return false
+  end
+  return true
+end
+
 return M

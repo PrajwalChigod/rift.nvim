@@ -57,9 +57,9 @@ come later.
 ==============================================================================
 3. Setup                                                          *rift-setup*
 
-rift works without any setup call: |:RiftInit|, |:RiftConnect| and
-|:RiftDisconnect| are always defined. Calling `setup()` adds connecting
-automatically at startup, and is where the two options live.
+rift works without any setup call: |:RiftInit|, |:RiftConnect|,
+|:RiftDisconnect| and |:RiftCleanup| are always defined. Calling `setup()`
+adds connecting automatically at startup, and is where the two options live.
 
 >lua
     require('rift').setup({
@@ -116,7 +116,7 @@ hold_timeout                                               *rift-hold_timeout*
 ==============================================================================
 4. Commands                                                    *rift-commands*
 
-All three run in the background: Neovim stays usable while rift talks to
+All four run in the background: Neovim stays usable while rift talks to
 Docker, downloads a server or builds one. A command typed while another is
 still running waits for it to finish, and says so.
 
@@ -175,14 +175,27 @@ still running waits for it to finish, and says so.
         own.
 
                                                              *:RiftDisconnect*
-:RiftDisconnect[!]
+:RiftDisconnect
         Stop every rift-managed client, wait for its tooling container to
         exit, force-remove any that linger, and drop the binding from
-        memory. With `!`, also remove the `container` block from
-        `.rift.json`, so the next Neovim does not auto-connect.
+        memory. `.rift.json` is kept, so the next Neovim connects again.
+        Your app container is never stopped.
 
         Not needed on a normal quit: closing Neovim closes each server's
         stdin, which is what kills its container.
+
+                                                                *:RiftCleanup*
+:RiftCleanup
+        After asking, run |:RiftDisconnect| and remove what rift keeps for
+        this project:
+        - `.rift.json`
+        - the `.rift.json` line in `.git/info/exclude`
+        - the env file for the bound container, a copy of its environment
+          that may hold secrets
+        - dependency files fetched out of the bound image
+
+        The server binaries in rift's cache stay, because every project on
+        this machine shares them. Run |:RiftInit| to use rift here again.
 
                                                              *rift-daily-flow*
 DAILY FLOW

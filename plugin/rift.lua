@@ -5,7 +5,7 @@ vim.g.loaded_rift = true
 
 -- Commands are registered eagerly and require nothing: the module tree loads
 -- on first use, so a Neovim that never touches a bound project pays for
--- three command definitions and no docker call.
+-- four command definitions and no docker call.
 --
 -- Each runs in the background, one at a time (`session.enqueue`): the editor
 -- stays usable while rift talks to docker, and the project is read when the
@@ -38,14 +38,33 @@ end, {
   desc = 'rift: connect to the bound container, restarting stale servers',
 })
 
-vim.api.nvim_create_user_command('RiftDisconnect', function(opts)
+vim.api.nvim_create_user_command('RiftDisconnect', function()
   local session = require('rift.session')
   session.enqueue(nil, function()
-    session.disconnect(nil, { forget = opts.bang })
+    session.disconnect()
   end, { waiting = WAITING })
 end, {
-  bang = true,
-  desc = 'rift: stop rift servers (with ! also drop the binding)',
+  desc = 'rift: stop rift servers, keeping the binding',
+})
+
+vim.api.nvim_create_user_command('RiftCleanup', function()
+  local root = require('rift.config').root()
+  -- Asked before queueing: it deletes a file the developer may have edited
+  -- by hand, and the answer should not wait behind a connect.
+  local answer = vim.fn.confirm(
+    'rift: stop servers and remove .rift.json and cached rift data for ' .. root .. '?',
+    '&Yes\n&No',
+    2
+  )
+  if answer ~= 1 then
+    return
+  end
+  local session = require('rift.session')
+  session.enqueue(nil, function()
+    session.cleanup(root)
+  end, { waiting = WAITING })
+end, {
+  desc = "rift: disconnect and remove .rift.json and this project's cached data",
 })
 
 -- No `VimLeavePre` autocmd, deliberately: Neovim closing each client's stdin

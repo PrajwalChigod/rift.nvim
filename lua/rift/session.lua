@@ -668,12 +668,11 @@ local function own_containers(cfg, root)
 end
 
 --- Stop every rift client, make sure their containers are really gone and
---- drop the binding. Not needed on a normal quit -- closing stdin does the
---- same thing without rift running any code.
+--- drop the binding from memory. `.rift.json` is left alone, so the next
+--- Neovim connects again. Not needed on a normal quit -- closing stdin does
+--- the same thing without rift running any code.
 ---@param root string?
----@param opts { forget: boolean? }?
-function M.disconnect(root, opts)
-  opts = opts or {}
+function M.disconnect(root)
   root = root or (state and state.root) or config.root()
   -- Prefer the bound cfg: it is the one whose `docker.bin` started the
   -- containers, and it works even if `.rift.json` has since been broken.
@@ -687,8 +686,8 @@ function M.disconnect(root, opts)
   guard.release_all()
 
   -- Only a session that bound something can have containers of its own, so
-  -- an unbound `:RiftDisconnect` (a stray keypress, or `!` to drop a
-  -- binding) makes no docker call at all.
+  -- an unbound `:RiftDisconnect` or `:RiftCleanup` makes no docker call at
+  -- all.
   if bound and cfg then
     async.wait(M.shutdown_timeout(), function()
       return #own_containers(cfg, root) == 0
@@ -713,14 +712,54 @@ function M.disconnect(root, opts)
   reported = {}
   reported_foreign = {}
   pcall(vim.api.nvim_del_augroup_by_name, FOREIGN_GROUP)
+end
 
-  if opts.forget then
-    local written = config.update(root, function(tbl)
-      tbl.container = nil
-    end)
-    if written then
-      log.info('rift: unbound; run :RiftInit to bind again')
+--- Disconnect, then remove what rift keeps for this project: `.rift.json`,
+--- the line it added to `.git/info/exclude`, the env file of the bound
+--- container and the files fetched out of its image.
+---
+--- The server binaries under `bin/` stay: every project on this machine
+--- shares them, and gopls takes minutes to build again. Removing an env file
+--- or fetched files another project also uses costs nothing but a refetch:
+--- `run.argv` writes the env file again on every launch, and fetched files
+--- are a cache.
+---@param root string?
+function M.cleanup(root)
+  root = root or (state and state.root) or config.root()
+
+  -- Read before `disconnect` drops the session. The live app is newer than
+  -- the file when a connect noticed a restart the file has not caught up on.
+  local stored = {}
+  if vim.fn.filereadable(config.path(root)) == 1 then
+    stored = (config.load(root) or {}).container or {}
+  end
+  local app = (state and state.root == root and state.app) or {}
+  local id = app.id or stored.id
+  local image = app.image or stored.image
+
+  M.disconnect(root)
+
+  local removed = {}
+  if config.remove(root) then
+    removed[#removed + 1] = '.rift.json'
+  end
+  if config.unexclude(root) then
+    removed[#removed + 1] = 'its .git/info/exclude entry'
+  end
+  if id and id ~= '' and os.remove(run.cache_dir() .. '/env/' .. id) then
+    removed[#removed + 1] = 'the env file'
+  end
+  if image and image ~= '' then
+    local dir = remote.cache_dir({ image = image })
+    if vim.fn.isdirectory(dir) == 1 and vim.fn.delete(dir, 'rf') == 0 then
+      removed[#removed + 1] = 'cached dependency files'
     end
+  end
+
+  if #removed == 0 then
+    log.info('rift: nothing to clean up')
+  else
+    log.info('rift: removed ' .. table.concat(removed, ', ') .. '; run :RiftInit to start again')
   end
 end
 
