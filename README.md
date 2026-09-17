@@ -1,4 +1,4 @@
-# rift.nvim
+<h1 align="center" id="riftnvim">rift.nvim</h1>
 
 Container-aware tooling for Neovim.
 
@@ -17,7 +17,7 @@ anything into your container.
 Then open a file. The server attaches, resolving imports from the image, and
 `gd` works — on your own code and into your dependencies.
 
-## Requirements
+<h2 align="center" id="requirements">Requirements</h2>
 
 - Neovim 0.12+ (rift uses `vim.lsp.config`/`vim.lsp.enable`)
 - A `docker` CLI that can reach a daemon — Docker Desktop, colima, podman or a
@@ -25,7 +25,7 @@ Then open a file. The server attaches, resolving imports from the image, and
 - A container for the project. It need not bind-mount the project, and need
   not be running.
 
-## Install
+<h2 align="center" id="install">Install</h2>
 
 With [lazy.nvim](https://github.com/folke/lazy.nvim):
 
@@ -39,7 +39,7 @@ startup, as this spec does, rather than on `VeryLazy`: until it has connected
 it holds back the servers it runs, so your own config cannot start them from
 the host first.
 
-## Your LSP config
+<h2 align="center" id="your-lsp-config">Your LSP config</h2>
 
 rift registers each server it runs itself, so it works with no LSP config at
 all. If you have one, keep it: rift contributes the `cmd` and the few fields
@@ -64,7 +64,7 @@ deprecated in nvim-lspconfig; move those servers to `vim.lsp.config()` and
 Servers rift has no adapter for (see [Servers](#servers)) are left alone and
 keep running on the host.
 
-## Use
+<h2 align="center" id="use">Use</h2>
 
 | Command | |
 |---|---|
@@ -76,7 +76,7 @@ keep running on the host.
 `:checkhealth rift` and `:checkhealth rift.lsp` explain anything that is not
 working.
 
-## Footprint
+<h2 align="center" id="footprint">Footprint</h2>
 
 - **Host** — a cache under `stdpath('cache')/rift/`
 - **Project** — one `.rift.json`, which rift offers to add to
@@ -94,7 +94,7 @@ One container per running server appears in `docker ps`, named
 `rift-<project>-<server>-<nvim-pid>`. It uses your app image's layers, so it
 costs almost no disk, and it dies when Neovim closes its stdin.
 
-## Servers
+<h2 align="center" id="servers">Servers</h2>
 
 | Language | Server |
 |---|---|
@@ -157,13 +157,13 @@ written into your container, and nothing needs a shell, so it still works on
 a distroless image. Those logs are one file per hour of use and biome removes
 none of them, so rift prunes anything older than a week on each connect.
 
-## Compared with devcontainers
+<h2 align="center" id="compared-with-devcontainers">Compared with devcontainers</h2>
 
 devcontainer-based plugins own the container lifecycle: they build and start
 one from `devcontainer.json`. rift is the Neovim equivalent of VS Code's
 *Attach to Running Container* — it takes the container you already have and
 puts tooling next to it.
 
-## Documentation
+<h2 align="center" id="documentation">Documentation</h2>
 
 `:h rift.nvim`
