@@ -746,8 +746,12 @@ Three cases the hold does not cover, which rift can only repair:
 - rift could not connect (daemon stopped, container removed), or did not
   within |rift-hold_timeout|. It releases the servers, so you still have
   them, from the host.
-- A server started with `vim.lsp.start()` directly. |:RiftConnect|
-  replaces it.
+- A server started with `vim.lsp.start()` directly, which includes
+  nvim-lspconfig's legacy `require('lspconfig').<server>.setup{}`.
+  |:RiftConnect| replaces it, but the next buffer may start another; rift
+  does not support that setup. Configure the server with
+  |vim.lsp.config()| and |vim.lsp.enable()| instead -- nvim-lspconfig's
+  `lsp/` configs work with rift.
 
 For most servers that is a moment of wrong diagnostics. For two it is more,
 because the host server works on your project from the host:
