@@ -19,8 +19,7 @@ Then open a file. The server attaches, resolving imports from the image, and
 
 ## Requirements
 
-- Neovim 0.12+ (rift uses `vim.lsp.config`/`vim.lsp.enable` and never calls
-  nvim-lspconfig)
+- Neovim 0.12+ (rift uses `vim.lsp.config`/`vim.lsp.enable`)
 - A `docker` CLI that can reach a daemon — Docker Desktop, colima, podman or a
   remote engine
 - A container for the project. It need not bind-mount the project, and need
@@ -39,6 +38,31 @@ automatically at startup for projects that are already bound. Load rift at
 startup, as this spec does, rather than on `VeryLazy`: until it has connected
 it holds back the servers it runs, so your own config cannot start them from
 the host first.
+
+## Your LSP config
+
+rift registers each server it runs itself, so it works with no LSP config at
+all. If you have one, keep it: rift contributes the `cmd` and the few fields
+the container needs, and your `on_attach`, keymaps, capabilities and
+`settings` still apply.
+
+| Your setup | Works with rift |
+|---|---|
+| `vim.lsp.config()` / `vim.lsp.enable()`, anywhere — at startup or in a `FileType` callback | yes |
+| `lsp/<server>.lua` files on your runtimepath | yes |
+| [nvim-lspconfig](https://github.com/neovim/nvim-lspconfig)'s `lsp/` configs, enabled with `vim.lsp.enable()` | yes |
+| mason-lspconfig's automatic enable, which calls `vim.lsp.enable()` | yes |
+| `require('lspconfig').<server>.setup{}` — the legacy framework | **no** |
+| `vim.lsp.start()` called directly | **no** |
+
+The last two start servers without going through `vim.lsp.config`, so rift
+cannot stop them starting on the host. `:RiftConnect` replaces a host client
+it finds, but the next buffer may start another. The legacy `setup{}` is
+deprecated in nvim-lspconfig; move those servers to `vim.lsp.config()` and
+`vim.lsp.enable()`.
+
+Servers rift has no adapter for (see [Servers](#servers)) are left alone and
+keep running on the host.
 
 ## Use
 
