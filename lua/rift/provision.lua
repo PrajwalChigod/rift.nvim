@@ -89,19 +89,14 @@ end
 --- artifacts, and the cache outlives both the tooling container and a
 --- `docker compose down -v`.
 ---
---- The basename is for a human reading `du` or `docker inspect`; the digest
---- is what makes it unique, since two checkouts may share a name.
+--- Keyed by `run.project_key`, the same segment the env files use.
 ---@param kind string cache subdirectory, e.g. `"target"` or `"index"`
 ---@param root string host project path
 ---@param scope string? extra segment, for state that is not portable between
 ---  platforms -- cargo artifacts are per target triple, an index is not
 ---@return string host_dir
 function M.project_dir(kind, root, scope)
-  local key = string.format(
-    '%s-%s',
-    run.sanitise(vim.fs.basename(vim.fs.normalize(root))),
-    vim.fn.sha256(root):sub(1, 12)
-  )
+  local key = run.project_key(root)
 
   local parts = { run.cache_dir(), kind }
   if scope and scope ~= '' then

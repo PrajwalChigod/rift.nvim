@@ -270,6 +270,88 @@ describe('rift integration (rust, rust-analyzer)', function()
     vim.api.nvim_set_current_buf(main_buf)
   end)
 
+  -- Docker reads the env file when the container starts, not when rift
+  -- builds the argv. A restart Neovim does on its own runs the argv rift
+  -- registered, so anything that wrote the file in between -- a
+  -- `:RiftConnect`, another server, a probe -- would decide the server's
+  -- environment. The build-directory test checks straight after the first
+  -- attach, the one moment that was always right.
+  --
+  -- Last but one: a server that lost the variable is taken down below, and
+  -- the tests that read diagnostics expect the long-running one.
+  it('keeps CARGO_TARGET_DIR when Neovim restarts the server after :RiftConnect', function()
+    ensure_attached()
+    local target_dir = require('rift.languages.rust').TARGET_DIR
+
+    -- In the background. A client stopped before it finishes would be
+    -- attached afresh by it, rewriting the file and hiding what this is for.
+    vim.cmd('RiftConnect')
+    wait_for(':RiftConnect to finish', function()
+      return not require('rift.session').busy()
+    end)
+
+    local name = require('rift.lsp').attached.rust_analyzer.container
+    local before = sh('docker', 'inspect', name, '--format', '{{.Id}}')
+
+    local old = assert(server())
+    old:stop()
+    wait_for('the rust_analyzer client to exit', function()
+      return old:is_stopped() and server() == nil
+    end)
+
+    -- Neovim's own start path: the registered argv, no `lsp.attach`.
+    vim.api.nvim_exec_autocmds('FileType', { buffer = main_buf })
+    wait_for('rust_analyzer to start again', function()
+      return server() ~= nil
+    end)
+    local c = assert(server())
+
+    local env
+    wait_for('the restarted tooling container', function()
+      local out, code = sh('docker', 'inspect', name, '--format', '{{.Id}} {{json .Config.Env}}')
+      local id, json = out:match('^(%S+) (.*)$')
+      env = json
+      return code == 0 and id ~= before
+    end)
+
+    -- Let `cargo check` run in the restarted server, so a build pointed at
+    -- the wrong directory has had the chance to land there. rustc's own
+    -- diagnostics arrive only through cargo; rust-analyzer's carry its name.
+    local ns = vim.lsp.diagnostic.get_namespace(c.id, false)
+    local saved = 0
+    wait_for('cargo check to report through the restarted server', function()
+      if vim.uv.now() - saved > 15000 then
+        vim.api.nvim_buf_call(main_buf, function()
+          vim.cmd('silent write!')
+        end)
+        saved = vim.uv.now()
+      end
+      for _, d in ipairs(vim.diagnostic.get(main_buf, { namespace = ns })) do
+        if d.source == 'rustc' then
+          return true
+        end
+      end
+      return false
+    end)
+
+    local kept = env:find('"CARGO_TARGET_DIR=' .. target_dir .. '"', 1, true) ~= nil
+    local leaked = vim.fn.isdirectory(FIXTURE .. '/target') == 1
+    -- `target/` is not gitignored, and the build-directory test above would
+    -- fail on it in the next run, so never leave one behind. A server that
+    -- lost the variable would write it again on the next save: take it down
+    -- first, and the tests after this one attach a fresh one.
+    if not kept or leaked then
+      c:stop()
+      wait_for('the misconfigured rust_analyzer client to exit', function()
+        return c:is_stopped()
+      end)
+    end
+    vim.fn.delete(FIXTURE .. '/target', 'rf')
+
+    assert.is_true(kept, 'rust-analyzer restarted without CARGO_TARGET_DIR: ' .. env)
+    assert.is_false(leaked, 'rust-analyzer built into the project after the restart')
+  end)
+
   it('takes the tooling container down when the client stops', function()
     ensure_attached()
 

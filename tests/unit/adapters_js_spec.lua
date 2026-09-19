@@ -238,6 +238,7 @@ describe('rift.run extra_mounts', function()
       entrypoint = '/opt/rift/ts/tsc',
       args = { '--lsp' },
       name = 'rift-web-tsc-1',
+      server = 'tsc',
       bin_mount = '/cache/bin/linux-arm64',
       extra_mounts = extra,
     })

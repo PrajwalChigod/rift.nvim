@@ -122,6 +122,35 @@ describe('rift.adapters.lsp.rust_analyzer', function()
     assert.is_true(vim.tbl_contains(vim.fn.readfile(envfile), 'CARGO_TARGET_DIR=' .. TARGET))
   end)
 
+  -- The file is read when the container starts, which is later than this:
+  -- on the first `.rs` buffer, and again on every restart. Anything that
+  -- runs a container in between must leave it alone.
+  it('keeps CARGO_TARGET_DIR through another server and a probe', function()
+    local conf = inject({
+      env = { CARGO_TARGET_DIR = TARGET },
+      extra_mounts = { { source = cache .. '/target', dst = TARGET } },
+    })
+    local envfile = conf.cmd[vim.fn.index(conf.cmd, '--env-file') + 2]
+
+    local ty = assert(adapters.get('ty'))
+    ty.inject({
+      cfg = cfg(),
+      app = APP,
+      root = ROOT,
+      resolved = { language = 'python', env = {}, workdir = ROOT, info = {} },
+      server_bin = '/opt/rift/ty',
+      name = run.name(ROOT, 'ty'),
+      bin_mount = '/cache/bin/linux-arm64',
+      extra_mounts = {},
+    })
+    local _, restore = H.stub_system({ { entrypoint = 'rustc' } })
+    local ok, err = pcall(run.probe, cfg(), APP, ROOT, 'rustc', { '--print', 'sysroot' })
+    restore()
+    assert.is_true(ok, err)
+
+    assert.is_true(vim.tbl_contains(vim.fn.readfile(envfile), 'CARGO_TARGET_DIR=' .. TARGET))
+  end)
+
   it('mounts nothing extra when the app already set CARGO_TARGET_DIR', function()
     local conf = inject({ env = {}, extra_mounts = {} })
     for _, bind in ipairs(binds(conf.cmd)) do

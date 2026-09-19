@@ -344,6 +344,14 @@ describe('rift.adapters.lsp', function()
       assert.same({}, conf.settings)
     end)
 
+    it("writes the server's env to a file named after the adapter", function()
+      local conf = adapters.config(ctx, fake)
+      local path = conf.cmd[index_of(conf.cmd, '--env-file') + 1]
+
+      assert.equals(run.env_dir(ROOT, APP.id) .. '/fake', path)
+      assert.is_true(vim.tbl_contains(vim.fn.readfile(path), 'X=1'))
+    end)
+
     it('nulls processId only for a server that watches the client pid', function()
       assert.is_nil(adapters.config(ctx, fake).before_init)
 
@@ -420,6 +428,7 @@ describe('rift.adapters.lsp.ty', function()
         args = { 'server' },
         env = {},
         name = 'rift-proj-ty-1',
+        server = 'ty',
         bin_mount = c.bin_mount,
       }),
       conf.cmd
@@ -440,7 +449,7 @@ describe('rift.adapters.lsp.ty', function()
     c.resolved.env = { PYTHONPATH = '/opt/rift/lib/python' }
     ty.inject(c)
 
-    local lines = vim.fn.readfile(cache .. '/env/' .. APP.id)
+    local lines = vim.fn.readfile(run.env_dir(ROOT, APP.id) .. '/ty')
     assert.is_true(vim.tbl_contains(lines, 'PYTHONPATH=/opt/rift/lib/python'))
   end)
 

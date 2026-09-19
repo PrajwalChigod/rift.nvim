@@ -100,7 +100,6 @@ describe('rift.session', function()
       owns_config = lsp.owns_config,
       remote_setup = remote.setup,
       remote_teardown = remote.teardown,
-      envfile = run.envfile,
       cache_dir = run.cache_dir,
       notify = vim.notify,
       config_root = config.root,
@@ -162,9 +161,6 @@ describe('rift.session', function()
     remote.setup = function() end
     remote.teardown = function() end
 
-    run.envfile = function()
-      return cache .. '/env/stub'
-    end
     run.cache_dir = function()
       return cache
     end
@@ -194,7 +190,6 @@ describe('rift.session', function()
     lsp.foreign_clients = originals.foreign_clients
     remote.setup = originals.remote_setup
     remote.teardown = originals.remote_teardown
-    run.envfile = originals.envfile
     run.cache_dir = originals.cache_dir
     vim.notify = originals.notify
     config.root = originals.config_root
@@ -215,6 +210,15 @@ describe('rift.session', function()
     return vim.tbl_filter(function(n)
       return n.msg:find(needle, 1, true) ~= nil
     end, notifications)
+  end
+
+  ---@param path string
+  ---@return string
+  local function slurp(path)
+    local f = assert(io.open(path, 'rb'))
+    local content = f:read('*a')
+    f:close()
+    return content
   end
 
   --- Every docker call whose argv starts with `sub`.
@@ -410,6 +414,51 @@ describe('rift.session', function()
       assert.equals(1, #notified('was restarted'))
       -- and the new id is persisted for the next Neovim
       assert.equals('bbb222bbb222', config.load(root).container.id)
+    end)
+
+    it("never rewrites a server's env file", function()
+      write_config(bound_config())
+      vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
+      assert.is_true(session.connect(root))
+      -- What `lsp.attach` writes through `run.argv`; the stubbed attach
+      -- writes nothing.
+      local env = run.envfile(nil, resolved_app, { X = '1' }, { project = root, server = 'ty' })
+      local before = slurp(env)
+
+      assert.is_true(session.connect(root))
+      assert.is_true(session.connect(root))
+
+      assert.equals(before, slurp(env))
+      assert.same({ 'ty' }, vim.fn.readdir(vim.fs.dirname(env)))
+    end)
+
+    it('removes the env files of the container it was bound to before', function()
+      write_config(bound_config())
+      vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
+      assert.is_true(session.connect(root))
+      local old = run.envfile(nil, resolved_app, nil, { project = root, server = 'ty' })
+      local other = run.envfile(nil, resolved_app, nil, { project = root .. '-b', server = 'ty' })
+
+      resolved_app = app_table({ id = 'bbb222bbb222' })
+      local new = run.envfile(nil, resolved_app, nil, { project = root, server = 'ty' })
+      assert.is_true(session.connect(root))
+
+      assert.equals(0, vim.fn.isdirectory(vim.fs.dirname(old)))
+      assert.equals(1, vim.fn.filereadable(new))
+      -- Another project's, bound to the same container.
+      assert.equals(1, vim.fn.filereadable(other))
+    end)
+
+    it('removes them when .rift.json already names the new container', function()
+      -- `:RiftInit <other>`, or another Neovim, wrote the new id first, so
+      -- nothing here looks restarted. The old container's files still go.
+      write_config(bound_config({ container = { id = 'bbb222bbb222' } }))
+      resolved_app = app_table({ id = 'bbb222bbb222' })
+      local old = run.envfile(nil, app_table(), nil, { project = root, server = 'ty' })
+
+      assert.is_true(session.connect(root))
+
+      assert.equals(0, vim.fn.isdirectory(vim.fs.dirname(old)))
     end)
 
     it('restarts the servers and drops the file cache when the image changed', function()
@@ -776,12 +825,11 @@ describe('rift.session', function()
       return root .. '/.git/info/exclude'
     end
 
-    it('disconnects and removes the config, exclude entry, env file and fetched files', function()
+    it('disconnects and removes the config, exclude entry, env files and fetched files', function()
       write_config(bound_config({ languages = { enabled = { 'python' } } }))
       assert.is_true(session.connect(root))
       vim.fn.writefile({ '# git ls-files --others', '.rift.json', '*.swp' }, exclude_file())
-      vim.fn.mkdir(cache .. '/env', 'p')
-      vim.fn.writefile({ 'SECRET=1' }, cache .. '/env/aaa111aaa111')
+      local env = run.envfile(nil, app_table(), { SECRET = '1' }, { project = root, server = 'ty' })
       local files = remote.cache_dir({ image = IMAGE })
       vim.fn.mkdir(files .. '/usr/lib', 'p')
       vim.fn.mkdir(cache .. '/bin/linux-arm64', 'p')
@@ -792,7 +840,8 @@ describe('rift.session', function()
       assert.is_nil(session.current())
       assert.equals(0, vim.fn.filereadable(config.path(root)))
       assert.same({ '# git ls-files --others', '*.swp' }, vim.fn.readfile(exclude_file()))
-      assert.equals(0, vim.fn.filereadable(cache .. '/env/aaa111aaa111'))
+      assert.equals(0, vim.fn.filereadable(env))
+      assert.equals(0, vim.fn.isdirectory(run.env_dir(root)))
       assert.equals(0, vim.fn.isdirectory(files))
       -- Shared by every project on the machine.
       assert.equals(1, vim.fn.isdirectory(cache .. '/bin/linux-arm64'))
@@ -801,14 +850,26 @@ describe('rift.session', function()
 
     it('works without a connected session, reading the binding from the file', function()
       write_config(bound_config())
-      vim.fn.mkdir(cache .. '/env', 'p')
-      vim.fn.writefile({ 'SECRET=1' }, cache .. '/env/aaa111aaa111')
+      local env = run.envfile(nil, app_table(), { SECRET = '1' }, { project = root, server = 'ty' })
 
       session.cleanup(root)
 
       assert.same({}, docker_calls)
       assert.equals(0, vim.fn.filereadable(config.path(root)))
-      assert.equals(0, vim.fn.filereadable(cache .. '/env/aaa111aaa111'))
+      assert.equals(0, vim.fn.filereadable(env))
+    end)
+
+    it("removes every container's env files for this project, and no other's", function()
+      write_config(bound_config())
+      run.envfile(nil, app_table(), nil, { project = root, server = 'ty' })
+      run.envfile(nil, app_table({ id = 'ccc333ccc333' }), nil, { project = root, server = 'ty' })
+      local other = run.envfile(nil, app_table(), nil, { project = root .. '-b', server = 'ty' })
+
+      session.cleanup(root)
+
+      assert.equals(0, vim.fn.isdirectory(run.env_dir(root)))
+      assert.equals(1, vim.fn.filereadable(other))
+      assert.equals(1, #notified('the env files'))
     end)
 
     it('says so when there is nothing to clean up', function()

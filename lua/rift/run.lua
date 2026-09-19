@@ -151,17 +151,55 @@ local function write_private(path, content)
   return true, nil
 end
 
---- Write the env file for `app` (its `.Config.Env` plus `extra`) under the
---- cache and return its path. Env never goes on argv: `.Config.Env` carries
+--- `<basename>-<sha256 prefix>` of a project root: the segment every
+--- per-project directory in the cache is keyed by. The basename is for a
+--- human reading `du` or `docker inspect`; the digest is what makes it
+--- unique, since two checkouts may share a name.
+---@param root string host project path
+---@return string
+function M.project_key(root)
+  return string.format(
+    '%s-%s',
+    M.sanitise(vim.fs.basename(vim.fs.normalize(root))),
+    vim.fn.sha256(root):sub(1, 12)
+  )
+end
+
+--- Where the env files for `root` live: `<cache>/env/<project-key>`, or the
+--- subdirectory for one container when `app_id` is given. Keyed by project
+--- so `:RiftCleanup` can remove every one of them, and by container so a
+--- connect can drop those of a container the project is no longer bound to.
+---@param root string host project path
+---@param app_id string?
+---@return string
+function M.env_dir(root, app_id)
+  local dir = string.format('%s/env/%s', M.cache_dir(), M.project_key(root))
+  if app_id then
+    dir = dir .. '/' .. app_id:sub(1, 12)
+  end
+  return dir
+end
+
+--- Write `opts.server`'s env file for `app` (its `.Config.Env` plus `extra`)
+--- and return its path. Env never goes on argv: `.Config.Env` carries
 --- secrets and argv is visible in `ps`. `argv()` calls this; callers do not.
+---
+--- One file per server, never shared. Docker reads the file only when the
+--- container starts -- lazily on a matching `FileType`, and again on every
+--- restart -- so a shared file would start a server with whatever the last
+--- writer left in it: another server's `extra`, or a probe's none.
 ---@param _cfg table unused today; reserved so the signature matches `argv`
 ---@param app table from `container.inspect`
 ---@param extra table<string, string>?
+---@param opts { project: string, server: string }
 ---@return string path
-function M.envfile(_cfg, app, extra)
-  local dir = M.cache_dir() .. '/env'
+function M.envfile(_cfg, app, extra, opts)
+  if not (opts and opts.project and opts.server) then
+    error('rift.run: envfile needs opts.project and opts.server')
+  end
+  local dir = M.env_dir(opts.project, app.id)
   vim.fn.mkdir(dir, 'p')
-  local path = dir .. '/' .. app.id
+  local path = dir .. '/' .. M.sanitise(opts.server)
 
   local lines = {}
   for _, kv in ipairs(merge_env(app.env, extra)) do
@@ -260,7 +298,7 @@ end
 
 ---@param spec table
 local function validate(spec)
-  for _, key in ipairs({ 'app', 'project', 'entrypoint', 'name', 'bin_mount' }) do
+  for _, key in ipairs({ 'app', 'project', 'entrypoint', 'name', 'bin_mount', 'server' }) do
     if spec[key] == nil or spec[key] == '' then
       error('rift.run: spec.' .. key .. ' is required')
     end
@@ -282,7 +320,8 @@ end
 ---@param cfg table from `config.load`
 ---@param spec table
 ---  `app` (from `container.inspect`), `project` (host path), `entrypoint`,
----  `name` and `bin_mount` are required; `args` (string[]), `env`
+---  `name`, `bin_mount` and `server` (the short name whose env file this
+---  is: the adapter name for LSP) are required; `args` (string[]), `env`
 ---  (table<string, string>), `extra_mounts`
 ---  (`{ volume | source, dst, readonly? }[]`) and
 ---  `share_pid` (boolean, Phase 2) are optional.
@@ -291,7 +330,7 @@ function M.argv(cfg, spec)
   validate(spec)
   local app = spec.app
   local project = spec.project
-  local envfile = M.envfile(cfg, app, spec.env)
+  local envfile = M.envfile(cfg, app, spec.env, { project = project, server = spec.server })
 
   local argv = {
     cfg.docker.bin,
@@ -403,6 +442,8 @@ function M.probe(cfg, app, root, entrypoint, args, opts)
     entrypoint = entrypoint,
     args = args or {},
     name = opts.name or M.name(root, 'probe-' .. vim.fs.basename(entrypoint)),
+    -- A file of its own, so a probe never rewrites a server's.
+    server = 'probe',
     -- A probe reads nothing from `/opt/rift`, but `argv` always mounts it.
     bin_mount = opts.bin_mount or M.bin_mount(app),
     -- A probe that asks about the project's dependencies has to see them

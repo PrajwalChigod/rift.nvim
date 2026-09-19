@@ -359,6 +359,7 @@ function M.config(ctx, adapter, spec)
       args = spec.args or {},
       env = ctx.resolved.env,
       name = ctx.name,
+      server = adapter.name,
       bin_mount = ctx.bin_mount,
       extra_mounts = ctx.extra_mounts,
     }),

@@ -161,16 +161,29 @@ local function pid_alive(pid)
   return type(err) == 'string' and err:match('^EPERM') ~= nil
 end
 
---- Rewrite the app's env file so the next `docker run` sees the container's
---- current environment. Adapter additions go in when `lsp.attach` builds the
---- argv; this is the baseline refresh for a session whose clients already
---- run.
----@param cfg table
+--- Delete the env files of every container `root` was bound to before
+--- `app`. Each is a copy of that container's environment, secrets included,
+--- and nothing will read it again: a container reads its env file only when
+--- it starts, and every start from here on is against `app`.
+---
+--- Nothing here writes `app`'s own files. Each server's is written by its
+--- own `run.argv` when it attaches, and a server that is already running
+--- never reads its file again -- its container's environment cannot change
+--- without the container id changing too.
+---
+--- Keeps whatever belongs to `app` and removes everything else, rather than
+--- only the id `.rift.json` last recorded, so it holds however the change was
+--- noticed: a restart, a `:RiftInit` to another container, or another Neovim
+--- that updated the file first.
+---@param root string
 ---@param app table
-local function refresh_env(cfg, app)
-  local ok, err = pcall(run.envfile, cfg, app)
-  if not ok then
-    log.warn(tostring(err))
+local function prune_env(root, app)
+  local dir = run.env_dir(root)
+  local keep = vim.fs.basename(run.env_dir(root, app.id))
+  for name in vim.fs.dir(dir) do
+    if name ~= keep then
+      vim.fn.delete(dir .. '/' .. name, 'rf')
+    end
   end
 end
 
@@ -603,7 +616,7 @@ function M.connect(root, opts)
     evict_file_cache(stored.image)
   end
 
-  refresh_env(cfg, app)
+  prune_env(root, app)
 
   if state and (rebuilt or restarted) then
     -- The tooling containers joined the old container's namespaces, which
@@ -725,26 +738,24 @@ function M.disconnect(root)
 end
 
 --- Disconnect, then remove what rift keeps for this project: `.rift.json`,
---- the line it added to `.git/info/exclude`, the env file of the bound
---- container and the files fetched out of its image.
+--- the line it added to `.git/info/exclude`, its env files and the files
+--- fetched out of the bound image.
 ---
 --- The server binaries under `bin/` stay: every project on this machine
---- shares them, and gopls takes minutes to build again. Removing an env file
---- or fetched files another project also uses costs nothing but a refetch:
---- `run.argv` writes the env file again on every launch, and fetched files
---- are a cache.
+--- shares them, and gopls takes minutes to build again. Removing fetched
+--- files another project also uses costs nothing but a refetch: they are a
+--- cache.
 ---@param root string?
 function M.cleanup(root)
   root = root or (state and state.root) or config.root()
 
   -- Read before `disconnect` drops the session. The live app is newer than
-  -- the file when a connect noticed a restart the file has not caught up on.
+  -- the file when a connect noticed a rebuild the file has not caught up on.
   local stored = {}
   if vim.fn.filereadable(config.path(root)) == 1 then
     stored = (config.load(root) or {}).container or {}
   end
   local app = (state and state.root == root and state.app) or {}
-  local id = app.id or stored.id
   local image = app.image or stored.image
 
   M.disconnect(root)
@@ -756,8 +767,11 @@ function M.cleanup(root)
   if config.unexclude(root) then
     removed[#removed + 1] = 'its .git/info/exclude entry'
   end
-  if id and id ~= '' and os.remove(run.cache_dir() .. '/env/' .. id) then
-    removed[#removed + 1] = 'the env file'
+  -- Every container's, not just the bound one's: each is a copy of an
+  -- environment that may hold secrets.
+  local env_dir = run.env_dir(root)
+  if vim.fn.isdirectory(env_dir) == 1 and vim.fn.delete(env_dir, 'rf') == 0 then
+    removed[#removed + 1] = 'the env files'
   end
   if image and image ~= '' then
     local dir = remote.cache_dir({ image = image })

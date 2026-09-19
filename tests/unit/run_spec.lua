@@ -32,6 +32,10 @@ local APP = {
 local PROJECT = '/Users/me/proj'
 local BIN = '/Users/me/.cache/nvim/rift/bin/linux-arm64'
 
+--- The env file's directory under the cache, spelled out rather than asked
+--- of `run.env_dir`, so a change to the layout fails here.
+local ENV_DIR = '/env/proj-' .. vim.fn.sha256(PROJECT):sub(1, 12) .. '/' .. APP.id:sub(1, 12)
+
 local function base_cfg()
   return { docker = { bin = 'docker', args = {} }, run = { extra_args = {} } }
 end
@@ -43,6 +47,7 @@ local function base_spec(overrides)
     entrypoint = '/opt/rift/ty',
     args = { 'server' },
     name = 'rift-proj-ty-12345',
+    server = 'ty',
     bin_mount = BIN,
   }, overrides or {})
 end
@@ -86,7 +91,7 @@ describe('rift.run', function()
         '--network',
         'container:' .. APP.id,
         '--env-file',
-        cache .. '/env/' .. APP.id,
+        cache .. ENV_DIR .. '/ty',
         '--user',
         '1000:1000',
         '-v',
@@ -192,7 +197,7 @@ describe('rift.run', function()
     end)
 
     it('errors on missing required spec fields', function()
-      for _, key in ipairs({ 'app', 'project', 'entrypoint', 'name', 'bin_mount' }) do
+      for _, key in ipairs({ 'app', 'project', 'entrypoint', 'name', 'bin_mount', 'server' }) do
         local spec = base_spec()
         spec[key] = nil
         assert.has_error(function()
@@ -203,17 +208,24 @@ describe('rift.run', function()
   end)
 
   describe('envfile()', function()
-    it('writes app env under <cache>/env/<app.id> with mode 600', function()
-      local path = run.envfile(base_cfg(), APP)
+    ---@param app table
+    ---@param extra table<string, string>?
+    ---@return string path
+    local function envfile(app, extra)
+      return run.envfile(base_cfg(), app, extra, { project = PROJECT, server = 'ty' })
+    end
 
-      assert.equals(cache .. '/env/' .. APP.id, path)
+    it('writes <cache>/env/<project key>/<container>/<server> with mode 600', function()
+      local path = envfile(APP)
+
+      assert.equals(cache .. ENV_DIR .. '/ty', path)
       local stat = vim.uv.fs_stat(path)
       assert.is_not_nil(stat)
       assert.equals(tonumber('600', 8), bit.band(stat.mode, tonumber('777', 8)))
     end)
 
     it('prepends /opt/rift to the app PATH', function()
-      local path = run.envfile(base_cfg(), APP)
+      local path = envfile(APP)
       local lines = read_lines(path)
 
       assert.is_true(vim.tbl_contains(lines, 'PATH=/opt/rift:/usr/local/bin:/usr/bin:/bin'))
@@ -228,20 +240,20 @@ describe('rift.run', function()
 
     it('falls back to a default PATH when the app has none', function()
       local app = vim.tbl_extend('force', APP, { env = { 'FOO=bar' } })
-      local lines = read_lines(run.envfile(base_cfg(), app))
+      local lines = read_lines(envfile(app))
 
       assert.same({ 'FOO=bar', 'PATH=/opt/rift:/usr/local/bin:/usr/bin:/bin' }, lines)
     end)
 
     it('does not double-prefix /opt/rift on a second write', function()
       local app = vim.tbl_extend('force', APP, { env = { 'PATH=/opt/rift:/usr/bin' } })
-      local lines = read_lines(run.envfile(base_cfg(), app))
+      local lines = read_lines(envfile(app))
 
       assert.same({ 'PATH=/opt/rift:/usr/bin' }, lines)
     end)
 
     it('extra overrides app env by key, keeping the first position', function()
-      local lines = read_lines(run.envfile(base_cfg(), APP, {
+      local lines = read_lines(envfile(APP, {
         VIRTUAL_ENV = '/venv2',
         PYTHONUNBUFFERED = '0',
         NEW = 'x',
@@ -257,7 +269,7 @@ describe('rift.run', function()
 
     it('keeps the last value when app env repeats a key', function()
       local app = vim.tbl_extend('force', APP, { env = { 'A=1', 'B=2', 'A=3' } })
-      local lines = read_lines(run.envfile(base_cfg(), app))
+      local lines = read_lines(envfile(app))
 
       assert.same({ 'A=3', 'B=2', 'PATH=/opt/rift:/usr/local/bin:/usr/bin:/bin' }, lines)
     end)
@@ -265,17 +277,99 @@ describe('rift.run', function()
     it('preserves = inside values', function()
       local app =
         vim.tbl_extend('force', APP, { env = { 'DSN=postgres://u:p@h/db?sslmode=require' } })
-      local lines = read_lines(run.envfile(base_cfg(), app))
+      local lines = read_lines(envfile(app))
 
       assert.equals('DSN=postgres://u:p@h/db?sslmode=require', lines[1])
     end)
 
     it('overwrites an existing file atomically (no temp file left behind)', function()
-      run.envfile(base_cfg(), APP)
-      run.envfile(base_cfg(), APP, { X = '1' })
+      envfile(APP)
+      envfile(APP, { X = '1' })
 
-      local entries = vim.fn.readdir(cache .. '/env')
-      assert.same({ APP.id }, entries)
+      assert.same({ 'ty' }, vim.fn.readdir(cache .. ENV_DIR))
+    end)
+
+    it('refuses to write without knowing the project and the server', function()
+      for _, opts in ipairs({ nil, { project = PROJECT }, { server = 'ty' } }) do
+        assert.has_error(function()
+          run.envfile(base_cfg(), APP, nil, opts)
+        end)
+      end
+    end)
+
+    it('keeps a server name to one path segment', function()
+      local path = run.envfile(base_cfg(), APP, nil, { project = PROJECT, server = '../x y' })
+      assert.equals(cache .. ENV_DIR .. '/..-x-y', path)
+    end)
+  end)
+
+  -- Docker reads an env file only when the container starts, which for an
+  -- LSP server is long after its argv was built and again on every restart.
+  -- A file shared between servers started each one with whatever the last
+  -- writer left: rust-analyzer lost `CARGO_TARGET_DIR` and built into the
+  -- project.
+  describe('one env file per server', function()
+    ---@param argv string[]
+    ---@return string
+    local function envfile_of(argv)
+      return argv[index_of(argv, '--env-file') + 1]
+    end
+
+    it('gives each server a file holding its own extras and no one else', function()
+      local a = envfile_of(run.argv(base_cfg(), base_spec({ server = 'a', env = { X = '1' } })))
+      local b = envfile_of(run.argv(base_cfg(), base_spec({ server = 'b', env = { Y = '2' } })))
+
+      assert.equals(cache .. ENV_DIR .. '/a', a)
+      assert.equals(cache .. ENV_DIR .. '/b', b)
+      assert.is_true(vim.tbl_contains(read_lines(a), 'X=1'))
+      assert.is_false(vim.tbl_contains(read_lines(a), 'Y=2'))
+      assert.is_true(vim.tbl_contains(read_lines(b), 'Y=2'))
+      assert.is_false(vim.tbl_contains(read_lines(b), 'X=1'))
+      for _, path in ipairs({ a, b }) do
+        assert.equals(384, vim.uv.fs_stat(path).mode % 512) -- 0600
+      end
+    end)
+
+    it('gives a probe a file of its own, leaving the servers alone', function()
+      local a = envfile_of(run.argv(base_cfg(), base_spec({ server = 'a', env = { X = '1' } })))
+      local b = envfile_of(run.argv(base_cfg(), base_spec({ server = 'b', env = { Y = '2' } })))
+      local before = { read_lines(a), read_lines(b) }
+
+      local calls, restore = H.stub_system({ { entrypoint = 'rustc' } })
+      local ok, err = pcall(run.probe, base_cfg(), APP, PROJECT, 'rustc', {}, { bin_mount = BIN })
+      restore()
+      assert.is_true(ok, err)
+
+      assert.same(before, { read_lines(a), read_lines(b) })
+      assert.equals(cache .. ENV_DIR .. '/probe', envfile_of(calls[1].argv))
+      assert.equals(384, vim.uv.fs_stat(cache .. ENV_DIR .. '/probe').mode % 512)
+    end)
+
+    it('will not build an argv without knowing whose file to write', function()
+      local spec = base_spec()
+      spec.server = nil
+      local ok, err = pcall(run.argv, base_cfg(), spec)
+      assert.is_false(ok)
+      assert.is_truthy(tostring(err):match('spec%.server is required'), err)
+    end)
+  end)
+
+  describe('project_key()', function()
+    it('is the basename, sanitised, and a digest prefix of the path', function()
+      assert.equals(
+        'my-proj-' .. vim.fn.sha256('/Users/me/my proj'):sub(1, 12),
+        run.project_key('/Users/me/my proj')
+      )
+    end)
+
+    it('is the key provision.project_dir files a project under', function()
+      local dir = require('rift.provision').project_dir('target', PROJECT)
+      assert.equals(vim.fs.basename(dir), run.project_key(PROJECT))
+    end)
+
+    it('is the directory env_dir keeps a project in, with one per container', function()
+      assert.equals(cache .. '/env/' .. run.project_key(PROJECT), run.env_dir(PROJECT))
+      assert.equals(cache .. ENV_DIR, run.env_dir(PROJECT, APP.id))
     end)
   end)
 

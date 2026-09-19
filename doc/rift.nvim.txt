@@ -190,7 +190,7 @@ still running waits for it to finish, and says so.
         this project:
         - `.rift.json`
         - the `.rift.json` line in `.git/info/exclude`
-        - the env file for the bound container, a copy of its environment
+        - the project's env files, copies of its container's environment
           that may hold secrets
         - dependency files fetched out of the bound image
 
@@ -536,7 +536,8 @@ Everything rift downloads or caches lives under `stdpath('cache')/rift/`:
 
     bin/<os>-<arch>/     server binaries, mounted read-only at /opt/rift
     files/<image-id>/    dependency files fetched out of the image
-    env/<container-id>   the environment file, mode 600
+    env/<project>/       environment files, mode 600: one per server, under
+                         the id of the container it was cloned from
     downloads/           release archives and the cached "latest" answer
 
 The architecture is the image's, not the host's: a `linux/amd64` image
