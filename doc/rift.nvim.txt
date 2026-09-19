@@ -515,6 +515,13 @@ immutable image layers, so the cache is valid for the life of the image
 and is dropped when the image changes. Jumping again from inside such a
 buffer works the same way.
 
+A server can also land in a file only its own container has, under a
+mount rift added: clangd's builtin headers and `tsc`'s `lib.*.d.ts` under
+`/opt/rift`, a `node_modules` volume mounted at the project's path, or
+cargo's build output under `/opt/rift-target`. Those open read-only too --
+read from rift's host cache, or fetched from where your container has the
+volume.
+
                                                                   *rift-scope*
 While rift is connected, a server it manages serves only the bound project,
 and the dependency files fetched for it. A file of the same type outside

@@ -253,6 +253,25 @@ describe('rift.session', function()
       assert.same({ 'ty' }, attached)
     end)
 
+    it("hands the shim the tooling containers' mounts, to ask for when it needs them", function()
+      write_config(bound_config())
+      vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
+      local setups = {}
+      remote.setup = function(...)
+        setups[#setups + 1] = { ... }
+      end
+
+      assert.is_true(session.connect(root))
+      assert.is_true(session.connect(root))
+
+      -- A function, not a list: servers attach after the shim is set up,
+      -- and again later on a retry.
+      assert.equals(2, #setups)
+      for _, args in ipairs(setups) do
+        assert.equals(lsp.tooling_mounts, args[4])
+      end
+    end)
+
     it('is a no-op the second time', function()
       write_config(bound_config())
       vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')

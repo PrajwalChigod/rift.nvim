@@ -175,8 +175,69 @@ local function redirect(buf, host)
   end)
 end
 
---- The three-way decision, on a buffer Neovim just created for a path that
---- does not exist on the host.
+--- The tooling containers' own mounts as a `path` map, asked for now rather
+--- than at setup: servers attach, and add mounts, after the shim is up. A
+--- host directory (`/opt/rift`, a build or state directory) is a bind; a
+--- named volume remounted at the project's path is an alias onto the path
+--- the app container has it at, which is where `docker cp` can reach it.
+---@return rift.path.Map?
+local function tooling_map()
+  if not state.tooling then
+    return nil
+  end
+  local entries = {}
+  for _, m in ipairs(state.tooling() or {}) do
+    if m.source then
+      entries[#entries + 1] = { type = 'bind', source = m.source, destination = m.dst }
+    elseif m.volume then
+      for _, am in ipairs(state.app.mounts or {}) do
+        if am.type == 'volume' and am.name == m.volume then
+          entries[#entries + 1] = { type = 'alias', destination = m.dst, alias = am.destination }
+          break
+        end
+      end
+    end
+  end
+  return path.new(entries)
+end
+
+--- Open `file` from a mount only rift's tooling containers have: clangd's
+--- builtin headers and `tsc`'s bundled `lib.*.d.ts` under `/opt/rift`, a
+--- `node_modules` volume at the project's path, the cargo build directory.
+--- Neither the host nor the app container has the file at this path, so the
+--- other cases would leave an empty, writable buffer. Always read-only:
+--- a host-directory mount is rift's cache, not the developer's source.
+---@param buf integer
+---@param file string
+---@return boolean handled
+local function from_tooling(buf, file)
+  local map = tooling_map()
+  if not map then
+    return false
+  end
+
+  local host = map:to_host(file)
+  if host then
+    if vim.fn.filereadable(host) == 0 then
+      return false
+    end
+    log.debug(string.format('rift: read %s from %s', file, host))
+    render(buf, file, vim.fn.readfile(host), state.app)
+    return true
+  end
+
+  local in_app = map:to_app_alias(file)
+  local lines = in_app and M.fetch(state.cfg, state.app, in_app)
+  if not lines then
+    return false
+  end
+  log.debug(string.format('rift: fetched %s as %s', file, in_app))
+  render(buf, file, lines, state.app)
+  return true
+end
+
+--- The decision, on a buffer Neovim just created for a path that does not
+--- exist on the host.
 ---@param args table autocmd args
 local function on_new_file(args)
   local file, buf = args.file, args.buf
@@ -184,6 +245,13 @@ local function on_new_file(args)
     return
   end
   if vim.bo[buf].buftype ~= '' or vim.api.nvim_buf_line_count(buf) > 1 then
+    return
+  end
+
+  -- 0. Under a mount of rift's own, which says exactly where the file is.
+  --    First, because the host may have the directory above it: the empty
+  --    mountpoint of a `node_modules` volume, for one.
+  if from_tooling(buf, file) then
     return
   end
 
@@ -217,11 +285,22 @@ end
 
 --- Install the shim for one bound app container. Idempotent: re-setup
 --- replaces the previous binding's autocmds.
+---
+--- `tooling`, when given, returns the mounts rift adds to its tooling
+--- containers (`lsp.tooling_mounts`). It is a function, asked on each new
+--- buffer, so this module needs to know nothing of which servers run.
 ---@param cfg table
 ---@param app table from `container.inspect`
 ---@param root string host project path
-function M.setup(cfg, app, root)
-  state = { cfg = cfg, app = app, root = root, map = path.new(app.mounts) }
+---@param tooling (fun(): table[])?
+function M.setup(cfg, app, root, tooling)
+  state = {
+    cfg = cfg,
+    app = app,
+    root = root,
+    map = path.new(app.mounts),
+    tooling = tooling,
+  }
 
   local group = vim.api.nvim_create_augroup(AUGROUP, { clear = true })
   vim.api.nvim_create_autocmd('BufNewFile', {

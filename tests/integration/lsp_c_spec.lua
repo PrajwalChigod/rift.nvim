@@ -330,6 +330,57 @@ describe('rift integration (c, clangd)', function()
     vim.api.nvim_set_current_buf(main_buf)
   end)
 
+  it("opens a builtin header from rift's own mount read-only", function()
+    ensure_attached()
+
+    local position
+    for i, line in ipairs(vim.api.nvim_buf_get_lines(main_buf, 0, -1, false)) do
+      local col = line:find('size_t width', 1, true)
+      if col then
+        position = { line = i - 1, character = col + 1 }
+        break
+      end
+    end
+    assert.is_truthy(position, '`size_t` is not in the fixture')
+
+    local location
+    wait_for('a definition for size_t', function()
+      local responses = vim.lsp.buf_request_sync(main_buf, 'textDocument/definition', {
+        textDocument = { uri = vim.uri_from_bufnr(main_buf) },
+        position = position,
+      }, 20000)
+      for _, r in pairs(responses or {}) do
+        local result = r.result
+        if result and not vim.tbl_isempty(result) then
+          location = vim.islist(result) and result[1] or result
+          return true
+        end
+      end
+      return false
+    end)
+
+    -- Not in the app container either: it is part of the clangd package
+    -- rift mounts, so `docker cp` from the app has nothing to give.
+    local file = vim.uri_to_fname(location.uri or location.targetUri)
+    assert.is_truthy(vim.startswith(file, '/opt/rift/'), 'expected a builtin header, got ' .. file)
+
+    local bin_mount
+    for _, a in ipairs(clangd().config.cmd) do
+      bin_mount = a:match('^(.*):/opt/rift:ro$') or bin_mount
+    end
+    local host_copy = bin_mount .. file:sub(#'/opt/rift' + 1)
+
+    vim.lsp.util.show_document(location, 'utf-8', { focus = true })
+    local header = vim.api.nvim_get_current_buf()
+
+    assert.equals(file, vim.api.nvim_buf_get_name(header))
+    assert.is_true(vim.bo[header].readonly, 'the header buffer is writable')
+    assert.is_false(vim.bo[header].modifiable, 'the header buffer is modifiable')
+    assert.same(vim.fn.readfile(host_copy), vim.api.nvim_buf_get_lines(header, 0, -1, false))
+
+    vim.api.nvim_set_current_buf(main_buf)
+  end)
+
   it("indexes into rift's cache, leaving the project empty", function()
     ensure_attached()
 

@@ -9,8 +9,13 @@ local M = {}
 ---@field destination string normalised container path
 ---@field rw boolean?
 
+---@class rift.path.Alias
+---@field destination string normalised path in the container the map is for
+---@field alias string normalised path the same content has in the app container
+
 ---@class rift.path.Map
 ---@field private _mounts rift.path.Mount[]
+---@field private _aliases rift.path.Alias[]
 local Map = {}
 Map.__index = Map
 
@@ -74,10 +79,15 @@ end
 --- Build a map from the app container's mount table (as produced by
 --- `container.inspect`). Only bind mounts take part; volumes have no host
 --- path and are skipped. The result is immutable; rebuild it on each connect.
----@param mounts table[]? entries with `type`, `source`, `destination`
+---
+--- A map of a *tooling* container's mounts may also carry
+--- `{ type = 'alias', destination, alias }` entries: content with no host
+--- path, which the app container has at `alias`. A named volume mounted a
+--- second time at the project's path is one. Only `to_app_alias` reads them.
+---@param mounts table[]? entries with `type`, `source`, `destination`, and `alias` for an alias
 ---@return rift.path.Map
 function M.new(mounts)
-  local binds = {}
+  local binds, aliases = {}, {}
   for _, m in ipairs(mounts or {}) do
     if m.type == 'bind' and type(m.source) == 'string' and type(m.destination) == 'string' then
       binds[#binds + 1] = {
@@ -85,9 +95,14 @@ function M.new(mounts)
         destination = normalize(m.destination),
         rw = m.rw,
       }
+    elseif m.type == 'alias' and type(m.destination) == 'string' and type(m.alias) == 'string' then
+      aliases[#aliases + 1] = {
+        destination = normalize(m.destination),
+        alias = normalize(m.alias),
+      }
     end
   end
-  return setmetatable({ _mounts = binds }, Map)
+  return setmetatable({ _mounts = binds, _aliases = aliases }, Map)
 end
 
 --- The mount whose `side` path is the longest prefix of `p`, or nil.
@@ -135,6 +150,24 @@ function Map:to_host(container_path)
     return nil
   end
   return rebase(normalize(container_path), m.destination, m.source)
+end
+
+--- Container path → the path the same content has in the app container,
+--- through the longest alias mount covering it, or nil when none does.
+---@param container_path string
+---@return string?
+function Map:to_app_alias(container_path)
+  local target = normalize(container_path)
+  local best
+  for _, a in ipairs(self._aliases) do
+    if under(target, a.destination) and (best == nil or #a.destination > #best.destination) then
+      best = a
+    end
+  end
+  if not best then
+    return nil
+  end
+  return rebase(target, best.destination, best.alias)
 end
 
 --- The bind mounts this map was built from, normalised. Read-only.

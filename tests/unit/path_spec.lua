@@ -166,6 +166,47 @@ describe('rift.path', function()
   end)
 end)
 
+describe('rift.path alias mounts', function()
+  local ROOT = '/Users/me/proj'
+  local map = path.new({
+    { type = 'alias', destination = ROOT .. '/node_modules', alias = '/src/node_modules' },
+    { type = 'bind', source = '/cache/bin', destination = '/opt/rift' },
+  })
+
+  it('rebases a path under an alias onto where the app has it', function()
+    assert.equals(
+      '/src/node_modules/nanoid/index.d.ts',
+      map:to_app_alias(ROOT .. '/node_modules/nanoid/index.d.ts')
+    )
+  end)
+
+  it('has no answer for a path outside every alias', function()
+    assert.is_nil(map:to_app_alias(ROOT .. '/src/main.ts'))
+    assert.is_nil(map:to_app_alias(ROOT .. '/node_modules2/x'))
+    assert.is_nil(map:to_app_alias('/opt/rift/clangd/bin/clangd'))
+  end)
+
+  it('keeps aliases out of the host mapping: they have no host path', function()
+    assert.is_nil(map:to_host(ROOT .. '/node_modules/nanoid/index.d.ts'))
+    assert.equals('/cache/bin/clangd/bin/clangd', map:to_host('/opt/rift/clangd/bin/clangd'))
+    assert.equals(1, #map:mounts())
+  end)
+
+  it('takes the longest alias', function()
+    local nested = path.new({
+      { type = 'alias', destination = '/w', alias = '/a' },
+      { type = 'alias', destination = '/w/deep', alias = '/b' },
+    })
+    assert.equals('/b/x', nested:to_app_alias('/w/deep/x'))
+    assert.equals('/a/other/x', nested:to_app_alias('/w/other/x'))
+  end)
+
+  it('skips an alias entry that is missing a side', function()
+    local partial = path.new({ { type = 'alias', destination = '/w' } })
+    assert.is_nil(partial:to_app_alias('/w/x'))
+  end)
+end)
+
 describe('rift.path.under', function()
   it('matches a path against itself and its descendants', function()
     assert.is_true(path.under('/app', '/app'))

@@ -18,11 +18,13 @@ local run = require('rift.run')
 
 local M = {}
 
---- Servers rift attached this session: name → `{ cfg, root, container, cmd }`.
---- `detach` needs the container name to verify it actually died, and
---- `session` (task 09) needs the list to tear everything down. `cmd` is the
---- argv rift registered: Neovim identifies clients and configs by name
---- alone, so one is rift's only if it carries exactly that argv.
+--- Servers rift attached this session: name → `{ cfg, root, container, cmd,
+--- mounts }`. `detach` needs the container name to verify it actually died,
+--- and `session` (task 09) needs the list to tear everything down. `cmd` is
+--- the argv rift registered: Neovim identifies clients and configs by name
+--- alone, so one is rift's only if it carries exactly that argv. `mounts`
+--- are the ones rift adds to the tooling container, in `run.argv`'s
+--- `extra_mounts` shape: see `M.tooling_mounts`.
 M.attached = {}
 
 --- Whether a container with exactly this name exists (running or not).
@@ -484,6 +486,10 @@ function M.attach(cfg, app, root, server_name)
     container = name,
     cmd = conf.cmd,
     filetypes = conf.filetypes,
+    mounts = vim.list_extend(
+      { { source = bin_mount, dst = run.RIFT_BIN, readonly = true } },
+      mounts
+    ),
   }
 
   refresh_open_buffers(cfg, server_name, conf)
@@ -670,6 +676,27 @@ function M.foreign_clients(cfg, root, filter)
     return a.name < b.name
   end)
   return found
+end
+
+--- The mounts rift adds to its tooling containers, across every server it
+--- has attached: `{ volume | source, dst, readonly? }`, one per `dst`.
+---
+--- A server reports paths under them -- clangd's builtin headers under
+--- `/opt/rift`, a declaration in a `node_modules` volume remounted at the
+--- project's path -- that neither the host nor the app container has at
+--- that path. `remote.lua` asks for these to open such a file.
+---@return table[]
+function M.tooling_mounts()
+  local out, seen = {}, {}
+  for _, name in ipairs(vim.fn.sort(vim.tbl_keys(M.attached))) do
+    for _, mount in ipairs(M.attached[name].mounts or {}) do
+      if not seen[mount.dst] then
+        seen[mount.dst] = true
+        out[#out + 1] = vim.deepcopy(mount)
+      end
+    end
+  end
+  return out
 end
 
 --- Every server rift has attached this session.

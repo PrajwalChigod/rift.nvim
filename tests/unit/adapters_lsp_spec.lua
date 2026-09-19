@@ -787,6 +787,49 @@ describe('rift.lsp', function()
     assert.equals(run.name(ROOT, 'ty'), lsp.attached.ty.container)
   end)
 
+  it("records the binary mount it gave the server's container", function()
+    place_binary()
+    stub_system()
+    stub_lsp()
+
+    assert.is_true(lsp.attach(cfg(), APP, ROOT, 'ty'))
+
+    local bin_mount
+    for _, a in ipairs(calls.config[1].conf.cmd) do
+      bin_mount = a:match('^(.*):/opt/rift:ro$') or bin_mount
+    end
+    assert.is_truthy(bin_mount, 'no /opt/rift mount in the argv')
+    assert.same(
+      { { source = bin_mount, dst = '/opt/rift', readonly = true } },
+      lsp.attached.ty.mounts
+    )
+  end)
+
+  it('unions the mounts of every attached server, once per path', function()
+    lsp.attached.clangd = {
+      mounts = {
+        { source = '/cache/bin', dst = '/opt/rift', readonly = true },
+        { source = '/cache/index', dst = ROOT .. '/.cache/clangd' },
+      },
+    }
+    lsp.attached.tsc = {
+      mounts = {
+        { source = '/cache/bin', dst = '/opt/rift', readonly = true },
+        { volume = 'proj_nm', dst = ROOT .. '/node_modules' },
+      },
+    }
+
+    assert.same({
+      { source = '/cache/bin', dst = '/opt/rift', readonly = true },
+      { source = '/cache/index', dst = ROOT .. '/.cache/clangd' },
+      { volume = 'proj_nm', dst = ROOT .. '/node_modules' },
+    }, lsp.tooling_mounts())
+
+    -- A copy: `remote.lua` must not be able to edit what `lsp` recorded.
+    lsp.tooling_mounts()[1].dst = '/elsewhere'
+    assert.equals('/opt/rift', lsp.attached.clangd.mounts[1].dst)
+  end)
+
   it('resolves the language before injecting, in the image', function()
     place_binary()
     stub_system()

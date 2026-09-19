@@ -301,6 +301,58 @@ describe('rift integration (javascript, tsc)', function()
     assert.equals(MAIN, vim.uri_to_fname(location.uri or location.targetUri))
   end)
 
+  it('opens a declaration from the node_modules volume read-only', function()
+    ensure_attached()
+
+    local position
+    for i, line in ipairs(vim.api.nvim_buf_get_lines(main_buf, 0, -1, false)) do
+      local col = line:find('return nanoid()', 1, true)
+      if col then
+        position = { line = i - 1, character = col + 8 }
+        break
+      end
+    end
+    assert.is_truthy(position, 'the call to `nanoid` is not in the fixture')
+
+    local location
+    wait_for('a definition for nanoid', function()
+      local responses = vim.lsp.buf_request_sync(main_buf, 'textDocument/definition', {
+        textDocument = { uri = vim.uri_from_bufnr(main_buf) },
+        position = position,
+      }, 15000)
+      for _, r in pairs(responses or {}) do
+        local result = r.result
+        if result and not vim.tbl_isempty(result) then
+          location = vim.islist(result) and result[1] or result
+          return true
+        end
+      end
+      return false
+    end)
+
+    -- The tooling container sees the volume at the project's path; the
+    -- host has only the empty mountpoint, and the app has it at /src.
+    local file = vim.uri_to_fname(location.uri or location.targetUri)
+    local prefix = FIXTURE .. '/node_modules/'
+    assert.is_truthy(vim.startswith(file, prefix), 'expected a node_modules file, got ' .. file)
+    assert.equals(0, vim.fn.filereadable(file), 'the host has this file, so the shim never ran')
+
+    vim.lsp.util.show_document(location, 'utf-8', { focus = true })
+    local decl = vim.api.nvim_get_current_buf()
+    local in_app = '/src/node_modules/' .. file:sub(#prefix + 1)
+    local expected = sh('docker', 'exec', CONTAINER, 'cat', in_app)
+
+    assert.equals(file, vim.api.nvim_buf_get_name(decl))
+    assert.is_true(vim.bo[decl].readonly, 'the declaration buffer is writable')
+    assert.is_false(vim.bo[decl].modifiable, 'the declaration buffer is modifiable')
+    assert.equals(
+      expected,
+      vim.trim(table.concat(vim.api.nvim_buf_get_lines(decl, 0, -1, false), '\n'))
+    )
+
+    vim.api.nvim_set_current_buf(main_buf)
+  end)
+
   it('takes its tooling container down when the client stops', function()
     ensure_attached()
 

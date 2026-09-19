@@ -19,6 +19,12 @@ int main(void) {
      exercises the out-of-mount shim. */
   printf("%d\n", add(2, riftdep_answer()));
 
+  /* `size_t` is defined by clang's builtin headers, which live beside the
+     clangd binary in rift's `/opt/rift` mount and nowhere else: `gd` onto
+     it exercises a file only the tooling container can see. */
+  size_t width = sizeof(int);
+  (void)width;
+
   /* Planted on purpose: the suite asserts clangd reports it. */
   int wrong = "not an int";
   return wrong;

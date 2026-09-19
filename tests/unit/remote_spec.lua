@@ -242,6 +242,129 @@ describe('rift.remote', function()
     end)
   end)
 
+  -- Paths a server reports under a mount rift gave its tooling container:
+  -- neither the host nor the app container has the file there.
+  describe('mounts only the tooling container has', function()
+    local bin, root, tooling
+
+    before_each(function()
+      bin = scratch()
+      root = vim.uv.fs_realpath(host_project)
+      tooling = { { source = bin, dst = '/opt/rift', readonly = true } }
+      remote.setup(cfg, app, host_project, function()
+        return tooling
+      end)
+    end)
+
+    after_each(function()
+      vim.fn.delete(bin, 'rf')
+    end)
+
+    --- Write `lines` at `rel` under the host side of the binary mount.
+    local function in_bin(rel, lines)
+      vim.fn.mkdir(vim.fs.dirname(bin .. '/' .. rel), 'p')
+      vim.fn.writefile(lines, bin .. '/' .. rel)
+    end
+
+    --- Put a named volume on the app at `/src/node_modules`, and rift's
+    --- second mount of it at the project's path, whose empty mountpoint
+    --- Docker leaves on the host.
+    local function node_modules_volume()
+      app.mounts[#app.mounts + 1] =
+        { type = 'volume', name = 'proj_nm', destination = '/src/node_modules', rw = true }
+      tooling[#tooling + 1] = { volume = 'proj_nm', dst = root .. '/node_modules' }
+      vim.fn.mkdir(root .. '/node_modules', 'p')
+    end
+
+    it("reads clangd's builtin header from the host cache, read-only", function()
+      stub_docker()
+      in_bin('clangd/lib/clang/22/include/stddef.h', { '#define NULL 0' })
+      local file = '/opt/rift/clangd/lib/clang/22/include/stddef.h'
+
+      local buf = open(file)
+
+      assert.same({}, calls)
+      assert.equals(file, vim.api.nvim_buf_get_name(buf))
+      assert.same({ '#define NULL 0' }, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+      assert.equals('acwrite', vim.bo[buf].buftype)
+      assert.is_true(vim.bo[buf].readonly)
+      assert.is_false(vim.bo[buf].modifiable)
+      assert.is_truthy(vim.b[buf].rift_remote)
+    end)
+
+    it("reads tsc's bundled lib the same way", function()
+      -- Measured 2026-09-19 against tsc 7.0.2: `gd` on `toUpperCase` returns
+      -- this `file://` URI, not a `bundled://` one.
+      stub_docker()
+      in_bin('versions/tsc/7.0.2/lib/lib.es5.d.ts', { 'interface String {}' })
+
+      local buf = open('/opt/rift/versions/tsc/7.0.2/lib/lib.es5.d.ts')
+
+      assert.same({}, calls)
+      assert.same({ 'interface String {}' }, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+      assert.is_false(vim.bo[buf].modifiable)
+    end)
+
+    it('fetches from a volume where the app container has it', function()
+      stub_docker({ 'export declare function nanoid(): string' })
+      node_modules_volume()
+      local file = root .. '/node_modules/nanoid/index.d.ts'
+
+      local buf = open(file)
+
+      assert.same({
+        'docker',
+        'cp',
+        '-L',
+        app.id .. ':/src/node_modules/nanoid/index.d.ts',
+        cache .. '/files/sha256-' .. IMAGE:sub(8) .. '/src/node_modules/nanoid/index.d.ts',
+      }, calls[1])
+      assert.equals(file, vim.api.nvim_buf_get_name(buf))
+      assert.same(
+        { 'export declare function nanoid(): string' },
+        vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+      )
+      assert.is_true(vim.bo[buf].readonly)
+      assert.is_false(vim.bo[buf].modifiable)
+    end)
+
+    it('fetches a file right under the mountpoint, though the host has that directory', function()
+      -- Case 1 alone would call this an ordinary new file, and a `:w` would
+      -- write it into the empty mountpoint.
+      stub_docker({ '{}' })
+      node_modules_volume()
+
+      local buf = open(root .. '/node_modules/.package-lock.json')
+
+      assert.equals(app.id .. ':/src/node_modules/.package-lock.json', calls[1][4])
+      assert.is_false(vim.bo[buf].modifiable)
+    end)
+
+    it('sees a mount added after setup: servers attach later', function()
+      stub_docker()
+      local late = scratch()
+      vim.fn.mkdir(late .. '/debug/build', 'p')
+      vim.fn.writefile({ 'pub const X: u8 = 1;' }, late .. '/debug/build/out.rs')
+      tooling[#tooling + 1] = { source = late, dst = '/opt/rift-target' }
+
+      local buf = open('/opt/rift-target/debug/build/out.rs')
+      vim.fn.delete(late, 'rf')
+
+      assert.same({ 'pub const X: u8 = 1;' }, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+    end)
+
+    it('falls through to the other cases when the mount does not have it', function()
+      stub_docker()
+
+      local buf = open('/opt/rift/not/there.h')
+
+      -- Case 3 still asks the app container, as it did before.
+      assert.equals(app.id .. ':/opt/rift/not/there.h', calls[1][4])
+      assert.equals('', vim.bo[buf].buftype)
+      assert.is_true(vim.bo[buf].modifiable)
+    end)
+  end)
+
   describe('fetch()', function()
     it('caches under the image ID and does not call docker twice', function()
       stub_docker({ 'first' })

@@ -476,7 +476,7 @@ function M.bind(cfg, app, root)
   state = { cfg = cfg, app = app, root = root }
   retry = new_retry()
 
-  remote.setup(cfg, app, root)
+  remote.setup(cfg, app, root, lsp.tooling_mounts)
 
   -- A foreign server that starts after connect -- enabled on a later
   -- `FileType`, say -- is only seen when it attaches.
@@ -647,7 +647,7 @@ function M.connect(root, opts)
 
   if state then
     state.cfg, state.app = cfg, app
-    remote.setup(cfg, app, root)
+    remote.setup(cfg, app, root, lsp.tooling_mounts)
     -- The binding stands but a client may not: the user stopped it by hand,
     -- or it died and `on_server_exit` scheduled this connect. The container
     -- has not moved, so the session is otherwise good -- put back only what
