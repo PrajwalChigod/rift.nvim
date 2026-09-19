@@ -113,6 +113,83 @@ describe('rift.remote', function()
       assert.is_false(vim.api.nvim_buf_is_valid(placeholder))
     end)
 
+    describe('reached the way `gd` reaches it', function()
+      local host_file
+
+      --- Jump to line 20, column 3 of `/app/main.py`, as `gd` would.
+      ---@param focus boolean
+      local function show(focus)
+        local location = {
+          uri = 'file:///app/main.py',
+          range = {
+            start = { line = 19, character = 2 },
+            ['end'] = { line = 19, character = 2 },
+          },
+        }
+        return pcall(vim.lsp.util.show_document, location, 'utf-8', { focus = focus })
+      end
+
+      --- Every buffer still named after the app's mount path.
+      local function placeholders()
+        return vim.tbl_filter(function(b)
+          return vim.api.nvim_buf_get_name(b) == '/app/main.py'
+        end, vim.api.nvim_list_bufs())
+      end
+
+      before_each(function()
+        stub_docker()
+        local lines = {}
+        for i = 1, 30 do
+          lines[i] = 'line ' .. i
+        end
+        vim.fn.writefile(lines, host_project .. '/main.py')
+        host_file = vim.uv.fs_realpath(host_project) .. '/main.py'
+        -- The tag stack records the word under the cursor before jumping.
+        vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'caller' })
+      end)
+
+      it('lands on the definition, not line 1', function()
+        -- The cursor is set before the redirect happens: in an empty
+        -- placeholder that was `Invalid cursor line: out of range`.
+        local ok, err = show(true)
+        assert.is_true(ok, err)
+        vim.wait(1000, function()
+          return vim.api.nvim_buf_get_name(0) == host_file
+        end, 10)
+
+        assert.equals(host_file, vim.api.nvim_buf_get_name(0))
+        assert.same({ 20, 2 }, vim.api.nvim_win_get_cursor(0))
+        assert.same({}, placeholders())
+        assert.same({}, calls)
+      end)
+
+      it('redirects the window it was shown in, not the current one', function()
+        local here = vim.api.nvim_get_current_win()
+        local mine = vim.api.nvim_get_current_buf()
+
+        -- Without focus, `show_document` opens a window of its own and
+        -- leaves the current one where it was.
+        local ok, err = show(false)
+        assert.is_true(ok, err)
+        local shown
+        vim.wait(1000, function()
+          for _, win in ipairs(vim.api.nvim_list_wins()) do
+            if vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(win)) == host_file then
+              shown = win
+            end
+          end
+          return shown ~= nil
+        end, 10)
+
+        assert.is_not_nil(shown)
+        assert.are_not.equal(here, shown)
+        assert.same({ 20, 2 }, vim.api.nvim_win_get_cursor(shown))
+        assert.equals(here, vim.api.nvim_get_current_win())
+        assert.equals(mine, vim.api.nvim_win_get_buf(here))
+        assert.same({}, placeholders())
+      end)
+    end)
+
     it('fetches a container-only path and makes it read-only', function()
       stub_docker({ 'def get(url):', '    pass' })
 

@@ -137,15 +137,36 @@ local function render(buf, file, lines, app)
 end
 
 --- Replace the placeholder buffer with the real host file.
+---
+--- `BufNewFile` fires inside `show_document`, which sets the cursor on the
+--- definition's line as soon as this returns: the placeholder holds the host
+--- file's lines by then, so that line exists. The swap waits until after,
+--- carries each window's cursor across, and happens in whichever windows
+--- show the placeholder: `show_document` need not have used the current one.
 ---@param buf integer
 ---@param host string
 local function redirect(buf, host)
+  if vim.fn.filereadable(host) == 1 then
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, vim.fn.readfile(host))
+  end
+  vim.bo[buf].buftype = 'nofile'
+  vim.bo[buf].bufhidden = 'wipe'
+  vim.bo[buf].modifiable = false
+
   vim.schedule(function()
     if not vim.api.nvim_buf_is_valid(buf) then
       return
     end
-    vim.cmd.edit(vim.fn.fnameescape(host))
-    if vim.api.nvim_buf_is_valid(buf) and vim.api.nvim_get_current_buf() ~= buf then
+    local target = vim.fn.bufadd(host)
+    vim.fn.bufload(target)
+    vim.bo[target].buflisted = true
+    for _, win in ipairs(vim.fn.win_findbuf(buf)) do
+      local cursor = vim.api.nvim_win_get_cursor(win)
+      vim.api.nvim_win_set_buf(win, target)
+      cursor[1] = math.min(cursor[1], vim.api.nvim_buf_line_count(target))
+      vim.api.nvim_win_set_cursor(win, cursor)
+    end
+    if vim.api.nvim_buf_is_valid(buf) then
       vim.api.nvim_buf_delete(buf, { force = true })
     end
   end)
