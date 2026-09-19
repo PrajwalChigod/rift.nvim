@@ -63,6 +63,21 @@ describe('rift.lsp.guard', function()
     assert.equals(1, guard.overridden(name))
   end)
 
+  it("keeps rift's root_dir function over a later write that brings a string", function()
+    local name = fresh_name()
+    -- adapters.config's root_dir declines files outside the project; a
+    -- user's string would serve every buffer of the filetype again.
+    local function root_dir(_, on_dir)
+      on_dir('/proj')
+    end
+    guard.apply(name, { cmd = RIFT_CMD, root_dir = root_dir })
+
+    vim.lsp.config(name, { root_dir = '/x' })
+
+    assert.equals(root_dir, vim.lsp.config[name].root_dir)
+    assert.same(RIFT_CMD, vim.lsp.config[name].cmd)
+  end)
+
   describe('hand_back', function()
     -- A filetype no buffer has, so enabling a server here starts nothing.
     local NO_FT = { 'rift_guard_spec_none' }

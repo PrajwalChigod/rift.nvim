@@ -515,6 +515,15 @@ immutable image layers, so the cache is valid for the life of the image
 and is dropped when the image changes. Jumping again from inside such a
 buffer works the same way.
 
+                                                                  *rift-scope*
+While rift is connected, a server it manages serves only the bound project,
+and the dependency files fetched for it. A file of the same type outside
+the project gets no server of that name -- neither rift's, whose container
+cannot see the file, nor your own, since rift's config replaced yours for
+that name -- until |:RiftDisconnect| gives the name back. Neovim knows a
+server by its name alone, so serving a second project at the same time
+would need servers under different names.
+
                                                              *rift-containers*
 WHAT YOU WILL SEE IN `docker ps`
 

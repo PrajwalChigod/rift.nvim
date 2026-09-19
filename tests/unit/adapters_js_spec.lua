@@ -114,7 +114,7 @@ describe('rift.adapters.lsp javascript', function()
       assert.equals('/opt/rift/ts/tsc', conf.cmd[vim.fn.index(conf.cmd, '--entrypoint') + 2])
       assert.equals('--lsp', conf.cmd[#conf.cmd - 1])
       assert.equals('--stdio', conf.cmd[#conf.cmd])
-      assert.equals(ROOT, conf.root_dir)
+      assert.equals(ROOT, H.root_for(conf, ROOT .. '/a'))
     end)
 
     it('nulls processId: it has a pid watchdog of its own', function()

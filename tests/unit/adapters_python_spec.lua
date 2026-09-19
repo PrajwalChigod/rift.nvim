@@ -112,7 +112,7 @@ describe('rift python adapters', function()
 
     it('roots the server at the host path, like every other adapter', function()
       local conf = pyright.inject(ctx(pyright))
-      assert.equals(ROOT, conf.root_dir)
+      assert.equals(ROOT, H.root_for(conf, ROOT .. '/a'))
       assert.is_true(vim.tbl_contains(conf.cmd, ROOT .. ':' .. ROOT))
       assert.same({ 'python' }, conf.filetypes)
     end)

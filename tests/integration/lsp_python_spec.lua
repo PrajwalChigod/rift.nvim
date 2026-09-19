@@ -320,6 +320,32 @@ describe('rift integration (python, ty)', function()
     vim.api.nvim_set_current_buf(main_buf)
   end)
 
+  it('attaches nothing to a python file outside the project', function()
+    ensure_attached()
+    local before = #tooling_containers()
+
+    -- ty's tooling container mounts the project and nothing else, so it
+    -- could not even see this file.
+    local elsewhere = vim.fn.tempname() .. '/elsewhere.py'
+    vim.fn.mkdir(vim.fs.dirname(elsewhere), 'p')
+    vim.fn.writefile({ 'x = 1' }, elsewhere)
+    vim.cmd('edit ' .. vim.fn.fnameescape(elsewhere))
+    local buf = vim.api.nvim_get_current_buf()
+    assert.equals('python', vim.bo[buf].filetype)
+
+    breathe(3000)
+    local clients = #vim.lsp.get_clients({ bufnr = buf })
+    local containers = #tooling_containers()
+
+    vim.api.nvim_set_current_buf(main_buf)
+    vim.api.nvim_buf_delete(buf, { force = true })
+    vim.fn.delete(vim.fs.dirname(elsewhere), 'rf')
+
+    assert.equals(0, clients, 'a client attached to ' .. elsewhere)
+    assert.equals(before, containers, 'a tooling container started for ' .. elsewhere)
+    assert.is_not_nil(ty_client(), "the project's client went away")
+  end)
+
   it('takes its tooling container down when the client stops', function()
     ensure_attached()
     assert.is_true(#tooling_containers() > 0, 'no tooling container to stop')

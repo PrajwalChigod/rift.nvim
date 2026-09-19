@@ -339,7 +339,7 @@ describe('rift.adapters.lsp', function()
       assert.equals('docker', conf.cmd[1])
       assert.equals('/opt/rift/fake', conf.cmd[index_of(conf.cmd, '--entrypoint') + 1])
       assert.same({ 'server', '--x' }, vim.list_slice(conf.cmd, #conf.cmd - 1))
-      assert.equals(ROOT, conf.root_dir)
+      assert.equals(ROOT, H.root_for(conf, ROOT .. '/a.py'))
       assert.same({ 'python' }, conf.filetypes)
       assert.same({}, conf.settings)
     end)
@@ -365,6 +365,163 @@ describe('rift.adapters.lsp', function()
     it('merges spec.extra over the result', function()
       local conf = adapters.config(ctx, fake, { extra = { root_dir = '/elsewhere' } })
       assert.equals('/elsewhere', conf.root_dir)
+    end)
+
+    -- A string root_dir has Neovim start the server for every buffer of the
+    -- filetype, wherever it lives, in a container that cannot see the file.
+    describe('root_dir', function()
+      local conf
+      before_each(function()
+        conf = adapters.config(ctx, fake)
+      end)
+
+      it('serves a file under the project', function()
+        assert.equals(ROOT, H.root_for(conf, ROOT .. '/a.py'))
+        assert.equals(ROOT, H.root_for(conf, ROOT .. '/pkg/deep/b.py'))
+      end)
+
+      it('serves a file fetched from the container, for the second hop', function()
+        assert.equals(
+          ROOT,
+          H.root_for(conf, '/usr/lib/x.py', function(buf)
+            vim.b[buf].rift_remote = {}
+          end)
+        )
+      end)
+
+      it('serves a fetched file marked only after it was asked', function()
+        -- The order `gd` produces: Neovim's filetype detection fires
+        -- FileType before the shim's BufNewFile has fetched and marked it.
+        local buf = vim.api.nvim_create_buf(false, true)
+        vim.api.nvim_buf_set_name(buf, '/usr/lib/x.py')
+        local root
+        conf.root_dir(buf, function(dir)
+          root = dir
+        end)
+        assert.is_nil(root)
+        vim.b[buf].rift_remote = {}
+
+        vim.wait(200, function()
+          return root ~= nil
+        end, 5)
+        vim.api.nvim_buf_delete(buf, { force = true })
+        assert.equals(ROOT, root)
+      end)
+
+      it('declines a file anywhere else, then and later', function()
+        assert.is_nil(H.root_for(conf, '/elsewhere/a.py'))
+        assert.is_nil(H.root_for(conf, '/usr/lib/x.py'))
+      end)
+
+      it('declines a sibling project whose path merely starts the same', function()
+        assert.is_nil(H.root_for(conf, ROOT .. '2/a.py'))
+      end)
+
+      it('declines a buffer with no name', function()
+        local buf = vim.api.nvim_create_buf(false, true)
+        local called = false
+        conf.root_dir(buf, function()
+          called = true
+        end)
+        vim.wait(50, function()
+          return called
+        end, 5)
+        vim.api.nvim_buf_delete(buf, { force = true })
+        assert.is_false(called)
+      end)
+
+      -- Through Neovim's own enable callback and filetype detection, and
+      -- the real BufNewFile shim, with an in-process server in place of the
+      -- container and a stub in place of `docker cp`.
+      describe('through vim.lsp.enable', function()
+        local name = 'rift_root_dir_spec'
+        local remote = require('rift.remote')
+        local original_system
+
+        before_each(function()
+          vim.cmd('filetype on')
+          conf.cmd = function(dispatchers)
+            local closing = false
+            return {
+              request = function(method, _, callback)
+                callback(nil, method == 'initialize' and { capabilities = {} } or nil)
+                return true, 1
+              end,
+              notify = function(method)
+                if method == 'exit' then
+                  dispatchers.on_exit(0, 15)
+                end
+                return true
+              end,
+              is_closing = function()
+                return closing
+              end,
+              terminate = function()
+                closing = true
+              end,
+            }
+          end
+          vim.lsp.config(name, conf)
+          vim.lsp.enable(name)
+
+          original_system = vim.system
+          vim.system = function(argv, ...)
+            if argv[1] == 'docker' and argv[2] == 'cp' then
+              vim.fn.writefile({ 'def get(): ...' }, argv[#argv])
+              return {
+                wait = function()
+                  return { code = 0, stdout = '', stderr = '' }
+                end,
+              }
+            end
+            return original_system(argv, ...)
+          end
+          remote.setup(ctx.cfg, APP, ROOT)
+        end)
+
+        after_each(function()
+          remote.teardown()
+          vim.system = original_system
+          vim.lsp.enable(name, false)
+          for _, client in ipairs(vim.lsp.get_clients({ name = name })) do
+            client:stop(true)
+          end
+          vim.cmd('silent! %bwipeout!')
+        end)
+
+        --- Whether `buf` gets the server within a moment.
+        local function attached(buf)
+          return vim.wait(300, function()
+            return #vim.lsp.get_clients({ bufnr = buf, name = name }) > 0
+          end, 10)
+        end
+
+        --- A python buffer named `file`, as `:edit` would make one.
+        local function python_buffer(file)
+          local buf = vim.api.nvim_create_buf(true, false)
+          vim.api.nvim_buf_set_name(buf, file)
+          vim.bo[buf].filetype = 'python'
+          return buf
+        end
+
+        it('attaches a file under the project', function()
+          assert.is_true(attached(python_buffer(ROOT .. '/attached.py')))
+        end)
+
+        it('attaches nothing to a file outside it', function()
+          assert.is_false(attached(python_buffer('/elsewhere/attached.py')))
+        end)
+
+        it('attaches a dependency fetched from the container, for the second hop', function()
+          local file = '/usr/local/lib/python3.11/site-packages/requests/api.py'
+          vim.cmd.edit(file)
+          local buf = vim.api.nvim_get_current_buf()
+
+          assert.is_truthy(vim.b[buf].rift_remote, 'the shim did not fetch it')
+          assert.equals('acwrite', vim.bo[buf].buftype)
+          assert.is_true(attached(buf))
+        end)
+      end)
     end)
   end)
 
@@ -440,7 +597,7 @@ describe('rift.adapters.lsp.ty', function()
 
   it('roots the server at the host path, so project paths need no mapping', function()
     local conf = ty.inject(ctx())
-    assert.equals(ROOT, conf.root_dir)
+    assert.equals(ROOT, H.root_for(conf, ROOT .. '/a.py'))
     assert.is_true(vim.tbl_contains(conf.cmd, ROOT .. ':' .. ROOT))
   end)
 
@@ -620,7 +777,7 @@ describe('rift.lsp', function()
     assert.equals('ty', calls.config[1].name)
 
     local conf = calls.config[1].conf
-    assert.equals(ROOT, conf.root_dir)
+    assert.equals(ROOT, H.root_for(conf, ROOT .. '/a.py'))
     assert.equals('docker', conf.cmd[1])
     assert.equals('/opt/rift/ty', conf.cmd[index_of(conf.cmd, '--entrypoint') + 1])
     assert.is_function(conf.on_exit)

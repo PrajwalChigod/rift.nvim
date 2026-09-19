@@ -5,6 +5,7 @@
 --- (`requires`), and how to turn a resolved toolchain into a
 --- `vim.lsp.config()` table (`inject`). It never assembles docker flags of
 --- its own; `run.argv` does that, so Phase 2 can change them in one place.
+local path = require('rift.path')
 local run = require('rift.run')
 
 local M = {}
@@ -334,13 +335,21 @@ end
 --- argv alone.
 ---
 --- What every adapter contributes and nothing else: `cmd` through
---- `run.argv`, the host path as `root_dir` (path parity: the project is
---- mounted at itself, so the root the server reports back is one the editor
---- already understands), its `filetypes`, and the user's `settings` from the
---- override block. A server that watches the client pid gets `before_init`
---- nulling `processId`, derived from `watches_client_pid` so the fact is
---- declared once; `:checkhealth rift.lsp` still asks the resolved hook what
---- it does rather than trusting the flag.
+--- `run.argv`, a `root_dir` that is the host path (path parity: the project
+--- is mounted at itself, so the root the server reports back is one the
+--- editor already understands), its `filetypes`, and the user's `settings`
+--- from the override block. A server that watches the client pid gets
+--- `before_init` nulling `processId`, derived from `watches_client_pid` so
+--- the fact is declared once; `:checkhealth rift.lsp` still asks the
+--- resolved hook what it does rather than trusting the flag.
+---
+--- `root_dir` is a function so it can decline. A string would have Neovim
+--- start or reuse the client for every buffer of a matching filetype,
+--- wherever the file lives, and a file outside the project gets a container
+--- that cannot see its directory. Only a buffer under the project, or one
+--- `remote.lua` fetched from the container (the second hop from a
+--- dependency), gets the server; for anything else `on_dir` is never
+--- called and nothing starts.
 ---
 --- `spec.extra` is merged over the result for the rare adapter that needs
 --- another field.
@@ -350,6 +359,7 @@ end
 ---@return table config for `vim.lsp.config()`
 function M.config(ctx, adapter, spec)
   spec = spec or {}
+  local root = ctx.root
 
   local conf = {
     cmd = run.argv(ctx.cfg, {
@@ -363,7 +373,23 @@ function M.config(ctx, adapter, spec)
       bin_mount = ctx.bin_mount,
       extra_mounts = ctx.extra_mounts,
     }),
-    root_dir = ctx.root,
+    root_dir = function(bufnr, on_dir)
+      local name = vim.api.nvim_buf_get_name(bufnr)
+      if vim.b[bufnr].rift_remote or (name ~= '' and path.under(name, root)) then
+        return on_dir(root)
+      end
+      -- A dependency file `remote.lua` is about to fetch is not marked yet:
+      -- Neovim's own filetype detection handles `BufNewFile` first, and its
+      -- `FileType` is the only one that brings us here, since the one
+      -- `remote.render` fires comes after `buftype=acwrite`, which Neovim's
+      -- enable callback skips. The shim runs within this same event, so
+      -- look again once it is over.
+      vim.schedule(function()
+        if vim.api.nvim_buf_is_valid(bufnr) and vim.b[bufnr].rift_remote then
+          on_dir(root)
+        end
+      end)
+    end,
     filetypes = adapter.filetypes,
     settings = vim.deepcopy(M.overrides(ctx.cfg, adapter.name).settings or {}),
   }

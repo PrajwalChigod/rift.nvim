@@ -219,7 +219,7 @@ describe('rift.adapters.lsp.biome', function()
       assert.equals('/opt/rift/biome', conf.cmd[vim.fn.index(conf.cmd, '--entrypoint') + 2])
       assert.equals('lsp-proxy', conf.cmd[#conf.cmd - 1])
       assert.equals('--log-path=/opt/rift-state/biome', conf.cmd[#conf.cmd])
-      assert.equals(ROOT, conf.root_dir)
+      assert.equals(ROOT, H.root_for(conf, ROOT .. '/a'))
     end)
 
     it('mounts the scratch space writable and /opt/rift read-only', function()

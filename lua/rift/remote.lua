@@ -125,6 +125,9 @@ local function render(buf, file, lines, app)
   vim.bo[buf].modifiable = false
   vim.bo[buf].readonly = true
 
+  -- A rift server's `root_dir` (adapters.config) serves a file outside the
+  -- project only when it carries this. It looks once this `BufNewFile` is
+  -- over, so this must be set here, not later.
   vim.b[buf].rift_remote = { container = app.id, path = file }
   guard_writes(buf)
 

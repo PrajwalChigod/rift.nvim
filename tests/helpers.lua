@@ -47,6 +47,36 @@ function H.entrypoint(argv)
   return argv[H.index_of(argv, '--entrypoint') + 1]
 end
 
+--- The root a server config's `root_dir` gives a buffer named `name`, or nil
+--- when it declines, as Neovim's enable callback would see it. An answer
+--- may come later than the call, so it waits a moment for one. The buffer
+--- is scratch and wiped again; `setup`, when given, runs on it first.
+---@param conf table a `vim.lsp.config()` table
+---@param name string
+---@param setup fun(buf: integer)?
+---@return string?
+function H.root_for(conf, name, setup)
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_buf_set_name(buf, name)
+  if setup then
+    setup(buf)
+  end
+  local root
+  local ok, err = pcall(conf.root_dir, buf, function(dir)
+    root = dir
+  end)
+  if ok then
+    vim.wait(50, function()
+      return root ~= nil
+    end, 5)
+  end
+  vim.api.nvim_buf_delete(buf, { force = true })
+  if not ok then
+    error(err, 0)
+  end
+  return root
+end
+
 --- Fake `vim.system`, dispatching on the container entrypoint.
 ---
 --- `results` is a list of `{ entrypoint = "python3", code = 0, stdout = ... }`

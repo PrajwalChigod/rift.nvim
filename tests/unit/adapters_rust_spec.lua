@@ -93,7 +93,7 @@ describe('rift.adapters.lsp.rust_analyzer', function()
     -- The image id is the last word: nothing follows it, so the server is
     -- started with no arguments at all.
     assert.equals(APP.image, conf.cmd[#conf.cmd])
-    assert.equals(ROOT, conf.root_dir)
+    assert.equals(ROOT, H.root_for(conf, ROOT .. '/a'))
   end)
 
   it('does not null processId: `lsp-server` has no pid watchdog', function()

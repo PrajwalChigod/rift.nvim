@@ -137,7 +137,7 @@ describe('rift.adapters.lsp.clangd', function()
         '/opt/rift/clangd/bin/clangd',
         conf.cmd[vim.fn.index(conf.cmd, '--entrypoint') + 2]
       )
-      assert.equals(ROOT, conf.root_dir)
+      assert.equals(ROOT, H.root_for(conf, ROOT .. '/a'))
     end)
 
     it('passes the indexing flags', function()
