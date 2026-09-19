@@ -560,4 +560,30 @@ describe('rift.lsp.guard', function()
     package.loaded['rift.lsp.guard'] = nil
     guard = require('rift.lsp.guard')
   end)
+
+  it('leaves alone a vim.lsp.enable wrapper installed after it', function()
+    local name = fresh_name()
+    guard.apply(name, { cmd = RIFT_CMD })
+
+    local rifts = vim.lsp.enable
+    local seen = 0
+    local theirs = function(n, on)
+      seen = seen + 1
+      return rifts(n, on)
+    end
+    vim.lsp.enable = theirs
+
+    guard.clear(name)
+    assert.equals(theirs, vim.lsp.enable, "restoring Neovim's enable would cut theirs out")
+
+    -- Their wrapper still reaches Neovim's: the server's config is enabled.
+    local other = fresh_name()
+    vim.lsp.config[other] = { cmd = HOST_CMD }
+    vim.lsp.enable(other)
+    assert.equals(1, seen)
+    assert.is_true(vim.lsp.is_enabled(other))
+    vim.lsp.enable(other, false)
+
+    vim.lsp.enable = neovims_enable
+  end)
 end)

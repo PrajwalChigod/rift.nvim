@@ -62,9 +62,12 @@ local applying = false
 --- and attach, which is rift's doing, not the user's.
 local user_enabled = {}
 
---- The `vim.lsp.enable` rift wrapped, while installed.
+--- The `vim.lsp.enable` rift wrapped, and the wrapper it put in its place,
+--- while installed.
 ---@type function?
 local original_enable
+---@type function?
+local enable_wrapper
 
 --- Set while rift calls `vim.lsp.enable` itself.
 local enabling = false
@@ -238,7 +241,7 @@ local function install()
   if type(vim.lsp.enable) == 'function' then
     local enable = vim.lsp.enable
     original_enable = enable
-    vim.lsp.enable = function(name, on)
+    enable_wrapper = function(name, on)
       if not enabling then
         for _, n in ipairs(type(name) == 'table' and name or { name }) do
           user_enabled[n] = on ~= false
@@ -246,6 +249,7 @@ local function install()
       end
       return enable(name, on)
     end
+    vim.lsp.enable = enable_wrapper
   end
   return true
 end
@@ -265,10 +269,10 @@ local function uninstall()
     metatable, original = nil, nil
     -- Put `vim.lsp.enable` back too. If something replaced it after rift,
     -- leave that alone: rift's wrapper only records and passes calls on.
-    if original_enable then
+    if original_enable and vim.lsp.enable == enable_wrapper then
       vim.lsp.enable = original_enable
-      original_enable = nil
     end
+    original_enable, enable_wrapper = nil, nil
   end
 end
 
