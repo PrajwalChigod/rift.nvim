@@ -22,7 +22,8 @@ local state = {}
 --- Cache directory for one image's files. Keyed by **image ID**, because
 --- dependency files come out of image layers and are immutable for the life
 --- of that ID -- so there is no invalidation to do, only eviction when the
---- image changes. The ID's `sha256:` prefix would put a colon in a path
+--- image changes. Files on a volume are not image layers and never land
+--- here (`M.fetch`). The ID's `sha256:` prefix would put a colon in a path
 --- name; take it out.
 ---@param app table from `container.inspect`
 ---@return string
@@ -38,7 +39,7 @@ function M.cache_path(app, p)
   return M.cache_dir(app) .. p
 end
 
---- Read `p` out of the app container, through the host cache.
+--- `docker cp` `p` out of the app container to `dst`.
 ---
 --- The source is the **app** container, not a tooling one: it is long-lived,
 --- its ID is known, `docker cp` works on it even when stopped, and it is the
@@ -46,32 +47,76 @@ end
 ---@param cfg table
 ---@param app table
 ---@param p string absolute container path
+---@param dst string host path
+---@return string[]? lines
+local function copy(cfg, app, p, dst)
+  -- `-L` follows symlinks: an editable install points at a file elsewhere in
+  -- the image, and the link target is what the developer wants to read.
+  local _, code, stderr = docker.run(cfg, { 'cp', '-L', app.id .. ':' .. p, dst })
+  if code ~= 0 then
+    log.debug(string.format('rift: docker cp %s failed: %s', p, vim.trim(stderr)))
+    return nil
+  end
+
+  local stat = vim.uv.fs_stat(dst)
+  if not stat or stat.type ~= 'file' then
+    -- A directory: `docker cp` happily copies one, but there is nothing to
+    -- show. Do not leave it behind shadowing a later fetch.
+    vim.fn.delete(dst, 'rf')
+    return nil
+  end
+
+  return vim.fn.readfile(dst)
+end
+
+--- Whether `p` lies under one of the app's named volumes. A volume's
+--- content is not part of the image: a venv or `node_modules` on one
+--- changes on `pip install -U` while the image id stays the same.
+---@param app table
+---@param p string
+---@return boolean
+local function on_volume(app, p)
+  for _, m in ipairs(app.mounts or {}) do
+    if m.type == 'volume' and m.destination and path.under(p, m.destination) then
+      return true
+    end
+  end
+  return false
+end
+
+--- Read `p` fresh, through a temporary file that is gone on return.
+---@param cfg table
+---@param app table
+---@param p string
+---@return string[]? lines
+local function fetch_uncached(cfg, app, p)
+  local downloads = run.cache_dir() .. '/downloads'
+  vim.fn.mkdir(downloads, 'p')
+  local tmp = string.format('%s/fetch-%d-%d', downloads, vim.uv.os_getpid(), vim.uv.hrtime())
+  local lines = copy(cfg, app, p, tmp)
+  vim.fn.delete(tmp, 'rf')
+  return lines
+end
+
+--- Read `p` out of the app container, through the host cache unless it
+--- lives on a volume, which the image id the cache is keyed by says
+--- nothing about.
+---@param cfg table
+---@param app table
+---@param p string absolute container path
 ---@return string[]? lines
 function M.fetch(cfg, app, p)
+  if on_volume(app, p) then
+    return fetch_uncached(cfg, app, p)
+  end
+
   local cached = M.cache_path(app, p)
   if vim.fn.filereadable(cached) == 1 then
     return vim.fn.readfile(cached)
   end
 
   vim.fn.mkdir(vim.fs.dirname(cached), 'p')
-
-  -- `-L` follows symlinks: an editable install points at a file elsewhere in
-  -- the image, and the link target is what the developer wants to read.
-  local _, code, stderr = docker.run(cfg, { 'cp', '-L', app.id .. ':' .. p, cached })
-  if code ~= 0 then
-    log.debug(string.format('rift: docker cp %s failed: %s', p, vim.trim(stderr)))
-    return nil
-  end
-
-  local stat = vim.uv.fs_stat(cached)
-  if not stat or stat.type ~= 'file' then
-    -- A directory: `docker cp` happily copies one, but there is nothing to
-    -- show. Do not leave it in the cache shadowing a later fetch.
-    vim.fn.delete(cached, 'rf')
-    return nil
-  end
-
-  return vim.fn.readfile(cached)
+  return copy(cfg, app, p, cached)
 end
 
 --- Refuse a write to a container-backed buffer, and say why.

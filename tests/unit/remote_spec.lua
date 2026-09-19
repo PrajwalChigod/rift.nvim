@@ -312,13 +312,12 @@ describe('rift.remote', function()
 
       local buf = open(file)
 
-      assert.same({
-        'docker',
-        'cp',
-        '-L',
-        app.id .. ':/src/node_modules/nanoid/index.d.ts',
-        cache .. '/files/sha256-' .. IMAGE:sub(8) .. '/src/node_modules/nanoid/index.d.ts',
-      }, calls[1])
+      assert.same(
+        { 'docker', 'cp', '-L', app.id .. ':/src/node_modules/nanoid/index.d.ts' },
+        vim.list_slice(calls[1], 1, 4)
+      )
+      -- A volume changes under a fixed image id: not cached.
+      assert.equals(0, vim.fn.isdirectory(remote.cache_dir(app)))
       assert.equals(file, vim.api.nvim_buf_get_name(buf))
       assert.same(
         { 'export declare function nanoid(): string' },
@@ -415,6 +414,76 @@ describe('rift.remote', function()
 
       assert.is_nil(remote.fetch(cfg, app, '/usr/local/lib'))
       assert.equals(0, vim.fn.isdirectory(remote.cache_path(app, '/usr/local/lib')))
+    end)
+
+    -- `pip install -U` into a venv on a named volume changes the file
+    -- without changing the image id the cache is keyed by.
+    describe('under a volume', function()
+      local VENV_FILE = '/venv/lib/python3.11/site-packages/x.py'
+
+      before_each(function()
+        app.mounts[#app.mounts + 1] =
+          { type = 'volume', name = 'proj_venv', destination = '/venv', rw = true }
+      end)
+
+      --- Everything left under `downloads/`, where the temp copy goes.
+      local function leftovers()
+        return vim.fn.globpath(cache .. '/downloads', '*', true, true)
+      end
+
+      it('asks docker on every read and caches nothing', function()
+        stub_docker({ 'old' })
+        assert.same({ 'old' }, remote.fetch(cfg, app, VENV_FILE))
+
+        stub_docker({ 'new' })
+        assert.same({ 'new' }, remote.fetch(cfg, app, VENV_FILE))
+
+        assert.equals(2, #calls)
+        assert.equals(app.id .. ':' .. VENV_FILE, calls[2][4])
+        assert.is_truthy(vim.startswith(calls[2][5], cache .. '/downloads/'))
+        assert.equals(0, vim.fn.isdirectory(remote.cache_dir(app)))
+        assert.same({}, leftovers())
+      end)
+
+      it('removes the temp copy when docker cp fails', function()
+        stub_docker()
+
+        assert.is_nil(remote.fetch(cfg, app, VENV_FILE))
+        assert.same({}, leftovers())
+      end)
+
+      it('removes a directory copy', function()
+        vim.system = function(argv, ...)
+          if argv[1] ~= 'docker' then
+            return original_system(argv, ...)
+          end
+          calls[#calls + 1] = argv
+          vim.fn.mkdir(argv[#argv] .. '/sub', 'p')
+          return {
+            wait = function()
+              return { code = 0, stdout = '', stderr = '' }
+            end,
+          }
+        end
+
+        assert.is_nil(remote.fetch(cfg, app, '/venv/lib'))
+        assert.same({}, leftovers())
+      end)
+
+      it('still caches a path outside every volume', function()
+        stub_docker({ 'first' })
+        remote.fetch(cfg, app, SITE)
+        remote.fetch(cfg, app, SITE)
+
+        assert.equals(1, #calls)
+      end)
+
+      it('does not take a sibling with a common prefix for the volume', function()
+        stub_docker({ 'x' })
+        remote.fetch(cfg, app, '/venv2/x.py')
+
+        assert.equals(1, vim.fn.filereadable(remote.cache_path(app, '/venv2/x.py')))
+      end)
     end)
   end)
 

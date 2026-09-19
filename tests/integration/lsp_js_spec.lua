@@ -350,6 +350,11 @@ describe('rift integration (javascript, tsc)', function()
       vim.trim(table.concat(vim.api.nvim_buf_get_lines(decl, 0, -1, false), '\n'))
     )
 
+    -- A volume changes under a fixed image id, so nothing of it is cached.
+    local image = sh('docker', 'inspect', '--format', '{{.Image}}', CONTAINER)
+    local cached = require('rift.remote').cache_dir({ image = image }) .. '/src/node_modules'
+    assert.equals(0, vim.fn.isdirectory(cached), 'the volume file was cached at ' .. cached)
+
     vim.api.nvim_set_current_buf(main_buf)
   end)
 
