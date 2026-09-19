@@ -443,10 +443,24 @@ local function ensure_servers(cfg, app, root)
   -- replaces rift's `cmd` without a word, and the next buffer of that
   -- filetype starts the host server instead. Attaching again puts rift's
   -- config back; `lsp.attach` then stops whichever client is not rift's.
+  --
+  -- Nor is it enough when the server was started from a `.rift.json` that
+  -- has since changed: its settings, version, `run`/`docker` flags and
+  -- language block are read once, at attach. A `settings`-only change could
+  -- go out as `workspace/didChangeConfiguration` instead of a restart; not
+  -- worth a second path yet.
   local attached = 0
   for _, server in ipairs(wanted) do
     local owned, registered = lsp.owns_config(server)
-    if not (lsp.is_running(server) and owned) then
+    local up = lsp.is_running(server) and owned
+    if up and (lsp.attached[server] or {}).fingerprint ~= lsp.fingerprint(cfg, app, server) then
+      log.info(
+        string.format('rift: restarting %s: its configuration in .rift.json changed', server)
+      )
+      stop_client(server)
+      up = false
+    end
+    if not up then
       if not owned and vim.tbl_contains(lsp.attached_servers(), server) then
         log.warn(
           string.format(
@@ -608,12 +622,20 @@ function M.connect(root, opts)
     state = nil
   end
 
-  local rebuilt = stored.image ~= nil and stored.image ~= app.image
-  local restarted = stored.id ~= nil and stored.id ~= app.id
+  -- Compare against what the servers were started from. While bound that is
+  -- the live container, not the file: `:RiftInit <other>`, or another
+  -- Neovim that noticed a recreated container first, has already written
+  -- the new id there, and the file would say nothing changed while every
+  -- server still runs in the old container's namespaces.
+  local live = state and state.app or nil
+  local rebuilt = (live and live.image ~= app.image)
+    or (not live and stored.image ~= nil and stored.image ~= app.image)
+  local restarted = (live and live.id ~= app.id)
+    or (not live and stored.id ~= nil and stored.id ~= app.id)
 
   if rebuilt then
     -- Those files came out of layers the bound image no longer has.
-    evict_file_cache(stored.image)
+    evict_file_cache((live and live.image) or stored.image)
   end
 
   prune_env(root, app)

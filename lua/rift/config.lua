@@ -114,6 +114,14 @@ local function encode(value, depth)
   return '{\n' .. table.concat(parts, ',\n') .. '\n' .. indent .. '}'
 end
 
+--- `value` as sorted-key JSON: the same table always encodes the same way,
+--- so the result can be hashed and compared.
+---@param value any
+---@return string
+function M.encode_sorted(value)
+  return encode(value, 0)
+end
+
 --- Project root: the nearest ancestor with `.rift.json`, `.git`,
 --- `docker-compose.yml` or `compose.yaml`, falling back to cwd.
 ---@return string

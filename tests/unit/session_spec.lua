@@ -95,6 +95,7 @@ describe('rift.session', function()
       discover = container.discover,
       attach = lsp.attach,
       detach = lsp.detach,
+      attached = lsp.attached,
       attached_servers = lsp.attached_servers,
       is_running = lsp.is_running,
       owns_config = lsp.owns_config,
@@ -109,6 +110,8 @@ describe('rift.session', function()
       select = vim.ui.select,
       is_enabled = vim.lsp.is_enabled,
     }
+
+    lsp.attached = {}
 
     vim.lsp.is_enabled = function(name)
       return enabled[name] == true
@@ -126,19 +129,31 @@ describe('rift.session', function()
       return resolved_app, resolve_err
     end
 
-    lsp.attach = function(_, _, _, server)
+    lsp.attach = function(cfg, app, _, server)
       attached[#attached + 1] = server
       hijacked[server] = nil
+      -- What the real attach records, so connect can tell whether the
+      -- server was started from the `.rift.json` it reads now.
+      lsp.attached[server] = { fingerprint = lsp.fingerprint(cfg, app, server) }
       return true
     end
     lsp.detach = function(server)
       detached[#detached + 1] = server
+      lsp.attached[server] = nil
     end
     lsp.attached_servers = function()
-      -- Every server attached and not yet detached, in attach order.
+      -- Every server attached more often than detached, in attach order: a
+      -- restart detaches and attaches the same name.
+      local count = {}
+      for _, name in ipairs(detached) do
+        count[name] = (count[name] or 0) - 1
+      end
+      for _, name in ipairs(attached) do
+        count[name] = (count[name] or 0) + 1
+      end
       local live = {}
       for _, name in ipairs(attached) do
-        if not vim.tbl_contains(detached, name) then
+        if count[name] > 0 and not vim.tbl_contains(live, name) then
           live[#live + 1] = name
         end
       end
@@ -184,6 +199,7 @@ describe('rift.session', function()
     container.discover = originals.discover
     lsp.attach = originals.attach
     lsp.detach = originals.detach
+    lsp.attached = originals.attached
     lsp.attached_servers = originals.attached_servers
     lsp.is_running = originals.is_running
     lsp.owns_config = originals.owns_config
@@ -433,6 +449,72 @@ describe('rift.session', function()
       assert.equals(1, #notified('was restarted'))
       -- and the new id is persisted for the next Neovim
       assert.equals('bbb222bbb222', config.load(root).container.id)
+    end)
+
+    it('restarts the servers when :RiftInit binds another container', function()
+      write_config(bound_config())
+      vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
+      assert.is_true(session.connect(root))
+
+      -- `adopt` writes B's id before it connects, so the file already
+      -- agrees with what resolves; only the running servers still say A.
+      local other = app_table({ id = 'bbb222bbb222', name = 'other-app-1', image = IMAGE2 })
+      container.inspect = function()
+        return other, nil
+      end
+      resolved_app = other
+      session.init('other', root)
+
+      assert.same({ 'ty' }, detached)
+      assert.same({ 'ty', 'ty' }, attached)
+      assert.equals(1, #notified('restarting servers'))
+    end)
+
+    it('restarts the servers when another Neovim recorded the new container first', function()
+      write_config(bound_config())
+      vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
+      assert.is_true(session.connect(root))
+
+      write_config(bound_config({ container = { id = 'bbb222bbb222' } }))
+      resolved_app = app_table({ id = 'bbb222bbb222' })
+      assert.is_true(session.connect(root))
+
+      assert.same({ 'ty' }, detached)
+      assert.same({ 'ty', 'ty' }, attached)
+      assert.equals(1, #notified('restarting servers'))
+    end)
+
+    it('restarts a server whose settings in .rift.json changed, and says so', function()
+      write_config(bound_config())
+      vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
+      assert.is_true(session.connect(root))
+
+      write_config(bound_config({ run = { extra_args = { '--cpus', '2' } } }))
+      assert.is_true(session.connect(root))
+
+      assert.same({ 'ty' }, detached)
+      assert.same({ 'ty', 'ty' }, attached)
+      assert.equals(1, #notified('restarting ty: its configuration in .rift.json changed'))
+      -- The binding stands: nothing about the container moved.
+      assert.equals(0, #notified('restarting servers'))
+
+      assert.is_true(session.connect(root))
+      assert.same({ 'ty', 'ty' }, attached)
+    end)
+
+    it("leaves a server alone when only another server's override changed", function()
+      write_config(bound_config())
+      vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
+      assert.is_true(session.connect(root))
+
+      write_config(bound_config({
+        adapters = { lsp = { overrides = { ruff = { settings = { lineLength = 100 } } } } },
+      }))
+      assert.is_true(session.connect(root))
+
+      assert.same({ 'ty' }, attached)
+      assert.same({}, detached)
+      assert.equals(0, #notified('restarting'))
     end)
 
     it("never rewrites a server's env file", function()

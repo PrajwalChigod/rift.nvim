@@ -7,6 +7,7 @@
 --- and capabilities keep working because `vim.lsp.config` merges.
 local adapters = require('rift.adapters.lsp')
 local async = require('rift.async')
+local config = require('rift.config')
 local container = require('rift.container')
 local docker = require('rift.docker')
 local guard = require('rift.lsp.guard')
@@ -19,13 +20,39 @@ local run = require('rift.run')
 local M = {}
 
 --- Servers rift attached this session: name → `{ cfg, root, container, cmd,
---- mounts }`. `detach` needs the container name to verify it actually died,
---- and `session` (task 09) needs the list to tear everything down. `cmd` is
---- the argv rift registered: Neovim identifies clients and configs by name
---- alone, so one is rift's only if it carries exactly that argv. `mounts`
---- are the ones rift adds to the tooling container, in `run.argv`'s
---- `extra_mounts` shape: see `M.tooling_mounts`.
+--- mounts, fingerprint }`. `detach` needs the container name to verify it
+--- actually died, and `session` (task 09) needs the list to tear everything
+--- down. `cmd` is the argv rift registered: Neovim identifies clients and
+--- configs by name alone, so one is rift's only if it carries exactly that
+--- argv. `mounts` are the ones rift adds to the tooling container, in
+--- `run.argv`'s `extra_mounts` shape: see `M.tooling_mounts`. `fingerprint`
+--- is `M.fingerprint` at attach time.
 M.attached = {}
+
+--- A hash of everything in `.rift.json` and the bound container that a
+--- server is started from, so `:RiftConnect` can tell a running server that
+--- is still the one it would start now from one that is not.
+---
+--- Only this server's own inputs: an override for another server, or
+--- another language's settings, leave it alone. The `container` block is
+--- not in it -- connect rewrites that on its own -- but the container
+--- itself is, through `app`.
+---@param cfg table from `config.load`
+---@param app table from `container.inspect`
+---@param server_name string
+---@return string
+function M.fingerprint(cfg, app, server_name)
+  local adapter = adapters.get(server_name)
+  -- The language `attach` resolves, so the two agree on what counts.
+  local lang = adapter and (adapter.languages or {})[1]
+  return vim.fn.sha256(config.encode_sorted({
+    docker = cfg.docker,
+    run = cfg.run,
+    overrides = adapters.overrides(cfg, server_name),
+    language = lang and vim.tbl_get(cfg, 'languages', lang) or nil,
+    app = { id = app.id, image = app.image },
+  }))
+end
 
 --- Whether a container with exactly this name exists (running or not).
 --- Docker's `name` filter is a regex, hence the anchors: without them
@@ -486,6 +513,7 @@ function M.attach(cfg, app, root, server_name)
     container = name,
     cmd = conf.cmd,
     filetypes = conf.filetypes,
+    fingerprint = M.fingerprint(cfg, app, server_name),
     mounts = vim.list_extend(
       { { source = bin_mount, dst = run.RIFT_BIN, readonly = true } },
       mounts

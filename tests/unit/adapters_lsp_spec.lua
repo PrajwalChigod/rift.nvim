@@ -766,6 +766,62 @@ describe('rift.lsp', function()
     assert.same({ 'python' }, lsp.attached.ty.filetypes)
   end)
 
+  it('records what the server was started from', function()
+    place_binary()
+    stub_system()
+    stub_lsp()
+
+    assert.is_true(lsp.attach(cfg(), APP, ROOT, 'ty'))
+    assert.equals(lsp.fingerprint(cfg(), APP, 'ty'), lsp.attached.ty.fingerprint)
+  end)
+
+  describe('fingerprint()', function()
+    it('is the same for the same inputs', function()
+      assert.equals(lsp.fingerprint(cfg(), APP, 'ty'), lsp.fingerprint(cfg(), APP, 'ty'))
+    end)
+
+    it('changes with each thing the server is started from', function()
+      local base = lsp.fingerprint(cfg(), APP, 'ty')
+      local changed = {
+        docker = lsp.fingerprint(cfg({ docker = { args = { '--context', 'x' } } }), APP, 'ty'),
+        run = lsp.fingerprint(cfg({ run = { extra_args = { '--cpus', '2' } } }), APP, 'ty'),
+        settings = lsp.fingerprint(
+          cfg({ adapters = { lsp = { overrides = { ty = { settings = { a = 1 } } } } } }),
+          APP,
+          'ty'
+        ),
+        version = lsp.fingerprint(
+          cfg({ adapters = { lsp = { overrides = { ty = { version = '0.0.1' } } } } }),
+          APP,
+          'ty'
+        ),
+        language = lsp.fingerprint(
+          cfg({ languages = { python = { interpreter = '/usr/bin/python3' } } }),
+          APP,
+          'ty'
+        ),
+        id = lsp.fingerprint(cfg(), vim.tbl_extend('force', APP, { id = 'bbb' }), 'ty'),
+        image = lsp.fingerprint(cfg(), vim.tbl_extend('force', APP, { image = 'sha256:b' }), 'ty'),
+      }
+      for what, fp in pairs(changed) do
+        assert.are_not.equals(base, fp, what)
+      end
+    end)
+
+    it("ignores another server's override and another language's block", function()
+      local base = lsp.fingerprint(cfg(), APP, 'ty')
+      assert.equals(
+        base,
+        lsp.fingerprint(
+          cfg({ adapters = { lsp = { overrides = { ruff = { settings = { a = 1 } } } } } }),
+          APP,
+          'ty'
+        )
+      )
+      assert.equals(base, lsp.fingerprint(cfg({ languages = { go = { x = 1 } } }), APP, 'ty'))
+    end)
+  end)
+
   it('registers and enables the adapter config', function()
     place_binary()
     stub_system()
