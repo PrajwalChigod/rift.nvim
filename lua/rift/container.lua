@@ -1,6 +1,7 @@
 --- Resolve "which app container is this project bound to" and capture
 --- everything `run.lua` needs to clone it. Pure data gathering; no LSP.
 --- The only module that parses `docker inspect` / `docker compose ps` output.
+local config = require('rift.config')
 local docker = require('rift.docker')
 local log = require('rift.log')
 
@@ -203,8 +204,12 @@ end
 ---@param root string
 ---@return boolean
 local function has_compose_file(root)
-  return vim.fn.filereadable(root .. '/docker-compose.yml') == 1
-    or vim.fn.filereadable(root .. '/compose.yaml') == 1
+  for _, name in ipairs(config.COMPOSE_FILES) do
+    if vim.fn.filereadable(root .. '/' .. name) == 1 then
+      return true
+    end
+  end
+  return false
 end
 
 ---@param state string?
@@ -258,52 +263,126 @@ function M.services(cfg, root)
   return compose_ps(cfg, root)
 end
 
+--- The running container for `service_name`, else the first one listed:
+--- replicas, or a stopped container beside the one that replaced it.
 ---@param services table[]
 ---@param service_name string
 ---@return table?
 local function find_service(services, service_name)
+  local first
   for _, svc in ipairs(services) do
     if svc.Service == service_name then
-      return svc
+      if is_running_state(svc.State) then
+        return svc
+      end
+      first = first or svc
     end
   end
-  return nil
+  return first
 end
 
---- Priority 1: `.rift.json` names a service or container explicitly.
+--- A compose service's container found by the labels compose puts on it,
+--- the same way wherever the compose file is and whatever `-f` or `-p` it
+--- was started with. The running one if there are several.
+---@param cfg table
+---@param project string
+---@param service string
+---@return string? id
+local function find_by_labels(cfg, project, service)
+  local rows = docker.ps(cfg, {
+    all = true,
+    filters = {
+      'label=com.docker.compose.project=' .. project,
+      'label=com.docker.compose.service=' .. service,
+    },
+    fields = { '.ID', '.State' },
+  })
+  local first
+  for _, row in ipairs(rows) do
+    if is_running_state(row[2]) then
+      return row[1]
+    end
+    first = first or row[1]
+  end
+  return first
+end
+
+--- Priority 1: `.rift.json` names a container explicitly. Each way of
+--- naming it is tried in turn, most durable first: compose labels (survive
+--- a recreate), `docker compose ps` in the root (files written before
+--- `compose_project` was recorded), the name, the id. A miss falls through;
+--- the first miss is what is reported if nothing after it resolves.
 ---@param cfg table
 ---@param root string
 ---@return table? app
 ---@return table? err
 local function discover_explicit(cfg, root)
   local c = cfg.container or {}
+  local miss
 
-  if c.compose_service then
+  if c.compose_service and c.compose_project then
+    local id = find_by_labels(cfg, c.compose_project, c.compose_service)
+    if id then
+      return inspect_and_report(cfg, id)
+    end
+    miss = {
+      kind = 'none',
+      message = string.format(
+        'rift: no container for compose service `%s` in project `%s`',
+        c.compose_service,
+        c.compose_project
+      ),
+    }
+  elseif c.compose_service then
+    -- Only without a project: with one, the labels above have already
+    -- answered, and compose in the root could only name another project.
     local services, err = compose_ps(cfg, root)
     if not services then
-      return nil, { kind = 'docker', message = docker.unreachable_message(cfg, err) or err }
+      local unreachable = docker.unreachable_message(cfg, err)
+      if unreachable then
+        return nil, { kind = 'docker', message = unreachable }
+      end
+      miss = { kind = 'none', message = 'rift: `docker compose ps` failed: ' .. err }
+    else
+      local match = find_service(services, c.compose_service)
+      if match then
+        return inspect_and_report(cfg, match.ID or match.Name)
+      end
+      miss = {
+        kind = 'none',
+        message = string.format(
+          'rift: compose service `%s` not found in `docker compose ps`',
+          c.compose_service
+        ),
+      }
     end
-
-    local match = find_service(services, c.compose_service)
-    if not match then
-      return nil,
-        {
-          kind = 'none',
-          message = string.format(
-            'rift: compose service `%s` not found in `docker compose ps`',
-            c.compose_service
-          ),
-        }
-    end
-
-    return inspect_and_report(cfg, match.ID or match.Name)
   end
 
   if c.name then
-    return inspect_and_report(cfg, c.name)
+    local app, err = inspect_and_report(cfg, c.name)
+    if app or err.kind ~= 'none' then
+      return app, err
+    end
+    miss = miss or err
   end
 
-  return nil, { kind = 'none', message = 'rift: no container binding in .rift.json' }
+  if c.id then
+    local app, err = inspect_and_report(cfg, c.id)
+    if app or err.kind ~= 'none' then
+      return app, err
+    end
+    -- Only an id to go on, and a recreated container has a new one.
+    miss = miss
+      or {
+        kind = 'none',
+        message = string.format(
+          'rift: container %s not found; it may have been recreated. Run :RiftInit',
+          c.id:sub(1, 12)
+        ),
+      }
+  end
+
+  return nil, miss or { kind = 'none', message = 'rift: no container binding in .rift.json' }
 end
 
 --- Priority 2: a compose file is present; bind the one running service.
@@ -427,7 +506,7 @@ end
 function M.discover(cfg, root)
   local c = cfg.container or {}
 
-  if c.compose_service or c.name then
+  if c.compose_service or c.name or c.id then
     return discover_explicit(cfg, root)
   end
 

@@ -131,9 +131,21 @@ still running waits for it to finish, and says so.
 
         1. the container `.rift.json` already names;
         2. `docker compose ps`, if the project root has a
-           `docker-compose.yml` or `compose.yaml` -- bound automatically
-           when exactly one service is running;
+           `docker-compose.yml`, `docker-compose.yaml`, `compose.yml` or
+           `compose.yaml` -- bound automatically when exactly one service
+           is running;
         3. running containers whose bind mounts cover the project.
+
+        The project root is the nearest directory above the current file
+        with a `.rift.json`. Without one, it is the nearest with either
+        `.git` or a compose file, whichever is closer, so in a monorepo
+        with `.git` at the top and a compose file in `backend/`, a file
+        under `backend/` roots there. Without either, it is the current
+        directory.
+
+        Step 3 matches a container that mounts the project root or a
+        directory above it. A container that mounts only `./backend`
+        is not found from a root above it: pass its name instead.
 
         Several candidates open a |vim.ui.select()| picker; rift never
         guesses. The binding is written to `.rift.json` (see
@@ -226,6 +238,7 @@ changes the `container` block and writes it back.
       "version": 1,
       "container": {
         "compose_service": "app",
+        "compose_project": "myapp",
         "name": "myapp-app-1",
         "id": "3f2a9c1b7e44",
         "image": "sha256:..."
@@ -258,19 +271,32 @@ version~
         current shape the next time rift writes it.
 
 container.compose_service~
-        The compose service name, preferred over `name` when the project
-        uses compose: `docker compose up` recreates containers, so the id
-        and often the name change, while the service does not.
+container.compose_project~
+        The compose service and project, preferred over `name` when the
+        project uses compose: `docker compose up` recreates containers, so
+        the id and often the name change, while the service does not. rift
+        finds the container by the labels compose puts on it, so the
+        binding holds wherever the compose file is and whatever `-f` or
+        `-p` the project was started with. A file with a service and no
+        project (written by an older rift) asks `docker compose ps` in the
+        project root instead; re-run |:RiftInit| to record the project.
 
 container.name~
-        The container name, used when there is no compose service.
+        The container name, used when there is no compose service or the
+        service has no container.
 
 container.id~
 container.image~
         The container and image ids as of the last connect. rift compares
         them on every |:RiftConnect|: a changed id means the container was
         recreated, a changed image means it was rebuilt, and either
-        restarts the servers. Written by rift; do not maintain them.
+        restarts the servers. Written by rift; do not maintain them. The
+        id is tried last when resolving the binding, and a file may name
+        the container by `id` alone -- but a recreated container has a new
+        id, so such a binding needs |:RiftInit| after every recreate.
+
+        |:RiftConnect| tries each of these in turn: compose labels, then
+        `docker compose ps`, then `name`, then `id`.
 
 docker.bin~
         The engine binary. Default `"docker"`. Set it to `"podman"`, or to
@@ -290,11 +316,14 @@ languages.enabled~
         for C.
 
 languages.c.build_dir~
+languages.cpp.build_dir~
         Where your `compile_commands.json` is, relative to the project
         root. Without it rift looks at the root and then in `build`,
         `out` and `cmake-build-debug`, and warns if it finds none --
         clangd still runs, but it guesses compiler flags and may report
-        errors your build does not.
+        errors your build does not. For C++ rift reads
+        `languages.cpp.build_dir` and falls back to `languages.c.build_dir`,
+        so a project with both languages can set it once under `c`.
 
 languages.python.interpreter~
         Which interpreter in the image to introspect. `"auto"` (the

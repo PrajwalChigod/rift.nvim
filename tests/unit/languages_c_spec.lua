@@ -127,6 +127,53 @@ describe('rift.languages.c', function()
     end)
   end)
 
+  describe('the build_dir key for C++', function()
+    it('honours languages.cpp.build_dir for cpp', function()
+      write_db('build')
+      local chosen = write_db('out/cpp')
+      _, restore = stub_system({ { entrypoint = 'c++', stdout = 'c++\n' } })
+
+      local conf = cfg({ languages = { cpp = { build_dir = 'out/cpp' } } })
+      assert.equals(chosen, languages.resolve(conf, APP, project, 'cpp').info.compile_commands)
+    end)
+
+    it('falls back to languages.c.build_dir for cpp', function()
+      local chosen = write_db('out/c')
+      _, restore = stub_system({ { entrypoint = 'c++', stdout = 'c++\n' } })
+
+      local conf = cfg({ languages = { c = { build_dir = 'out/c' } } })
+      assert.equals(chosen, languages.resolve(conf, APP, project, 'cpp').info.compile_commands)
+    end)
+
+    it('is not read for c', function()
+      local c_dir = write_db('out/c')
+      write_db('out/cpp')
+      _, restore = stub_system({ { entrypoint = 'cc', stdout = 'cc\n' } })
+
+      local conf = cfg({
+        languages = { c = { build_dir = 'out/c' }, cpp = { build_dir = 'out/cpp' } },
+      })
+      assert.equals(c_dir, languages.resolve(conf, APP, project, 'c').info.compile_commands)
+    end)
+
+    it('names the key for the language being resolved when there is no database', function()
+      _, restore = stub_system({ { entrypoint = 'c++', stdout = 'c++\n' } })
+
+      languages.resolve(cfg(), APP, project, 'cpp')
+
+      assert.equals(1, #warnings)
+      assert.is_truthy(warnings[1]:find('languages.cpp.build_dir', 1, true), warnings[1])
+    end)
+
+    it('names languages.c.build_dir for c', function()
+      _, restore = stub_system({ { entrypoint = 'cc', stdout = 'cc\n' } })
+
+      languages.resolve(cfg(), APP, project, 'c')
+
+      assert.is_truthy(warnings[1]:find('languages.c.build_dir', 1, true), warnings[1])
+    end)
+  end)
+
   describe('the background index', function()
     it('redirects it out of the project and into the cache', function()
       _, restore = stub_system({ { entrypoint = 'cc', stdout = 'cc\n' } })

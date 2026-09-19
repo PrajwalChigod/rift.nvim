@@ -997,8 +997,11 @@ local function adopt(app, root)
     }
     if app.compose then
       -- Prefer the service: `docker compose up` recreates containers, so the
-      -- id changes and the name may too, while the service never does.
+      -- id changes and the name may too, while the service never does. With
+      -- the project beside it, the labels find it wherever the compose file
+      -- is and whatever `-f` or `-p` it was started with.
       tbl.container.compose_service = app.compose.service
+      tbl.container.compose_project = app.compose.project
     end
   end)
   if not written then

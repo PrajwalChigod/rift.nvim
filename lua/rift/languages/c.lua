@@ -57,10 +57,14 @@ end
 
 --- The compilation database for this project, or nil.
 ---@param cfg table
+---@param lang string `c` or `cpp`: whose `build_dir` to read first
 ---@param root string host project path
 ---@return string? dir the directory holding `compile_commands.json`
-local function compile_commands(cfg, root)
-  local configured = vim.tbl_get(cfg, 'languages', 'c', 'build_dir')
+local function compile_commands(cfg, lang, root)
+  -- A C++-only project writes `languages.cpp`; a mixed one may set it once
+  -- under `c` for both.
+  local configured = vim.tbl_get(cfg, 'languages', lang, 'build_dir')
+    or vim.tbl_get(cfg, 'languages', 'c', 'build_dir')
   local candidates = type(configured) == 'string' and configured ~= '' and { configured }
     or BUILD_DIRS
 
@@ -78,14 +82,15 @@ end
 --- Explicit rather than read off `M`, because `cpp.lua` copies these
 --- functions and they would still close over *this* module's table -- so a
 --- `M.compiler` here would always say `cc`, however the caller was reached.
+---@param lang string `c` or `cpp`
 ---@param compiler string
 ---@param cfg table
 ---@param app table from `container.inspect`
 ---@param root string host project path
 ---@return table resolved partial: `env` and `info`
-function M.resolve_for(compiler, cfg, app, root)
+function M.resolve_for(lang, compiler, cfg, app, root)
   local info = {
-    compile_commands = compile_commands(cfg, root),
+    compile_commands = compile_commands(cfg, lang, root),
     extra_mounts = {
       { source = M.index_dir(root), dst = M.index_mount(root) },
     },
@@ -97,8 +102,9 @@ function M.resolve_for(compiler, cfg, app, root)
         'rift: no compile_commands.json under %s, so clangd will guess compiler flags and '
           .. 'may report errors your build does not. Generate one with '
           .. '`-DCMAKE_EXPORT_COMPILE_COMMANDS=ON` or `bear -- make`, or set '
-          .. '`languages.c.build_dir` in .rift.json.',
-        root
+          .. '`languages.%s.build_dir` in .rift.json.',
+        root,
+        lang
       )
     )
   end
@@ -122,7 +128,7 @@ end
 ---@param root string
 ---@return table
 function M.resolve(cfg, app, root)
-  return M.resolve_for(M.compiler, cfg, app, root)
+  return M.resolve_for(M.name, M.compiler, cfg, app, root)
 end
 
 return M

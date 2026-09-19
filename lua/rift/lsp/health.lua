@@ -304,7 +304,7 @@ function M.check()
   end
 
   local c = cfg.container or {}
-  if not (c.compose_service or c.name) then
+  if not (c.compose_service or c.name or c.id) then
     health.info('not bound; run :RiftInit')
     return
   end

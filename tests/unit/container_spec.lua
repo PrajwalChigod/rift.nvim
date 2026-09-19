@@ -251,6 +251,293 @@ describe('rift.container', function()
       assert.is_nil(err)
       assert.is_false(app.running)
     end)
+
+    it('prefers the running service when compose ps lists a stopped one first', function()
+      local explicit_cfg =
+        vim.tbl_deep_extend('force', cfg, { container = { compose_service = 'app' } })
+      local inspected
+      local restore = stub_docker({
+        {
+          match = is_compose_ps,
+          stdout = vim.json.encode({
+            { ID = 'old111', Service = 'app', State = 'exited' },
+            { ID = 'new222', Service = 'app', State = 'running' },
+          }),
+        },
+        {
+          match = function(argv)
+            if is_inspect(argv) then
+              inspected = argv[3]
+              return true
+            end
+            return false
+          end,
+          stdout = read_fixture('inspect_running.json'),
+        },
+        PLATFORM_HANDLER,
+      })
+
+      local _, err = container.resolve(explicit_cfg, scratch_dir())
+      restore()
+
+      assert.is_nil(err)
+      assert.equals('new222', inspected)
+    end)
+  end)
+
+  describe('resolve() — labels and id', function()
+    local labelled = vim.tbl_deep_extend(
+      'force',
+      cfg,
+      { container = { compose_service = 'app', compose_project = 'myapp' } }
+    )
+
+    --- Records every argv and which ref `docker inspect` was asked for.
+    ---@param handlers table[]
+    local function recording(handlers)
+      local seen = { calls = {}, inspected = {} }
+      local wrapped = {}
+      for _, h in ipairs(handlers) do
+        wrapped[#wrapped + 1] = vim.tbl_extend('force', h, {
+          match = function(argv)
+            if not h.match(argv) then
+              return false
+            end
+            seen.calls[#seen.calls + 1] = argv
+            if is_inspect(argv) then
+              seen.inspected[#seen.inspected + 1] = argv[3]
+            end
+            return true
+          end,
+        })
+      end
+      return seen, stub_docker(wrapped)
+    end
+
+    local function label_ps(stdout, code)
+      return {
+        match = function(argv)
+          return is_ps(argv) and vim.list_contains(argv, '-a')
+        end,
+        stdout = stdout,
+        code = code,
+      }
+    end
+
+    it('finds a compose service by its labels, with no compose file and no compose ps', function()
+      local seen, restore = recording({
+        label_ps('3f2a9c1b7e44\trunning\n'),
+        { match = is_inspect, stdout = read_fixture('inspect_running.json') },
+        PLATFORM_HANDLER,
+      })
+
+      local app, err = container.resolve(labelled, scratch_dir())
+      restore()
+
+      assert.is_nil(err)
+      assert.equals('myapp-app-1', app.name)
+      assert.same({ '3f2a9c1b7e44' }, seen.inspected)
+      local ps = seen.calls[1]
+      assert.is_true(vim.list_contains(ps, 'label=com.docker.compose.project=myapp'))
+      assert.is_true(vim.list_contains(ps, 'label=com.docker.compose.service=app'))
+      for _, argv in ipairs(seen.calls) do
+        assert.is_false(is_compose_ps(argv), table.concat(argv, ' '))
+      end
+    end)
+
+    it('prefers the running container when the labels match several', function()
+      local seen, restore = recording({
+        label_ps('old111\texited\nnew222\trunning\n'),
+        { match = is_inspect, stdout = read_fixture('inspect_running.json') },
+        PLATFORM_HANDLER,
+      })
+
+      local _, err = container.resolve(labelled, scratch_dir())
+      restore()
+
+      assert.is_nil(err)
+      assert.same({ 'new222' }, seen.inspected)
+    end)
+
+    it('takes a stopped container when it is the only match', function()
+      local seen, restore = recording({
+        label_ps('old111\texited\n'),
+        { match = is_inspect, stdout = read_fixture('inspect_stopped.json') },
+        PLATFORM_HANDLER,
+      })
+
+      local app, err = container.resolve(labelled, scratch_dir())
+      restore()
+
+      assert.is_nil(err)
+      assert.is_false(app.running)
+      assert.same({ 'old111' }, seen.inspected)
+    end)
+
+    it('falls back to the name, then the id, when no container carries the labels', function()
+      local bound = vim.tbl_deep_extend(
+        'force',
+        labelled,
+        { container = { name = 'myapp-app-1', id = 'aaa111aaa111' } }
+      )
+      local seen, restore = recording({
+        label_ps(''),
+        {
+          match = function(argv)
+            return is_inspect(argv) and argv[3] == 'myapp-app-1'
+          end,
+          code = 1,
+          stderr = 'Error: No such object: myapp-app-1',
+        },
+        {
+          match = function(argv)
+            return is_inspect(argv) and argv[3] == 'aaa111aaa111'
+          end,
+          stdout = read_fixture('inspect_running.json'),
+        },
+        PLATFORM_HANDLER,
+      })
+
+      local app, err = container.resolve(bound, scratch_dir())
+      restore()
+
+      assert.is_nil(err)
+      assert.equals('myapp-app-1', app.name)
+      assert.same({ 'myapp-app-1', 'aaa111aaa111' }, seen.inspected)
+      -- A compose project is known, so `docker compose ps` in the root
+      -- could only answer for a different project.
+      for _, argv in ipairs(seen.calls) do
+        assert.is_false(is_compose_ps(argv), table.concat(argv, ' '))
+      end
+    end)
+
+    it('names the service when nothing resolves', function()
+      local _, restore = recording({ label_ps('') })
+
+      local app, err = container.resolve(labelled, scratch_dir())
+      restore()
+
+      assert.is_nil(app)
+      assert.equals('none', err.kind)
+      assert.is_truthy(err.message:find('`app`', 1, true), err.message)
+      assert.is_truthy(err.message:find('`myapp`', 1, true), err.message)
+    end)
+
+    it(
+      'falls back from compose ps to the name for a file written before compose_project',
+      function()
+        local old = vim.tbl_deep_extend(
+          'force',
+          cfg,
+          { container = { compose_service = 'app', name = 'myapp-app-1' } }
+        )
+        local seen, restore = recording({
+          -- Compose finds no project file in the root.
+          { match = is_compose_ps, code = 1, stderr = 'no configuration file provided: not found' },
+          { match = is_inspect, stdout = read_fixture('inspect_running.json') },
+          PLATFORM_HANDLER,
+        })
+
+        local app, err = container.resolve(old, scratch_dir())
+        restore()
+
+        assert.is_nil(err)
+        assert.equals('myapp-app-1', app.name)
+        assert.same({ 'myapp-app-1' }, seen.inspected)
+      end
+    )
+
+    it('falls back from a service compose ps does not list to the name', function()
+      local old = vim.tbl_deep_extend(
+        'force',
+        cfg,
+        { container = { compose_service = 'gone', name = 'myapp-app-1' } }
+      )
+      local seen, restore = recording({
+        { match = is_compose_ps, stdout = read_fixture('compose_ps_array.json') },
+        { match = is_inspect, stdout = read_fixture('inspect_running.json') },
+        PLATFORM_HANDLER,
+      })
+
+      local app, err = container.resolve(old, scratch_dir())
+      restore()
+
+      assert.is_nil(err)
+      assert.equals('myapp-app-1', app.name)
+      assert.same({ 'myapp-app-1' }, seen.inspected)
+    end)
+
+    it('says Docker is not running when compose ps cannot reach the daemon', function()
+      local old = vim.tbl_deep_extend(
+        'force',
+        cfg,
+        { container = { compose_service = 'app', name = 'myapp-app-1' } }
+      )
+      local _, restore = recording({
+        {
+          match = is_compose_ps,
+          code = 1,
+          stderr = 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock. '
+            .. 'Is the docker daemon running?',
+        },
+      })
+
+      local app, err = container.resolve(old, scratch_dir())
+      restore()
+
+      assert.is_nil(app)
+      assert.equals('docker', err.kind)
+    end)
+
+    it('resolves a binding that carries only an id', function()
+      local bound = vim.tbl_deep_extend('force', cfg, { container = { id = 'aaa111aaa111' } })
+      local seen, restore = recording({
+        { match = is_inspect, stdout = read_fixture('inspect_running.json') },
+        PLATFORM_HANDLER,
+      })
+
+      local app, err = container.resolve(bound, scratch_dir())
+      restore()
+
+      assert.is_nil(err)
+      assert.equals('myapp-app-1', app.name)
+      assert.same({ 'aaa111aaa111' }, seen.inspected)
+    end)
+
+    it('says a missing id may have been recreated', function()
+      local bound =
+        vim.tbl_deep_extend('force', cfg, { container = { id = 'aaa111aaa111bbb222bbb222' } })
+      local _, restore = recording({
+        {
+          match = is_inspect,
+          code = 1,
+          stderr = 'Error: No such object: aaa111aaa111bbb222bbb222',
+        },
+      })
+
+      local app, err = container.resolve(bound, scratch_dir())
+      restore()
+
+      assert.is_nil(app)
+      assert.equals('none', err.kind)
+      assert.is_truthy(err.message:find('aaa111aaa111 not found', 1, true), err.message)
+      assert.is_nil(err.message:find('bbb222', 1, true), err.message)
+      assert.is_truthy(err.message:find(':RiftInit', 1, true), err.message)
+    end)
+
+    it('is what discover() uses for an id-only binding too', function()
+      local bound = vim.tbl_deep_extend('force', cfg, { container = { id = 'aaa111aaa111' } })
+      local seen, restore = recording({
+        { match = is_inspect, stdout = read_fixture('inspect_running.json') },
+        PLATFORM_HANDLER,
+      })
+
+      local _, err = container.discover(bound, scratch_dir())
+      restore()
+
+      assert.is_nil(err)
+      assert.same({ 'aaa111aaa111' }, seen.inspected)
+    end)
   end)
 
   describe('discover() — compose auto-detect', function()
@@ -264,6 +551,35 @@ describe('rift.container', function()
       if not ok then
         error(err, 0)
       end
+    end
+
+    for _, name in ipairs({
+      'docker-compose.yml',
+      'docker-compose.yaml',
+      'compose.yml',
+      'compose.yaml',
+    }) do
+      it('recognises ' .. name, function()
+        local root = scratch_dir()
+        vim.fn.writefile({ 'services: {}' }, root .. '/' .. name)
+        local asked = false
+        local restore = stub_docker({
+          {
+            match = function(argv)
+              asked = asked or is_compose_ps(argv)
+              return is_compose_ps(argv)
+            end,
+            stdout = '',
+          },
+          { match = is_ps, stdout = '' },
+        })
+
+        container.discover(cfg, root)
+        restore()
+        vim.fn.delete(root, 'rf')
+
+        assert.is_true(asked)
+      end)
     end
 
     it('binds the single running service (array output)', function()

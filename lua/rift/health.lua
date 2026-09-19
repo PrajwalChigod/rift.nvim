@@ -127,7 +127,7 @@ end
 ---@return string? binding
 local function bound_to(cfg)
   local c = cfg.container or {}
-  return c.compose_service or c.name
+  return c.compose_service or c.name or c.id
 end
 
 function M.check()

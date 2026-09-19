@@ -122,11 +122,15 @@ function M.encode_sorted(value)
   return encode(value, 0)
 end
 
---- Project root: the nearest ancestor with `.rift.json`, `.git`,
---- `docker-compose.yml` or `compose.yaml`, falling back to cwd.
+--- Every file name `docker compose` looks for, in its own order.
+M.COMPOSE_FILES = { 'docker-compose.yml', 'docker-compose.yaml', 'compose.yml', 'compose.yaml' }
+
+--- Project root: the nearest ancestor with `.rift.json`; failing that, the
+--- nearest with `.git` or a compose file, whichever is closer, so a
+--- monorepo with compose in `backend/` roots there; failing both, cwd.
 ---@return string
 function M.root()
-  return vim.fs.root(0, { FILENAME, '.git', 'docker-compose.yml', 'compose.yaml' })
+  return vim.fs.root(0, { FILENAME, vim.list_extend({ '.git' }, M.COMPOSE_FILES) })
     or vim.fn.getcwd()
 end
 

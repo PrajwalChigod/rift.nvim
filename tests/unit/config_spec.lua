@@ -172,6 +172,56 @@ describe('rift.config', function()
     end)
   end)
 
+  describe('root()', function()
+    --- `config.root()` from a buffer on `rel` under `dir`.
+    local function root_from(rel)
+      local file = dir .. '/' .. rel
+      vim.fn.mkdir(vim.fs.dirname(file), 'p')
+      vim.fn.writefile({}, file)
+      vim.cmd.edit(vim.fn.fnameescape(file))
+      local root = config.root()
+      vim.cmd('bwipeout!')
+      return vim.uv.fs_realpath(root)
+    end
+
+    local function touch(rel)
+      vim.fn.mkdir(vim.fs.dirname(dir .. '/' .. rel), 'p')
+      vim.fn.writefile({}, dir .. '/' .. rel)
+    end
+
+    it('takes a compose file nearer than .git, as in a monorepo', function()
+      vim.fn.mkdir(dir .. '/.git', 'p')
+      touch('backend/compose.yaml')
+      assert.equals(vim.uv.fs_realpath(dir .. '/backend'), root_from('backend/app.py'))
+    end)
+
+    it('takes .git nearer than a compose file', function()
+      touch('compose.yaml')
+      vim.fn.mkdir(dir .. '/backend/.git', 'p')
+      assert.equals(vim.uv.fs_realpath(dir .. '/backend'), root_from('backend/app.py'))
+    end)
+
+    it('takes .rift.json over any nearer marker', function()
+      touch('.rift.json')
+      touch('backend/compose.yaml')
+      assert.equals(vim.uv.fs_realpath(dir), root_from('backend/app.py'))
+    end)
+
+    for _, name in ipairs(config.COMPOSE_FILES or {}) do
+      it('recognises ' .. name, function()
+        touch('backend/' .. name)
+        assert.equals(vim.uv.fs_realpath(dir .. '/backend'), root_from('backend/app.py'))
+      end)
+    end
+
+    it('knows all four compose file names', function()
+      assert.same(
+        { 'docker-compose.yml', 'docker-compose.yaml', 'compose.yml', 'compose.yaml' },
+        config.COMPOSE_FILES
+      )
+    end)
+  end)
+
   it('pretty-printer output is stable across re-saves (sorted keys)', function()
     local tbl = {
       version = 1,

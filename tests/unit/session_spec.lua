@@ -269,6 +269,26 @@ describe('rift.session', function()
       assert.same({ 'ty' }, attached)
     end)
 
+    it('attaches with a binding that carries only an id', function()
+      write_config({
+        version = 1,
+        docker = { bin = 'docker', args = {} },
+        container = { id = 'aaa111aaa111' },
+      })
+      vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
+      -- The real resolve, with only the inspect underneath it faked.
+      container.resolve = originals.resolve
+      local inspected = {}
+      container.inspect = function(_, ref)
+        inspected[#inspected + 1] = ref
+        return app_table(), nil
+      end
+
+      assert.is_true(session.connect(root))
+      assert.same({ 'aaa111aaa111' }, inspected)
+      assert.same({ 'ty' }, attached)
+    end)
+
     it("hands the shim the tooling containers' mounts, to ask for when it needs them", function()
       write_config(bound_config())
       vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
@@ -1148,6 +1168,7 @@ describe('rift.session', function()
 
       local cfg = config.load(root).container
       assert.equals('app', cfg.compose_service)
+      assert.equals('myapp', cfg.compose_project)
       assert.equals('myapp-app-1', cfg.name)
       assert.equals('aaa111aaa111', cfg.id)
       assert.equals(IMAGE, cfg.image)
