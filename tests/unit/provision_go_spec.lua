@@ -64,6 +64,7 @@ describe('rift.run.builder_argv', function()
       project = '/Users/me/proj',
       name = 'rift-proj-build-gopls-1',
       entrypoint = 'go',
+      kind = 'build',
       args = { 'install', 'golang.org/x/tools/gopls@v0.23.0' },
       env = { GOBIN = '/out' },
       mounts = { { source = '/cache/out', destination = '/out' } },
@@ -90,10 +91,13 @@ describe('rift.run.builder_argv', function()
       project = '/Users/me/proj',
       name = 'rift-proj-build-gopls-1',
       entrypoint = 'go',
+      kind = 'build',
     })
 
     assert.is_truthy(vim.tbl_contains(argv, 'rift.project=/Users/me/proj'))
-    assert.is_truthy(vim.tbl_contains(argv, 'rift.session=' .. vim.fn.getpid()))
+    assert.is_truthy(vim.tbl_contains(argv, 'rift.session=' .. run.session_label()))
+    assert.is_truthy(vim.tbl_contains(argv, 'rift.host=' .. vim.uv.os_gethostname()))
+    assert.is_truthy(vim.tbl_contains(argv, 'rift.kind=build'))
     assert.is_truthy(vim.tbl_contains(argv, '--rm'))
     assert.is_truthy(vim.tbl_contains(argv, '--init'))
   end)
@@ -104,6 +108,7 @@ describe('rift.run.builder_argv', function()
       project = '/Users/me/proj',
       name = 'b',
       entrypoint = 'go',
+      kind = 'build',
     })
 
     assert.equals(
@@ -118,6 +123,7 @@ describe('rift.run.builder_argv', function()
       project = '/p',
       name = 'b',
       entrypoint = 'go',
+      kind = 'build',
     })
     assert.is_nil(index_of(argv, '-t'))
   end)
@@ -129,6 +135,7 @@ describe('rift.run.builder_argv', function()
       project = '/p',
       name = 'b',
       entrypoint = 'go',
+      kind = 'build',
     })
 
     assert.equals('podman', argv[1])
@@ -142,6 +149,7 @@ describe('rift.run.builder_argv', function()
       project = '/p',
       name = 'b',
       entrypoint = 'go',
+      kind = 'build',
       env = { GOOS = 'linux', CGO_ENABLED = '0', GOBIN = '/out' },
     })
 
@@ -156,8 +164,19 @@ describe('rift.run.builder_argv', function()
 
   it('rejects a spec with no image', function()
     assert.has_error(function()
-      run.builder_argv(cfg(), { project = '/p', name = 'b', entrypoint = 'go' })
+      run.builder_argv(cfg(), { project = '/p', name = 'b', entrypoint = 'go', kind = 'build' })
     end)
+  end)
+
+  it('rejects a spec with no kind, naming the kinds there are', function()
+    local ok, err = pcall(run.builder_argv, cfg(), {
+      image = 'x',
+      project = '/p',
+      name = 'b',
+      entrypoint = 'go',
+    })
+    assert.is_false(ok)
+    assert.is_truthy(tostring(err):find('lsp, dap, test, probe, build', 1, true))
   end)
 end)
 
@@ -283,6 +302,7 @@ describe('rift.provision.ensure(go_install)', function()
     assert.equals('golang:1.25-alpine', build[#build - 2])
     assert.equals('install', build[#build - 1])
     assert.equals('golang.org/x/tools/gopls@v0.23.0', build[#build])
+    assert.is_truthy(vim.tbl_contains(build, 'rift.kind=build'))
 
     -- The image's platform, not the host's: this fixture is amd64.
     assert.equals('linux/amd64', value_of(build, '--platform'))

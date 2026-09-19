@@ -82,7 +82,7 @@ local function tooling_containers()
     '--filter',
     'label=rift.project=' .. FIXTURE,
     '--filter',
-    'label=rift.session=' .. vim.fn.getpid(),
+    'label=rift.session=' .. require('rift.run').session_label(),
     '--format',
     '{{.Names}}'
   )
@@ -254,6 +254,22 @@ describe('rift integration (python, ty)', function()
       'the ty client is not attached to app/main.py'
     )
     assert.equals('docker', client.config.cmd[1], 'the client is not running through docker')
+  end)
+
+  it('labels its tooling container with what it is and which host started it', function()
+    ensure_attached()
+
+    local name = require('rift.lsp').attached.ty.container
+    wait_for('the ty tooling container to start', function()
+      return vim.tbl_contains(tooling_containers(), name)
+    end)
+
+    local labels =
+      vim.json.decode((sh('docker', 'inspect', '--format', '{{json .Config.Labels}}', name)))
+    assert.equals('lsp', labels['rift.kind'])
+    assert.equals(vim.uv.os_gethostname(), labels['rift.host'])
+    assert.equals(require('rift.run').session_label(), labels['rift.session'])
+    assert.equals(FIXTURE, labels['rift.project'])
   end)
 
   it('reports the planted error and resolves the image-only dependency', function()

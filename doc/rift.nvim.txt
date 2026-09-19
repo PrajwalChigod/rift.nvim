@@ -571,16 +571,31 @@ would need servers under different names.
                                                              *rift-containers*
 WHAT YOU WILL SEE IN `docker ps`
 
-One container per running server, named
-`rift-<project>-<server>-<neovim-pid>` and labelled `rift.project` and
-`rift.session`. They use your app image's layers, so they cost almost no
-disk. They are created lazily when a matching buffer opens -- not by any
-command -- and they die when Neovim closes their stdin, which a normal
-quit does on its own.
+One container per running server. They use your app image's layers, so
+they cost almost no disk. They are created lazily when a matching buffer
+opens -- not by any command -- and they die when Neovim closes their stdin,
+which a normal quit does on its own. rift also starts short-lived ones: a
+probe that asks the image a question, and a build of a server from source.
 
+What a script may rely on:
+
+Name      starts `rift-<project>-<server>-`, where `<project>` is the
+          project directory's name. The rest is unspecified, and differs
+          every time a server starts.
+Labels    `rift.project`  the project's host path
+          `rift.session`  the Neovim that started it, as `<pid>-<id>`
+          `rift.host`     the hostname of the machine that Neovim runs on
+          `rift.kind`     what it is for: `lsp`, `dap`, `test`, `probe` or
+                          `build`
+
+To find every container rift started for a project: >
+    docker ps -a --filter label=rift.project=/path/to/project
+<
 If Neovim is killed outright, the daemon may leave one running. rift finds
 strays by label and removes them on the next |:RiftConnect|;
-`:checkhealth rift` counts them.
+`:checkhealth rift` counts them. A container started from another host
+that shares the daemon is never removed: its Neovim cannot be checked
+from here.
 
                                                                   *rift-cache*
 THE HOST CACHE

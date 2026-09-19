@@ -77,7 +77,7 @@ local function tooling_containers()
     '--filter',
     'label=rift.project=' .. FIXTURE,
     '--filter',
-    'label=rift.session=' .. vim.fn.getpid(),
+    'label=rift.session=' .. require('rift.run').session_label(),
     '--format',
     '{{.Names}}'
   )

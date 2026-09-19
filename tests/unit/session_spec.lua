@@ -771,11 +771,21 @@ describe('rift.session', function()
   end)
 
   describe('reap()', function()
+    local HOST = vim.uv.os_gethostname()
+
+    --- One `docker ps` row as `containers` asks for it.
+    local function row(id, session_label, host, kind)
+      return table.concat(
+        { id, session_label, 'rift-proj-ty-' .. id, kind or 'lsp', host or '' },
+        '\t'
+      )
+    end
+
     it('removes containers from dead sessions and spares the live ones', function()
       ps_output = table.concat({
-        'c0ffee01\t' .. vim.fn.getpid() .. '\trift-proj-ty-' .. vim.fn.getpid(),
-        'c0ffee02\t' .. DEAD_PID .. '\trift-proj-ty-' .. DEAD_PID,
-        'c0ffee03\t1\trift-proj-gopls-1',
+        row('c0ffee01', run.session_label(), HOST),
+        row('c0ffee02', DEAD_PID .. '-abc123', HOST),
+        row('c0ffee03', '1-abc123', HOST),
       }, '\n')
 
       assert.equals(1, session.reap(bound_config(), root))
@@ -784,6 +794,42 @@ describe('rift.session', function()
       assert.equals(1, #removals)
       assert.same({ 'rm', '-f', 'c0ffee02' }, removals[1])
       assert.equals(0, #notified('removed stray container'))
+    end)
+
+    it('leaves a container from another host alone, whatever its pid', function()
+      ps_output = table.concat({
+        row('c0ffee01', DEAD_PID .. '-abc123', 'some-other-host'),
+        row('c0ffee02', vim.fn.getpid() .. '-abc123', 'some-other-host'),
+      }, '\n')
+
+      assert.equals(0, session.reap(bound_config(), root))
+      assert.same({}, docker_calls_for('rm'))
+    end)
+
+    it('removes one from this host whose session pid is dead', function()
+      ps_output = row('c0ffee02', DEAD_PID .. '-abc123', HOST)
+
+      assert.equals(1, session.reap(bound_config(), root))
+      assert.same({ { 'rm', '-f', 'c0ffee02' } }, docker_calls_for('rm'))
+    end)
+
+    it("removes one carrying this pid but another session's nonce", function()
+      -- The pid came round again, after a reboot or in another pid
+      -- namespace: the Neovim that labelled it is not this one.
+      ps_output = row('c0ffee02', vim.fn.getpid() .. '-abc123', HOST)
+
+      assert.equals(1, session.reap(bound_config(), root))
+    end)
+
+    it('treats a container with no rift.host, from an older rift, as before', function()
+      -- Three fields, as older rift's labels read back: the rest are empty.
+      ps_output = table.concat({
+        'c0ffee01\t' .. vim.fn.getpid() .. '\trift-proj-ty-' .. vim.fn.getpid(),
+        'c0ffee02\t' .. DEAD_PID .. '\trift-proj-ty-' .. DEAD_PID,
+      }, '\n')
+
+      assert.equals(1, session.reap(bound_config(), root))
+      assert.same({ { 'rm', '-f', 'c0ffee02' } }, docker_calls_for('rm'))
     end)
 
     it('filters by this project, so another project is never touched', function()
@@ -801,6 +847,42 @@ describe('rift.session', function()
 
       assert.equals(0, session.reap(bound_config(), root))
       assert.same({}, docker_calls_for('rm'))
+    end)
+  end)
+
+  describe('containers()', function()
+    it('reads the kind and host of each', function()
+      ps_output = 'c0ffee01\t' .. run.session_label() .. '\tn\tprobe\thost-a'
+      local c = session.containers(bound_config(), root)[1]
+      assert.equals('probe', c.kind)
+      assert.equals('host-a', c.host)
+    end)
+
+    it('marks only this session as mine', function()
+      ps_output = table.concat({
+        'c0ffee01\t' .. run.session_label() .. '\tn\tlsp\t' .. vim.uv.os_gethostname(),
+        'c0ffee02\t' .. vim.fn.getpid() .. '-abc123\tn\tlsp\t' .. vim.uv.os_gethostname(),
+      }, '\n')
+      local rows = session.containers(bound_config(), root)
+      assert.is_true(rows[1].mine)
+      assert.is_true(rows[1].alive)
+      assert.is_false(rows[2].mine)
+    end)
+
+    it('filters by kind when asked', function()
+      session.containers(bound_config(), root, { kind = 'lsp' })
+
+      local ps = docker_calls_for('ps')[1]
+      assert.is_truthy(vim.tbl_contains(ps, 'label=rift.project=' .. root))
+      assert.is_truthy(vim.tbl_contains(ps, 'label=rift.kind=lsp'))
+    end)
+
+    it('does not filter by kind otherwise', function()
+      session.containers(bound_config(), root)
+
+      for _, arg in ipairs(docker_calls_for('ps')[1]) do
+        assert.is_falsy(arg:find('rift.kind=', 1, true))
+      end
     end)
   end)
 
@@ -948,7 +1030,7 @@ describe('rift.session', function()
     it('force-removes a container that outlived its client', function()
       write_config(bound_config())
       assert.is_true(session.connect(root))
-      ps_output = 'dead1\t' .. vim.fn.getpid() .. '\trift-proj-ty-1'
+      ps_output = 'dead1\t' .. run.session_label() .. '\trift-proj-ty-1'
 
       session.disconnect(root)
 

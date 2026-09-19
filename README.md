@@ -91,7 +91,7 @@ working.
   `devcontainer.json` changes, so there is nothing for a reviewer to reject.
 
 One container per running server appears in `docker ps`, named
-`rift-<project>-<server>-<nvim-pid>`. It uses your app image's layers, so it
+`rift-<project>-<server>-…` and labelled `rift.project`. It uses your app image's layers, so it
 costs almost no disk, and it dies when Neovim closes its stdin.
 
 <h2 align="center" id="servers">Servers</h2>

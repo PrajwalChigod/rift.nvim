@@ -586,10 +586,12 @@ describe('rift.adapters.lsp.ty', function()
         env = {},
         name = 'rift-proj-ty-1',
         server = 'ty',
+        kind = 'lsp',
         bin_mount = c.bin_mount,
       }),
       conf.cmd
     )
+    assert.is_truthy(vim.tbl_contains(conf.cmd, 'rift.kind=lsp'))
 
     assert.equals('/opt/rift/ty', conf.cmd[index_of(conf.cmd, '--entrypoint') + 1])
     assert.equals('server', conf.cmd[#conf.cmd])
@@ -840,7 +842,9 @@ describe('rift.lsp', function()
     assert.is_nil(conf.cmd_env)
 
     assert.same({ { name = 'ty', enable = nil } }, calls.enable)
-    assert.equals(run.name(ROOT, 'ty'), lsp.attached.ty.container)
+    local container = lsp.attached.ty.container
+    assert.is_not_nil(container:match('^rift%-proj%-ty%-%d+%-%x+$'), container)
+    assert.equals(container, conf.cmd[index_of(conf.cmd, '--name') + 1])
   end)
 
   it("records the binary mount it gave the server's container", function()
@@ -1031,22 +1035,34 @@ describe('rift.lsp', function()
     local buf = vim.api.nvim_create_buf(false, true)
     vim.bo[buf].filetype = 'python'
 
-    -- the cmd the adapter would produce for this app
-    local conf = ty.inject({
-      cfg = cfg(),
-      app = APP,
-      root = ROOT,
-      resolved = { env = {} },
-      server_bin = '/opt/rift/ty',
-      name = run.name(ROOT, 'ty'),
-      bin_mount = cache .. '/bin/linux-arm64',
-    })
-    stub_lsp({ fake_client(7, conf.cmd) })
+    stub_lsp()
+    lsp.attach(cfg(), APP, ROOT, 'ty')
+    local first = lsp.attached.ty
 
+    -- Attached again with its client still up, as connect does after a
+    -- later `vim.lsp.config` write took rift's config: the running
+    -- container's name is kept, so the cmd is the same and the client stays.
+    stub_lsp({ fake_client(7, first.cmd) })
     lsp.attach(cfg(), APP, ROOT, 'ty')
 
     assert.same({}, calls.stop)
+    assert.equals(first.container, lsp.attached.ty.container)
+    assert.same(first.cmd, lsp.attached.ty.cmd)
     vim.api.nvim_buf_delete(buf, { force = true })
+  end)
+
+  it('names the container afresh once the old client is gone', function()
+    place_binary()
+    stub_system()
+    stub_lsp()
+
+    lsp.attach(cfg(), APP, ROOT, 'ty')
+    local first = lsp.attached.ty.container
+    lsp.attach(cfg(), APP, ROOT, 'ty')
+
+    -- The old container may still be on its way out: a second one of the
+    -- same name would fail to start.
+    assert.are_not.equal(first, lsp.attached.ty.container)
   end)
 
   it('stops a host client that is still starting and on no buffer yet', function()
@@ -1288,6 +1304,7 @@ describe('rift.lsp', function()
       stub_system()
       stub_lsp()
       lsp.attach(cfg(), APP, ROOT, 'ty')
+      local container = lsp.attached.ty.container
 
       stub_lsp({ fake_client(7, {}) })
       lsp.detach('ty')
@@ -1300,7 +1317,7 @@ describe('rift.lsp', function()
         return argv[2] == 'ps'
       end, calls.system)
       assert.is_true(#ps > 0)
-      assert.is_true(vim.tbl_contains(ps[1], 'name=^' .. run.name(ROOT, 'ty') .. '$'))
+      assert.is_true(vim.tbl_contains(ps[1], 'name=^' .. container .. '$'))
       assert.equals(0, #rift_notifications())
     end)
 
@@ -1309,13 +1326,14 @@ describe('rift.lsp', function()
       stub_system('c0ffee\n')
       stub_lsp()
       lsp.attach(cfg(), APP, ROOT, 'ty')
+      local container = lsp.attached.ty.container
 
       lsp.detach('ty')
 
       local removed = vim.tbl_filter(function(argv)
         return argv[2] == 'rm'
       end, calls.system)
-      assert.same({ 'docker', 'rm', '-f', run.name(ROOT, 'ty') }, removed[1])
+      assert.same({ 'docker', 'rm', '-f', container }, removed[1])
       local warned = rift_notifications()
       assert.equals(1, #warned, 'expected one rift notification: ' .. vim.inspect(warned))
       assert.equals(vim.log.levels.WARN, warned[1].level)

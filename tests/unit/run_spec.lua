@@ -48,6 +48,7 @@ local function base_spec(overrides)
     args = { 'server' },
     name = 'rift-proj-ty-12345',
     server = 'ty',
+    kind = 'lsp',
     bin_mount = BIN,
   }, overrides or {})
 end
@@ -83,7 +84,11 @@ describe('rift.run', function()
         '--label',
         'rift.project=' .. PROJECT,
         '--label',
-        'rift.session=' .. vim.fn.getpid(),
+        'rift.session=' .. run.session_label(),
+        '--label',
+        'rift.host=' .. vim.uv.os_gethostname(),
+        '--label',
+        'rift.kind=lsp',
         '--entrypoint',
         '/opt/rift/ty',
         '--volumes-from',
@@ -197,13 +202,57 @@ describe('rift.run', function()
     end)
 
     it('errors on missing required spec fields', function()
-      for _, key in ipairs({ 'app', 'project', 'entrypoint', 'name', 'bin_mount', 'server' }) do
+      local required = { 'app', 'project', 'entrypoint', 'name', 'bin_mount', 'server', 'kind' }
+      for _, key in ipairs(required) do
         local spec = base_spec()
         spec[key] = nil
         assert.has_error(function()
           run.argv(base_cfg(), spec)
         end)
       end
+    end)
+  end)
+
+  describe('kind', function()
+    it('is required, and the error names the kinds there are', function()
+      local ok, err = pcall(run.argv, base_cfg(), base_spec({ kind = false }))
+      assert.is_false(ok)
+      assert.is_truthy(tostring(err):find('lsp, dap, test, probe, build', 1, true))
+    end)
+
+    it('rejects a kind rift does not know', function()
+      assert.has_error(function()
+        run.argv(base_cfg(), base_spec({ kind = 'shell' }))
+      end)
+    end)
+
+    it('is probe for a probe', function()
+      local original = require('rift.docker').exec
+      local seen
+      require('rift.docker').exec = function(argv)
+        seen = argv
+        return '', 0, ''
+      end
+      local ok, err = pcall(
+        run.probe,
+        base_cfg(),
+        APP,
+        PROJECT,
+        'go',
+        { 'version' },
+        { bin_mount = BIN }
+      )
+      require('rift.docker').exec = original
+      assert.is_true(ok, err)
+      assert.is_true(has(seen, 'rift.kind=probe'))
+    end)
+  end)
+
+  describe('session_label()', function()
+    it('is <pid>-<nonce>, the same for the whole Neovim', function()
+      local label = run.session_label()
+      assert.is_not_nil(label:match('^' .. vim.fn.getpid() .. '%-%x%x%x%x%x%x$'))
+      assert.equals(label, run.session_label())
     end)
   end)
 
@@ -374,27 +423,32 @@ describe('rift.run', function()
   end)
 
   describe('name()', function()
-    it('is rift-<project basename>-<server>-<pid>', function()
-      assert.equals(
-        string.format('rift-proj-ty-%d', vim.fn.getpid()),
-        run.name('/Users/me/proj', 'ty')
-      )
+    it('is rift-<project basename>-<server>-<pid>-<nonce>', function()
+      local name = run.name('/Users/me/proj', 'ty')
+      assert.is_not_nil(name:match('^rift%-proj%-ty%-%d+%-%x+$'), name)
+      assert.is_truthy(vim.startswith(name, string.format('rift-proj-ty-%d-', vim.fn.getpid())))
+    end)
+
+    it('is never the same twice', function()
+      local a, b = run.name('/Users/me/proj', 'ty'), run.name('/Users/me/proj', 'ty')
+      assert.is_not_nil(a:match('^rift%-proj%-ty%-%d+%-%x+$'))
+      assert.is_not_nil(b:match('^rift%-proj%-ty%-%d+%-%x+$'))
+      assert.are_not.equal(a, b)
     end)
 
     it('sanitises characters docker rejects', function()
       local name = run.name('/Users/me/my proj@2', 'typescript-language-server')
       assert.is_not_nil(name:match('^[%w][%w_.%-]*$'))
-      assert.equals(
-        string.format('rift-my-proj-2-typescript-language-server-%d', vim.fn.getpid()),
-        name
+      assert.is_truthy(
+        vim.startswith(
+          name,
+          string.format('rift-my-proj-2-typescript-language-server-%d-', vim.fn.getpid())
+        )
       )
     end)
 
     it('strips a trailing slash from the project path', function()
-      assert.equals(
-        string.format('rift-proj-ty-%d', vim.fn.getpid()),
-        run.name('/Users/me/proj/', 'ty')
-      )
+      assert.is_not_nil(run.name('/Users/me/proj/', 'ty'):match('^rift%-proj%-ty%-%d+%-%x+$'))
     end)
   end)
 end)

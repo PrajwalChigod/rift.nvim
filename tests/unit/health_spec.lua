@@ -336,6 +336,8 @@ describe('rift.health', function()
         table.concat({
           'c0ffee01\t' .. vim.fn.getpid() .. '\trift-proj-ty-' .. vim.fn.getpid(),
           'c0ffee02\t' .. DEAD_PID .. '\trift-proj-ty-' .. DEAD_PID,
+          -- Another host's: whether its Neovim is alive is not ours to say.
+          'c0ffee03\t' .. DEAD_PID .. '-abc123\trift-proj-ty-x\tlsp\tsome-other-host',
         }, '\n'),
         0,
       }

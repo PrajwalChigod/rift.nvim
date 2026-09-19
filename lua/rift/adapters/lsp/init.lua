@@ -370,6 +370,7 @@ function M.config(ctx, adapter, spec)
       env = ctx.resolved.env,
       name = ctx.name,
       server = adapter.name,
+      kind = 'lsp',
       bin_mount = ctx.bin_mount,
       extra_mounts = ctx.extra_mounts,
     }),

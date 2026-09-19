@@ -147,6 +147,7 @@ function M.ensure(ctx)
     -- carry the same label every other container rift starts does.
     project = ctx.root,
     name = run.name(ctx.root, 'build-' .. name),
+    kind = 'build',
     entrypoint = 'go',
     args = { 'install', desc.module .. '@' .. version },
     env = build_env(),

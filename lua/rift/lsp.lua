@@ -478,7 +478,14 @@ function M.attach(cfg, app, root, server_name)
 
   local mounts, state = M.mounts(resolved, adapter)
 
-  local name = run.name(root, server_name)
+  -- A server attached again while its client is up -- connect restoring
+  -- rift's config after a later `vim.lsp.config` write took it -- keeps its
+  -- container's name, so the `cmd` comes out the same and
+  -- `refresh_open_buffers` leaves the client alone. Any other attach is a
+  -- new container, under a name no container on its way out still holds.
+  local previous = M.attached[server_name]
+  local name = (previous and M.is_running(server_name)) and previous.container
+    or run.name(root, server_name)
   local conf = adapter.inject({
     cfg = cfg,
     app = app,

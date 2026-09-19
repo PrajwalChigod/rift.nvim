@@ -248,7 +248,7 @@ function M.check()
 
   local strays = 0
   for _, c in ipairs(session.containers(cfg, root)) do
-    if not c.alive then
+    if not c.alive and not c.foreign then
       strays = strays + 1
     end
   end

@@ -50,19 +50,85 @@ function M.sanitise(s)
   return (s:gsub('[^%w_.%-]', '-'))
 end
 
---- Container name for `server` in `project`: `rift-<project>-<server>-<pid>`,
---- restricted to `[a-zA-Z0-9_.-]` and starting alphanumerically, as docker
---- requires.
+--- What each container rift starts is for, as its `rift.kind` label says.
+local KINDS = { 'lsp', 'dap', 'test', 'probe', 'build' }
+
+--- Six random hex chars from the OS. Not `math.random`: Neovim never seeds
+--- it, so every Neovim would draw the same sequence.
+---@return string
+local function nonce()
+  local bytes = assert(vim.uv.random(3))
+  return (bytes:gsub('.', function(c)
+    return string.format('%02x', c:byte())
+  end))
+end
+
+--- One id per Neovim, drawn once. The pid alone is not enough to tell a
+--- container's Neovim is still this one: after a reboot, or in another pid
+--- namespace, the same pid comes round again.
+local session_nonce = nonce()
+
+--- The `rift.session` label of every container this Neovim starts:
+--- `<pid>-<nonce>`. The reaper reads the pid back from the front.
+---@return string
+function M.session_label()
+  return string.format('%d-%s', vim.fn.getpid(), session_nonce)
+end
+
+--- Container name for `server` in `project`:
+--- `rift-<project>-<server>-<pid>-<nonce>`, restricted to `[a-zA-Z0-9_.-]`
+--- and starting alphanumerically, as docker requires.
+---
+--- Never the same twice. A client that is stopped does not wait for its
+--- container, so a replacement of the same name could find the old one still
+--- there and fail to start; and a health check's probes run while a
+--- background connect's do. Only the prefix up to the server is a promise
+--- (see `rift-containers` in the help): whoever needs a name later reads it
+--- from where it was recorded, never rebuilds it.
 ---@param project string host path of the project
 ---@param server string
 ---@return string
 function M.name(project, server)
   local base = vim.fs.basename(vim.fs.normalize(project))
-  local name = string.format('rift-%s-%s-%d', M.sanitise(base), M.sanitise(server), vim.fn.getpid())
+  local name = string.format(
+    'rift-%s-%s-%d-%s',
+    M.sanitise(base),
+    M.sanitise(server),
+    vim.fn.getpid(),
+    nonce()
+  )
   if not name:match('^%w') then
     name = 'r' .. name
   end
   return name
+end
+
+--- The labels every container rift starts carries, so it can be found again
+--- without its name: which project, which Neovim on which host, and what it
+--- is for. `rift-containers` in the help is the contract.
+---@param project string host path of the project
+---@param kind string one of `KINDS`
+---@return string[] argv fragment
+local function labels(project, kind)
+  if not vim.tbl_contains(KINDS, kind) then
+    error(
+      string.format(
+        'rift.run: spec.kind must be one of %s, got %s',
+        table.concat(KINDS, ', '),
+        vim.inspect(kind)
+      )
+    )
+  end
+  return {
+    '--label',
+    'rift.project=' .. project,
+    '--label',
+    'rift.session=' .. M.session_label(),
+    '--label',
+    'rift.host=' .. (vim.uv.os_gethostname() or 'unknown'),
+    '--label',
+    'rift.kind=' .. kind,
+  }
 end
 
 --- Split one `KEY=value` env line. A bare `KEY` (docker allows it, meaning
@@ -238,7 +304,8 @@ end
 --- dies mid-build.
 ---@param cfg table from `config.load`
 ---@param spec table
----  `image`, `entrypoint`, `project` and `name` are required; `platform`,
+---  `image`, `entrypoint`, `project`, `name` and `kind` (`build`) are
+---  required; `platform`,
 ---  `args` (string[]), `env` (table<string, string>) and `mounts`
 ---  (`{ source, destination, readonly? }[]`) are optional.
 ---@return string[] argv
@@ -257,11 +324,8 @@ function M.builder_argv(cfg, spec)
     '--init',
     '--name',
     spec.name,
-    '--label',
-    'rift.project=' .. spec.project,
-    '--label',
-    'rift.session=' .. vim.fn.getpid(),
   })
+  vim.list_extend(argv, labels(spec.project, spec.kind))
 
   if spec.platform and spec.platform ~= '' then
     vim.list_extend(argv, { '--platform', spec.platform })
@@ -320,8 +384,9 @@ end
 ---@param cfg table from `config.load`
 ---@param spec table
 ---  `app` (from `container.inspect`), `project` (host path), `entrypoint`,
----  `name`, `bin_mount` and `server` (the short name whose env file this
----  is: the adapter name for LSP) are required; `args` (string[]), `env`
+---  `name`, `bin_mount`, `server` (the short name whose env file this
+---  is: the adapter name for LSP) and `kind` (`lsp`, `dap`, `test` or
+---  `probe`) are required; `args` (string[]), `env`
 ---  (table<string, string>), `extra_mounts`
 ---  (`{ volume | source, dst, readonly? }[]`) and
 ---  `share_pid` (boolean, Phase 2) are optional.
@@ -330,6 +395,8 @@ function M.argv(cfg, spec)
   validate(spec)
   local app = spec.app
   local project = spec.project
+  -- Before the env file is written: a spec that is refused leaves nothing.
+  local label_args = labels(project, spec.kind)
   local envfile = M.envfile(cfg, app, spec.env, { project = project, server = spec.server })
 
   local argv = {
@@ -343,10 +410,9 @@ function M.argv(cfg, spec)
     '--init',
     '--name',
     spec.name,
-    '--label',
-    'rift.project=' .. project,
-    '--label',
-    'rift.session=' .. vim.fn.getpid(),
+  })
+  vim.list_extend(argv, label_args)
+  vim.list_extend(argv, {
     '--entrypoint',
     spec.entrypoint,
     '--volumes-from',
@@ -444,6 +510,7 @@ function M.probe(cfg, app, root, entrypoint, args, opts)
     name = opts.name or M.name(root, 'probe-' .. vim.fs.basename(entrypoint)),
     -- A file of its own, so a probe never rewrites a server's.
     server = 'probe',
+    kind = 'probe',
     -- A probe reads nothing from `/opt/rift`, but `argv` always mounts it.
     bin_mount = opts.bin_mount or M.bin_mount(app),
     -- A probe that asks about the project's dependencies has to see them

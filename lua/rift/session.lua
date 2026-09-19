@@ -511,43 +511,84 @@ end
 ---@field id string
 ---@field name string
 ---@field session string the `rift.session` label, verbatim
----@field pid integer? the label as a number, when it is one
+---@field pid integer? the pid at the front of that label, when there is one
+---@field kind string the `rift.kind` label; `''` from an older rift
+---@field host string the `rift.host` label; `''` from an older rift
+---@field foreign boolean started from another host: nothing here can tell
+---  whether its Neovim is alive, so it is never touched
 ---@field alive boolean whether that Neovim is still running
 ---@field mine boolean whether that Neovim is this one
 
 --- Every tooling container running for this project, whoever started it,
 --- with the Neovim session each belongs to. Found by label, so nothing else
---- on the daemon is ever considered.
+--- on the daemon is ever considered. `opts.kind` narrows it to one
+--- `rift.kind`.
 ---
 --- `reap` removes the ones whose Neovim is gone; `:checkhealth rift` counts
---- them without touching anything. Both need the same three facts, and the
---- pid liveness rule (see `pid_alive`) is subtle enough to have one home.
+--- them without touching anything. Both need the same facts, and the
+--- liveness rule (see `pid_alive`) is subtle enough to have one home.
 ---@param cfg table
 ---@param root string
+---@param opts { kind: string? }?
 ---@return rift.session.Container[]
-function M.containers(cfg, root)
+function M.containers(cfg, root, opts)
+  local filters = { 'label=rift.project=' .. root }
+  if opts and opts.kind then
+    filters[#filters + 1] = 'label=rift.kind=' .. opts.kind
+  end
   local rows = docker.ps(cfg, {
-    filters = { 'label=rift.project=' .. root },
-    fields = { '.ID', '.Label "rift.session"', '.Names' },
+    filters = filters,
+    -- Kind and host last: a row from an older rift, without them, still
+    -- reads the first three the same way.
+    fields = {
+      '.ID',
+      '.Label "rift.session"',
+      '.Names',
+      '.Label "rift.kind"',
+      '.Label "rift.host"',
+    },
   })
 
-  local mine = vim.fn.getpid()
+  local session_label = run.session_label()
+  local this_host = vim.uv.os_gethostname()
   local out = {}
 
   for _, row in ipairs(rows) do
-    local id, label, name = row[1], row[2], row[3]
-    local pid = tonumber(label)
+    local id, label, name, kind, host = row[1], row[2], row[3], row[4], row[5]
+    -- `<pid>-<nonce>`, or a bare pid from an older rift.
+    local pid = tonumber(label:match('^(%d+)%-%x+$') or label:match('^(%d+)$'))
+    local mine = label == session_label
+    -- No host label: an older rift, which only ever ran on this host.
+    local foreign = host ~= '' and host ~= this_host
+
+    local alive
+    if mine then
+      alive = true
+    elseif foreign then
+      -- Its pid means nothing here. `foreign` is what keeps it from `reap`.
+      alive = false
+    elseif pid == vim.fn.getpid() and label ~= tostring(pid) then
+      -- This pid under another session's nonce: the pid came round again
+      -- (a reboot, another pid namespace), and the Neovim that labelled the
+      -- container is not this one.
+      alive = false
+    else
+      -- An unlabelled or unparseable session is treated as dead: rift wrote
+      -- the label, so a container carrying the project label without one is
+      -- not something a live session is using.
+      alive = pid ~= nil and pid_alive(pid)
+    end
 
     out[#out + 1] = {
       id = id,
       name = name,
       session = label,
       pid = pid,
-      mine = pid == mine,
-      -- An unlabelled or unparseable session is treated as dead: rift wrote
-      -- the label, so a container carrying the project label without one is
-      -- not something a live session is using.
-      alive = pid ~= nil and pid_alive(pid),
+      kind = kind,
+      host = host,
+      foreign = foreign,
+      mine = mine,
+      alive = alive,
     }
   end
 
@@ -557,7 +598,8 @@ end
 --- Remove tooling containers left behind by a Neovim that died without
 --- closing its pipes. Targeted by label, so nothing else on the daemon is
 --- ever touched -- and never a container whose session pid is still alive:
---- that is another Neovim working on the same project.
+--- that is another Neovim working on the same project. Nor one started from
+--- another host sharing the daemon, whose pids this host cannot check.
 ---@param cfg table
 ---@param root string
 ---@return integer removed
@@ -565,7 +607,11 @@ function M.reap(cfg, root)
   local removed = 0
 
   for _, c in ipairs(M.containers(cfg, root)) do
-    if c.alive then
+    if c.foreign then
+      log.debug(
+        string.format('rift: leaving %s alone; it was started from host %s', c.name, c.host)
+      )
+    elseif c.alive then
       if not c.mine then
         log.debug(
           string.format('rift: leaving %s alone; session %s is still running', c.name, c.session)
