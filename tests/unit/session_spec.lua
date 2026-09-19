@@ -360,6 +360,13 @@ describe('rift.session', function()
 
       assert.is_true(session.connect(root))
       assert.same({}, attached)
+      -- Silence here looks like rift is broken; the fix is one key away.
+      assert.equals(1, #notified('rift: no language detected in ' .. root))
+      assert.equals(1, #notified('`languages.enabled`'))
+
+      -- Once per session: `connect` runs on every reconnect.
+      assert.is_true(session.connect(root))
+      assert.equals(1, #notified('no language detected'))
     end)
 
     it('stops a server that dropped out of the desired set', function()
@@ -767,6 +774,64 @@ describe('rift.session', function()
       vim.fn.writefile({ 'requests' }, root .. '/requirements.txt')
 
       assert.same({ 'python' }, session.languages(bound_config(), root))
+    end)
+
+    it('finds a marker file one directory below the root', function()
+      -- A monorepo: `.git` at the top makes that the root, and the Python
+      -- project lives in `backend/`.
+      vim.fn.mkdir(root .. '/backend', 'p')
+      vim.fn.writefile({ '[project]' }, root .. '/backend/pyproject.toml')
+
+      assert.same({ 'python' }, session.languages(bound_config(), root))
+    end)
+
+    it('does not look inside dependency, build and hidden directories', function()
+      vim.fn.mkdir(root .. '/node_modules/x', 'p')
+      vim.fn.writefile({ '{}' }, root .. '/node_modules/x/package.json')
+      vim.fn.mkdir(root .. '/node_modules', 'p')
+      vim.fn.writefile({ '{}' }, root .. '/node_modules/package.json')
+      vim.fn.mkdir(root .. '/target', 'p')
+      vim.fn.writefile({ '[package]' }, root .. '/target/Cargo.toml')
+      vim.fn.mkdir(root .. '/vendor', 'p')
+      vim.fn.writefile({ 'module x' }, root .. '/vendor/go.mod')
+      vim.fn.mkdir(root .. '/.venv', 'p')
+      vim.fn.writefile({ '[project]' }, root .. '/.venv/pyproject.toml')
+
+      assert.same({}, session.languages(bound_config(), root))
+    end)
+
+    it('does not look two directories down', function()
+      vim.fn.mkdir(root .. '/services/api', 'p')
+      vim.fn.writefile({ 'module x' }, root .. '/services/api/go.mod')
+
+      assert.same({}, session.languages(bound_config(), root))
+    end)
+
+    it('takes meson.build and a compilation database under build/ as C', function()
+      vim.fn.writefile({ "project('x', 'c')" }, root .. '/meson.build')
+      assert.same({ 'c' }, session.languages(bound_config(), root))
+
+      vim.fn.delete(root .. '/meson.build')
+      vim.fn.mkdir(root .. '/build', 'p')
+      vim.fn.writefile({ '[]' }, root .. '/build/compile_commands.json')
+      assert.same({ 'c' }, session.languages(bound_config(), root))
+    end)
+
+    it('takes a Makefile as C only beside C or C++ sources', function()
+      -- Plenty of Python and JavaScript projects keep a Makefile of tasks.
+      vim.fn.writefile({ 'test:', '\tpytest' }, root .. '/Makefile')
+      assert.same({}, session.languages(bound_config(), root))
+
+      vim.fn.writefile({ 'int main(void) { return 0; }' }, root .. '/main.c')
+      assert.same({ 'c' }, session.languages(bound_config(), root))
+    end)
+
+    it('takes a Makefile one level down as C beside its own sources', function()
+      vim.fn.mkdir(root .. '/native', 'p')
+      vim.fn.writefile({ 'all:' }, root .. '/native/Makefile')
+      vim.fn.writefile({ 'int f();' }, root .. '/native/f.hpp')
+
+      assert.same({ 'c' }, session.languages(bound_config(), root))
     end)
   end)
 

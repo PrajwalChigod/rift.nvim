@@ -323,10 +323,13 @@ docker.args~
 languages.enabled~
         Languages to attach servers for, e.g. `["python", "go"]`. When
         absent or empty, rift infers them from marker files in the project
-        root: `pyproject.toml`, `setup.py` or `requirements.txt` for
-        Python, `go.mod` for Go, `package.json` for JavaScript,
-        `Cargo.toml` for Rust, `CMakeLists.txt` or `compile_commands.json`
-        for C.
+        root or one directory below it: `pyproject.toml`, `setup.py` or
+        `requirements.txt` for Python, `go.mod` for Go, `package.json` for
+        JavaScript, `Cargo.toml` for Rust, `CMakeLists.txt`, `meson.build`
+        or `compile_commands.json` for C, and a `Makefile` beside C or C++
+        sources. `node_modules`, `target`, `vendor` and hidden directories
+        are not looked in. When nothing is found, |:RiftConnect| says so
+        once and attaches no server.
 
 languages.c.build_dir~
 languages.cpp.build_dir~

@@ -27,13 +27,26 @@ local M = {}
 --- does not list any. Order is fixed so a polyglot project attaches its
 --- servers in the same order every time. A language rift has no adapter for
 --- yet resolves to an empty server list and costs nothing.
+---
+--- `weak` markers count only beside a source file of the language: plenty
+--- of Python and JavaScript projects keep a `Makefile` of tasks.
 local MARKERS = {
   { language = 'python', files = { 'pyproject.toml', 'setup.py', 'requirements.txt' } },
   { language = 'go', files = { 'go.mod' } },
   { language = 'javascript', files = { 'package.json' } },
   { language = 'rust', files = { 'Cargo.toml' } },
-  { language = 'c', files = { 'CMakeLists.txt', 'compile_commands.json' } },
+  {
+    language = 'c',
+    files = { 'CMakeLists.txt', 'meson.build', 'compile_commands.json' },
+    weak = { 'Makefile' },
+    sources = { 'c', 'h', 'cc', 'cpp', 'cxx', 'hh', 'hpp', 'hxx' },
+  },
 }
+
+--- Directories below the root that hold someone else's project, not this
+--- one's: a `package.json` under `node_modules/` says nothing about the
+--- project. Hidden directories (`.git`, `.venv`) are skipped as well.
+local MARKER_SKIP = { node_modules = true, target = true, vendor = true }
 
 --- A server exiting non-zero usually means its app container went away, so
 --- one reconnect is worth trying. A server that is simply broken would
@@ -247,8 +260,54 @@ local function stop_clients()
   return names
 end
 
+--- The directories marker files are looked for in: the root, and each
+--- directory directly below it. The root is the nearest `.rift.json`, `.git`
+--- or compose file, which in a monorepo sits above `backend/pyproject.toml`.
+---@param root string
+---@return string[]
+local function marker_dirs(root)
+  local dirs = { root }
+  for name, kind in vim.fs.dir(root) do
+    if kind == 'directory' and not MARKER_SKIP[name] and not name:match('^%.') then
+      dirs[#dirs + 1] = root .. '/' .. name
+    end
+  end
+  return dirs
+end
+
+--- Whether `dir` holds a file with one of `extensions`.
+---@param dir string
+---@param extensions string[]
+---@return boolean
+local function has_source(dir, extensions)
+  for name, kind in vim.fs.dir(dir) do
+    if kind == 'file' and vim.tbl_contains(extensions, name:match('%.(%w+)$')) then
+      return true
+    end
+  end
+  return false
+end
+
+---@param marker table an entry of `MARKERS`
+---@param dir string
+---@return boolean
+local function marker_in(marker, dir)
+  for _, file in ipairs(marker.files) do
+    if vim.fn.filereadable(dir .. '/' .. file) == 1 then
+      return true
+    end
+  end
+  for _, file in ipairs(marker.weak or {}) do
+    if vim.fn.filereadable(dir .. '/' .. file) == 1 and has_source(dir, marker.sources) then
+      return true
+    end
+  end
+  return false
+end
+
 --- Languages to attach servers for: `languages.enabled` from `.rift.json`
---- if set, else inferred from marker files in the project root.
+--- if set, else inferred from marker files in the project root or one
+--- directory below it.
 ---@param cfg table
 ---@param root string
 ---@return string[]
@@ -258,10 +317,11 @@ function M.languages(cfg, root)
     return vim.deepcopy(enabled)
   end
 
+  local dirs = marker_dirs(root)
   local found = {}
   for _, marker in ipairs(MARKERS) do
-    for _, file in ipairs(marker.files) do
-      if vim.fn.filereadable(root .. '/' .. file) == 1 then
+    for _, dir in ipairs(dirs) do
+      if marker_in(marker, dir) then
         found[#found + 1] = marker.language
         break
       end
@@ -299,7 +359,28 @@ end
 --- Languages whose selection has been reported this session, so a decision
 --- is explained once rather than on every `:RiftConnect`. Cleared by
 --- `disconnect`, which is the user asking for the whole thing again.
+--- `NO_LANGUAGE` records the warning that none was detected.
 local reported = {}
+
+--- The `reported` key for "no language detected": not a language name.
+local NO_LANGUAGE = false
+
+--- Say that nothing will attach because no language was detected.
+---
+--- Without it a project whose markers rift does not find connects without a
+--- word and attaches nothing, which looks like rift is broken; only
+--- `:checkhealth rift.lsp` said so before.
+---@param root string
+local function report_no_language(root)
+  if reported[NO_LANGUAGE] then
+    return
+  end
+  reported[NO_LANGUAGE] = true
+
+  log.warn(
+    string.format('rift: no language detected in %s; set `languages.enabled` in .rift.json', root)
+  )
+end
 
 --- Say what the one-primary rule dropped, and why it is missing.
 ---
@@ -382,7 +463,12 @@ end
 function M.desired_servers(cfg, app, root, opts)
   local names, set = {}, {}
 
-  for _, lang in ipairs(M.languages(cfg, root)) do
+  local langs = M.languages(cfg, root)
+  if #langs == 0 and opts and opts.report then
+    report_no_language(root)
+  end
+
+  for _, lang in ipairs(langs) do
     local decision = adapters.select(cfg, lang, { app = app, root = root })
     if opts and opts.report then
       report_selection(lang, decision)
