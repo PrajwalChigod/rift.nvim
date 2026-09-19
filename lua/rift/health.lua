@@ -18,7 +18,7 @@ local health = vim.health
 local M = {}
 
 --- What to run docker as when `.rift.json` cannot be read. Not a guess: a
---- file that does not parse cannot be trusted for `docker.bin` either, and
+--- file rift refuses cannot be trusted for `docker.bin` either, and
 --- the default is what an unbound project would use anyway.
 local FALLBACK_CFG = { docker = { bin = 'docker', args = {} } }
 
@@ -82,26 +82,24 @@ function M.covering(dirs, root)
   return nil
 end
 
---- Read `.rift.json` without going through `config.load`, which reports a
---- parse failure by notifying. In a health report the failure is a line in
---- the report.
+--- Read `.rift.json` for the report. A file `config.load` refuses -- one
+--- that does not parse, is from a newer schema or fails validation -- is a
+--- line in the report, not a reason to stop: the docker checks run with the
+--- fallback.
 ---@param root string
 ---@return table cfg always usable
 ---@return string status `absent` | `ok` | `invalid`
 ---@return string? err
 local function read_config(root)
-  local file = config.path(root)
-  if vim.fn.filereadable(file) == 0 then
+  if vim.fn.filereadable(config.path(root)) == 0 then
     return config.load(root), 'absent'
   end
 
-  local content = table.concat(vim.fn.readfile(file), '\n')
-  local ok, err = pcall(vim.json.decode, content)
-  if not ok then
-    return vim.deepcopy(FALLBACK_CFG), 'invalid', tostring(err)
+  local cfg, err = config.load(root)
+  if not cfg then
+    return vim.deepcopy(FALLBACK_CFG), 'invalid', err
   end
-
-  return config.load(root), 'ok'
+  return cfg, 'ok'
 end
 
 --- The synchronized file share covering `root`.
@@ -146,7 +144,7 @@ function M.check()
   end
 
   local root = config.root()
-  local cfg, status, parse_err = read_config(root)
+  local cfg, status, read_err = read_config(root)
 
   local version, code, stderr = docker.run(
     cfg,
@@ -183,10 +181,7 @@ function M.check()
   end
 
   if status == 'invalid' then
-    health.error(
-      string.format('%s is not valid JSON: %s', config.path(root), parse_err),
-      { 'fix it by hand, or delete it and run :RiftInit' }
-    )
+    health.error(read_err, { 'fix it by hand, or delete it and run :RiftInit' })
     return
   end
 

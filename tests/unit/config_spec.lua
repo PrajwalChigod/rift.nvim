@@ -172,6 +172,215 @@ describe('rift.config', function()
     end)
   end)
 
+  describe('defaults stay out of the file', function()
+    local function raw()
+      return vim.json.decode(table.concat(vim.fn.readfile(config.path(dir)), '\n'))
+    end
+
+    it('update() writes no docker or run block the file did not have', function()
+      assert.is_true(config.save(dir, { version = 1, container = { name = 'x' } }))
+
+      config.update(dir, function(tbl)
+        tbl.container.id = 'abc123'
+      end)
+
+      local written = raw()
+      assert.equals('abc123', written.container.id)
+      assert.is_nil(written.docker)
+      assert.is_nil(written.run)
+      -- `load` still fills them in for everything that uses the config.
+      assert.equals('docker', config.load(dir).docker.bin)
+      assert.same({}, config.load(dir).run.extra_args)
+    end)
+
+    it('keeps a docker.bin the user chose', function()
+      assert.is_true(config.save(dir, { version = 1, docker = { bin = 'podman' } }))
+
+      config.update(dir, function(tbl)
+        tbl.container = { name = 'x' }
+      end)
+
+      assert.same({ bin = 'podman' }, raw().docker)
+      assert.equals('podman', config.load(dir).docker.bin)
+      assert.same({}, config.load(dir).docker.args)
+    end)
+
+    it('read() returns the file as written', function()
+      assert.is_true(config.save(dir, { version = 1, container = { name = 'x' } }))
+      assert.same({ version = 1, container = { name = 'x' } }, config.read(dir))
+    end)
+  end)
+
+  describe('validation', function()
+    local original_error, original_warn, errors, warnings
+
+    before_each(function()
+      errors, warnings = {}, {}
+      local log = require('rift.log')
+      original_error, original_warn = log.error, log.warn
+      log.error = function(msg)
+        errors[#errors + 1] = msg
+      end
+      log.warn = function(msg)
+        warnings[#warnings + 1] = msg
+      end
+    end)
+
+    after_each(function()
+      local log = require('rift.log')
+      log.error, log.warn = original_error, original_warn
+    end)
+
+    local function write(tbl)
+      vim.fn.writefile({ vim.json.encode(tbl) }, config.path(dir))
+    end
+
+    --- `load` refuses the file, returns the message and logs it once.
+    local function refused(tbl, message)
+      write(tbl)
+      local loaded, err = config.load(dir)
+      assert.is_nil(loaded)
+      assert.is_truthy(err and err:find(message, 1, true), err)
+      assert.equals(1, #errors)
+      assert.is_truthy(errors[1]:find(message, 1, true), errors[1])
+    end
+
+    local cases = {
+      { { docker = 'docker' }, 'docker: expected an object' },
+      { { docker = { bin = '' } }, 'docker.bin: expected a non-empty string' },
+      { { docker = { bin = 3 } }, 'docker.bin: expected a non-empty string' },
+      { { docker = { args = '-H x' } }, 'docker.args: expected a list of strings' },
+      { { docker = { args = { '-H', 1 } } }, 'docker.args: expected a list of strings' },
+      { { run = { extra_args = '--gpus all' } }, 'run.extra_args: expected a list of strings' },
+      { { run = 'x' }, 'run: expected an object' },
+      { { languages = { enabled = 'python' } }, 'languages.enabled: expected a list of strings' },
+      {
+        { languages = { enabled = { 'typescript' } } },
+        "languages.enabled: unknown language 'typescript'",
+      },
+      { { languages = { c = { build_dir = 1 } } }, 'languages.c.build_dir: expected a string' },
+      {
+        { languages = { cpp = { build_dir = {} } } },
+        'languages.cpp.build_dir: expected a string',
+      },
+      {
+        { languages = { python = { interpreter = false } } },
+        'languages.python.interpreter: expected a string',
+      },
+      { { languages = { python = 'ty' } }, 'languages.python: expected an object' },
+      {
+        { adapters = { lsp = { servers = { python = 'pylsp' } } } },
+        "adapters.lsp.servers.python: unknown server 'pylsp'",
+      },
+      {
+        { adapters = { lsp = { servers = { python = { 'ty', 'pylsp' } } } } },
+        "adapters.lsp.servers.python: unknown server 'pylsp'",
+      },
+      {
+        { adapters = { lsp = { servers = { python = { 'ty', 3 } } } } },
+        'adapters.lsp.servers.python: expected a server name or a list of them',
+      },
+      {
+        { adapters = { lsp = { servers = { typescript = 'vtsls' } } } },
+        "adapters.lsp.servers.typescript: unknown language 'typescript'",
+      },
+      {
+        { adapters = { lsp = { overrides = { ty = 'x' } } } },
+        'adapters.lsp.overrides.ty: expected an object',
+      },
+      {
+        { adapters = { lsp = { overrides = { ty = { version = 79 } } } } },
+        'adapters.lsp.overrides.ty.version: expected a string',
+      },
+      {
+        { adapters = { lsp = { overrides = { ty = { settings = 'x' } } } } },
+        'adapters.lsp.overrides.ty.settings: expected an object',
+      },
+      { { container = 'app' }, 'container: expected an object' },
+      { { container = { name = 3 } }, 'container.name: expected a string' },
+      {
+        { container = { compose_service = 'app', compose_project = 1 } },
+        'container.compose_project: expected a string',
+      },
+      { { container = { id = 'x', image = 2 } }, 'container.image: expected a string' },
+      {
+        { container = { image = 'sha256:x' } },
+        'container: expected at least one of compose_service, name, id',
+      },
+    }
+    for _, case in ipairs(cases) do
+      it('refuses ' .. vim.json.encode(case[1]), function()
+        refused(case[1], case[2])
+      end)
+    end
+
+    it('passes a file that uses every key', function()
+      write({
+        version = 1,
+        container = {
+          compose_service = 'app',
+          compose_project = 'myapp',
+          name = 'myapp-app-1',
+          id = 'abc',
+          image = 'sha256:x',
+        },
+        docker = { bin = 'docker', args = { '--context', 'x' } },
+        run = { extra_args = { '--gpus', 'all' } },
+        languages = {
+          enabled = { 'python', 'cpp' },
+          python = { interpreter = 'auto' },
+          c = { build_dir = 'build' },
+          cpp = { build_dir = 'build' },
+        },
+        adapters = {
+          lsp = {
+            servers = { python = { 'ty', 'ruff' }, go = 'gopls' },
+            overrides = { ty = { version = '0.0.79', settings = { a = 1 } } },
+          },
+        },
+      })
+
+      assert.is_not_nil(config.load(dir))
+      assert.same({}, errors)
+      assert.same({}, warnings)
+    end)
+
+    it('warns about an unknown key once across loads, and still loads', function()
+      write({ container = { name = 'x' }, adapter = { lsp = {} } })
+
+      assert.is_not_nil(config.load(dir))
+      assert.is_not_nil(config.load(dir))
+
+      assert.same({}, errors)
+      assert.equals(1, #warnings)
+      assert.is_truthy(warnings[1]:find('unknown key `adapter`', 1, true))
+    end)
+
+    it('names the path of a nested unknown key', function()
+      write({
+        container = { name = 'x', service = 'app' },
+        languages = { go = { build_dir = 'b' } },
+      })
+
+      assert.is_not_nil(config.load(dir))
+
+      local all = table.concat(warnings, '\n')
+      assert.is_truthy(all:find('unknown key `container.service`', 1, true), all)
+      assert.is_truthy(all:find('unknown key `languages.go.build_dir`', 1, true), all)
+    end)
+
+    it('update() on an invalid file writes nothing', function()
+      write({ run = { extra_args = '--gpus all' } })
+      local before = vim.fn.readfile(config.path(dir))
+
+      assert.is_nil(config.update(dir, function(tbl)
+        tbl.container = { name = 'x' }
+      end))
+
+      assert.same(before, vim.fn.readfile(config.path(dir)))
+    end)
+  end)
+
   describe('root()', function()
     --- `config.root()` from a buffer on `rel` under `dir`.
     local function root_from(rel)

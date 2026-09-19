@@ -623,6 +623,40 @@ describe('rift.session', function()
       assert.equals(1, #notified('rift: container gone'))
     end)
 
+    it('records a new container id without writing rift defaults', function()
+      write_config({ version = 1, container = { name = 'myapp-app-1', id = 'old' } })
+
+      assert.is_true(session.connect(root))
+
+      local raw = vim.json.decode(table.concat(vim.fn.readfile(config.path(root)), '\n'))
+      assert.equals('aaa111aaa111', raw.container.id)
+      assert.is_nil(raw.docker)
+      assert.is_nil(raw.run)
+    end)
+
+    it('stops on an invalid .rift.json before any docker call', function()
+      write_config(bound_config({ run = { extra_args = '--gpus all' } }))
+      local resolves, systems = 0, 0
+      container.resolve = function()
+        resolves = resolves + 1
+        return resolved_app, nil
+      end
+      local original_system = vim.system
+      vim.system = function(...)
+        systems = systems + 1
+        return original_system(...)
+      end
+
+      local ok = session.connect(root)
+      vim.system = original_system
+
+      assert.is_false(ok)
+      assert.equals(0, resolves)
+      assert.equals(0, systems)
+      assert.same({}, docker_calls)
+      assert.equals(1, #notified('run.extra_args: expected a list of strings'))
+    end)
+
     it('does not rewrite .rift.json when nothing moved', function()
       write_config(bound_config({ languages = { enabled = {} } }))
       assert.is_true(session.connect(root))

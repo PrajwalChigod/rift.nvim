@@ -242,6 +242,43 @@ describe('rift.health', function()
       assert.equals(1, #lines('error'))
     end)
 
+    --- `health.check()` with `.rift.json` holding `json`, notifications
+    --- swallowed: the refused file is also logged, which is not under test.
+    local function check_with(json)
+      vim.fn.writefile({ json }, config.path(root))
+      container.resolve = function()
+        error('resolve must not run for a file rift refuses')
+      end
+      local original = vim.notify
+      vim.notify = function() end
+      local ok, err = pcall(health.check)
+      vim.notify = original
+      assert.is_true(ok, err)
+    end
+
+    it('reports a .rift.json from a newer schema instead of crashing', function()
+      check_with('{"version": 2, "container": {"name": "x"}}')
+
+      assert.equals(1, #lines('error'))
+      assert.equals(1, #matching('schema version 2'))
+      -- The docker checks still ran, with the fallback binary.
+      assert.equals(1, #matching('docker daemon reachable'))
+    end)
+
+    it('reports a .rift.json that is a list instead of crashing', function()
+      check_with('[]')
+
+      assert.equals(1, #lines('error'))
+      assert.equals(1, #matching('is not a JSON object'))
+    end)
+
+    it('reports the key a wrong-type .rift.json gets wrong', function()
+      check_with('{"container": {"name": "x"}, "run": {"extra_args": "--gpus all"}}')
+
+      assert.equals(1, #lines('error'))
+      assert.equals(1, #matching('run%.extra_args: expected a list of strings'))
+    end)
+
     it('warns when the daemon reports no init binary', function()
       docker_responses.info = { '', 0 }
 

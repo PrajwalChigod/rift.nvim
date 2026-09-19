@@ -231,7 +231,15 @@ Written by |:RiftInit| and rarely edited by hand. It is not meant to be
 committed: it names one developer's container on one machine. rift offers
 to add it to `.git/info/exclude` -- not `.gitignore`, which is itself a
 tracked, shared file. Edits are preserved: |:RiftInit| reads the file,
-changes the `container` block and writes it back.
+changes the `container` block and writes it back. rift never writes its
+own defaults into it: a key is in the file only because you, or the
+binding, put it there.
+
+rift checks the file every time it reads it. A value of the wrong type,
+or a language or server rift does not know, stops |:RiftConnect| with a
+message naming the key (`run.extra_args: expected a list of strings`);
+`:checkhealth rift` reports the same line. An unknown key is ignored,
+with a warning naming it once per session.
 
 >json
     {

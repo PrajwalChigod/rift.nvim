@@ -141,42 +141,263 @@ function M.path(root)
   return root .. '/' .. FILENAME
 end
 
---- Load and decode `root`'s `.rift.json`, defaults applied.
---- Returns `{ version = 1 }` (plus defaults) if the file is absent.
---- Returns `nil` on parse failure, after logging the error — callers must
---- treat `nil` as "do not proceed".
+--- The keys rift defines, level by level, for the unknown-key warning: `true`
+--- is a value, a table is a level of its own. The levels whose keys are
+--- language or server names are walked by `validate` itself.
+local KNOWN = {
+  version = true,
+  container = {
+    compose_service = true,
+    compose_project = true,
+    name = true,
+    id = true,
+    image = true,
+  },
+  docker = { bin = true, args = true },
+  run = { extra_args = true },
+  languages = true,
+  adapters = { lsp = { servers = true, overrides = true } },
+}
+
+--- The keys under `languages.<lang>`, per language. A language not listed
+--- has none.
+local LANGUAGE_KEYS = {
+  c = { build_dir = true },
+  cpp = { build_dir = true },
+  python = { interpreter = true },
+}
+
+--- The keys under `adapters.lsp.overrides.<server>`.
+local OVERRIDE_KEYS = { version = true, settings = true }
+
+--- Warn about every key of `tbl` that `known` does not list, recursing into
+--- the levels `known` defines. Appends to `out`.
+---@param tbl table
+---@param known table<string, true|table>
+---@param prefix string key path of `tbl`, `''` at the top
+---@param out string[]
+local function unknown_keys(tbl, known, prefix, out)
+  for _, key in ipairs(sorted_keys(tbl)) do
+    local path = prefix .. tostring(key)
+    local want = known[key]
+    if want == nil then
+      out[#out + 1] = string.format('unknown key `%s`', path)
+    elseif type(want) == 'table' and type(tbl[key]) == 'table' then
+      unknown_keys(tbl[key], want, path .. '.', out)
+    end
+  end
+end
+
+local function is_object(v)
+  return type(v) == 'table' and (next(v) == nil or not vim.islist(v))
+end
+
+local function list_of_strings(v)
+  return vim.islist(v) and vim.iter(v):all(function(x)
+    return type(x) == 'string'
+  end)
+end
+
+local function optional_string(tbl, key)
+  return tbl[key] == nil or type(tbl[key]) == 'string'
+end
+
+--- Check a decoded, migrated `.rift.json` for values of the wrong type and
+--- names rift does not know. Defaults are never validated: `read` runs this
+--- before they are applied.
+---
+--- A wrong value is an error: rift would fail later and further from the
+--- cause, or attach nothing and not say why. An unknown key is only a
+--- warning: it is ignored, and a file from a newer rift may carry one.
+---@param tbl table
+---@return string? err the first problem, naming its key path
+---@return string[] warnings unknown keys, in key order
+function M.validate(tbl)
+  local warnings = {}
+  local function fail(path, want)
+    return string.format('%s: expected %s', path, want), warnings
+  end
+
+  if tbl.docker ~= nil then
+    local d = tbl.docker
+    if not is_object(d) then
+      return fail('docker', 'an object')
+    end
+    if d.bin ~= nil and (type(d.bin) ~= 'string' or d.bin == '') then
+      return fail('docker.bin', 'a non-empty string')
+    end
+    if d.args ~= nil and not list_of_strings(d.args) then
+      return fail('docker.args', 'a list of strings')
+    end
+  end
+
+  if tbl.run ~= nil then
+    if not is_object(tbl.run) then
+      return fail('run', 'an object')
+    end
+    if tbl.run.extra_args ~= nil and not list_of_strings(tbl.run.extra_args) then
+      return fail('run.extra_args', 'a list of strings')
+    end
+  end
+
+  if tbl.container ~= nil then
+    local c = tbl.container
+    if not is_object(c) then
+      return fail('container', 'an object')
+    end
+    for _, key in ipairs({ 'compose_service', 'compose_project', 'name', 'id', 'image' }) do
+      if not optional_string(c, key) then
+        return fail('container.' .. key, 'a string')
+      end
+    end
+    if not (c.compose_service or c.name or c.id) then
+      return fail('container', 'at least one of compose_service, name, id')
+    end
+  end
+
+  -- Required here, not at the top: `config` is loaded at startup, the
+  -- registries only once a file names a language or a server.
+  local languages = require('rift.languages')
+  local adapters = require('rift.adapters.lsp')
+
+  if tbl.languages ~= nil then
+    local l = tbl.languages
+    if not is_object(l) then
+      return fail('languages', 'an object')
+    end
+    if l.enabled ~= nil then
+      if not list_of_strings(l.enabled) then
+        return fail('languages.enabled', 'a list of strings')
+      end
+      for _, name in ipairs(l.enabled) do
+        if not languages.get(name) then
+          return string.format("languages.enabled: unknown language '%s'", name), warnings
+        end
+      end
+    end
+    for _, name in ipairs(sorted_keys(l)) do
+      local path = 'languages.' .. name
+      if name ~= 'enabled' and not languages.get(name) then
+        warnings[#warnings + 1] = string.format('unknown key `%s`', path)
+      elseif name ~= 'enabled' then
+        if not is_object(l[name]) then
+          return fail(path, 'an object')
+        end
+        -- Every per-language key rift defines is a string.
+        for _, key in ipairs(sorted_keys(LANGUAGE_KEYS[name] or {})) do
+          if not optional_string(l[name], key) then
+            return fail(path .. '.' .. key, 'a string')
+          end
+        end
+        unknown_keys(l[name], LANGUAGE_KEYS[name] or {}, path .. '.', warnings)
+      end
+    end
+  end
+
+  local lsp = vim.tbl_get(tbl, 'adapters', 'lsp')
+  if tbl.adapters ~= nil and not is_object(tbl.adapters) then
+    return fail('adapters', 'an object')
+  end
+  if lsp ~= nil and not is_object(lsp) then
+    return fail('adapters.lsp', 'an object')
+  end
+
+  local servers = lsp and lsp.servers
+  if servers ~= nil then
+    if not is_object(servers) then
+      return fail('adapters.lsp.servers', 'an object')
+    end
+    for _, lang in ipairs(sorted_keys(servers)) do
+      local path = 'adapters.lsp.servers.' .. lang
+      if not languages.get(lang) then
+        return string.format("%s: unknown language '%s'", path, lang), warnings
+      end
+      local names = servers[lang]
+      if type(names) == 'string' then
+        names = { names }
+      end
+      if not list_of_strings(names) then
+        return fail(path, 'a server name or a list of them')
+      end
+      for _, name in ipairs(names) do
+        if not adapters.get(name) then
+          return string.format("%s: unknown server '%s'", path, name), warnings
+        end
+      end
+    end
+  end
+
+  local overrides = lsp and lsp.overrides
+  if overrides ~= nil then
+    if not is_object(overrides) then
+      return fail('adapters.lsp.overrides', 'an object')
+    end
+    for _, name in ipairs(sorted_keys(overrides)) do
+      local path = 'adapters.lsp.overrides.' .. name
+      local o = overrides[name]
+      if not is_object(o) then
+        return fail(path, 'an object')
+      end
+      if not optional_string(o, 'version') then
+        return fail(path .. '.version', 'a string')
+      end
+      if o.settings ~= nil and not is_object(o.settings) then
+        return fail(path .. '.settings', 'an object')
+      end
+      unknown_keys(o, OVERRIDE_KEYS, path .. '.', warnings)
+    end
+  end
+
+  unknown_keys(tbl, KNOWN, '', warnings)
+  return nil, warnings
+end
+
+--- Warnings already shown, keyed `<file>\0<warning>`: `read` runs on every
+--- connect, and one per session is enough.
+local warned = {}
+
+--- Read `root`'s `.rift.json` as written: decoded, migrated in memory,
+--- validated, `version` stamped. No defaults, so what `update` writes back
+--- is only what the file held.
+---
+--- Returns `{ version = 1 }` if the file is absent. Returns `nil, err` when
+--- the file does not parse, is from a newer schema or fails validation,
+--- after logging `err` -- callers must treat `nil` as "do not proceed".
 ---@param root string
----@return table?
-function M.load(root)
+---@return table? tbl
+---@return string? err one line, naming the file
+function M.read(root)
   local file = M.path(root)
   if vim.fn.filereadable(file) == 0 then
-    return with_defaults({ version = 1 })
+    return { version = M.SCHEMA_VERSION }
+  end
+
+  local function refuse(err)
+    log.error('rift: ' .. err)
+    return nil, err
   end
 
   local content = table.concat(vim.fn.readfile(file), '\n')
   local ok, decoded = pcall(vim.json.decode, content)
   if not ok then
-    log.error(string.format('rift: failed to parse %s: %s', file, decoded))
-    return nil
+    return refuse(string.format('%s is not valid JSON: %s', file, decoded))
   end
   if type(decoded) ~= 'table' or vim.islist(decoded) then
-    log.error(string.format('rift: %s is not a JSON object', file))
-    return nil
+    return refuse(string.format('%s is not a JSON object', file))
   end
 
   -- A newer schema is refused, not guessed at: a key this build does not
   -- know how to read could mean anything, and "do not proceed" is the one
   -- answer that cannot start the wrong container.
   if type(decoded.version) == 'number' and decoded.version > M.SCHEMA_VERSION then
-    log.error(
+    return refuse(
       string.format(
-        'rift: %s is schema version %d, but this rift reads version %d; upgrade rift.nvim',
+        '%s is schema version %d, but this rift reads version %d; upgrade rift.nvim',
         file,
         decoded.version,
         M.SCHEMA_VERSION
       )
     )
-    return nil
   end
 
   local changed = migrate(decoded)
@@ -190,7 +411,32 @@ function M.load(root)
   end
   decoded.version = M.SCHEMA_VERSION
 
-  return with_defaults(decoded)
+  local err, warnings = M.validate(decoded)
+  if err then
+    return refuse(string.format('%s: %s', file, err))
+  end
+  for _, warning in ipairs(warnings) do
+    local key = file .. '\0' .. warning
+    if not warned[key] then
+      warned[key] = true
+      log.warn(string.format('rift: %s: %s', file, warning))
+    end
+  end
+
+  return decoded
+end
+
+--- `root`'s `.rift.json` with rift's defaults filled in, for everything that
+--- uses the config. `nil, err` exactly when `read` refuses the file.
+---@param root string
+---@return table? cfg
+---@return string? err
+function M.load(root)
+  local tbl, err = M.read(root)
+  if not tbl then
+    return nil, err
+  end
+  return with_defaults(tbl)
 end
 
 --- Encode `tbl` as pretty JSON and write it to `root`'s `.rift.json`
@@ -202,7 +448,7 @@ function M.save(root, tbl)
   local file = M.path(root)
   local tmp = string.format('%s.tmp.%d', file, vim.fn.getpid())
 
-  -- What is written is always the current shape: `load` migrated it.
+  -- What is written is always the current shape: `read` migrated it.
   tbl.version = M.SCHEMA_VERSION
 
   local fd = io.open(tmp, 'w')
@@ -223,14 +469,15 @@ function M.save(root, tbl)
   return true
 end
 
---- Parse-modify-write: load `root`'s config, call `fn(tbl)` to mutate it in
---- place, then save. Preserves keys `fn` does not touch. Returns `nil`
---- (without writing) if the load fails.
+--- Parse-modify-write: read `root`'s config as written, call `fn(tbl)` to
+--- mutate it in place, then save. Preserves keys `fn` does not touch and
+--- adds none of rift's defaults. Returns the table written, or `nil`
+--- (without writing) if the read fails.
 ---@param root string
 ---@param fn fun(tbl: table)
 ---@return table?
 function M.update(root, fn)
-  local tbl = M.load(root)
+  local tbl = M.read(root)
   if tbl == nil then
     return nil
   end
