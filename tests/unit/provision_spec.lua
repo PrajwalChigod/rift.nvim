@@ -156,6 +156,54 @@ describe('rift.provision', function()
     end)
   end)
 
+  describe('project_dirs()', function()
+    local ROOT = '/Users/me/proj'
+
+    it("returns every existing directory under the project's key, and no other's", function()
+      local key = run.project_key(ROOT)
+      local other = run.project_key(ROOT .. '-b')
+      for _, dir in ipairs({
+        'target/linux-arm64/' .. key,
+        'target/linux-amd64/' .. key,
+        'target/linux-arm64/' .. other,
+        'index/' .. key,
+        'index/' .. other,
+        'state/dap/' .. key,
+        'env/' .. key,
+        'bin/linux-arm64',
+      }) do
+        vim.fn.mkdir(cache .. '/' .. dir, 'p')
+      end
+      -- A file under the key is not a directory rift made.
+      vim.fn.mkdir(cache .. '/state/biome', 'p')
+      vim.fn.writefile({}, cache .. '/state/biome/' .. key)
+
+      local dirs = provision.project_dirs(ROOT)
+      table.sort(dirs)
+
+      assert.same({
+        cache .. '/index/' .. key,
+        cache .. '/state/dap/' .. key,
+        cache .. '/target/linux-amd64/' .. key,
+        cache .. '/target/linux-arm64/' .. key,
+      }, dirs)
+    end)
+
+    it('is empty when nothing was created', function()
+      assert.same({}, provision.project_dirs(ROOT))
+    end)
+
+    it('finds what project_dir created', function()
+      local target = provision.project_dir('target', ROOT, 'linux-arm64')
+      local index = provision.project_dir('index', ROOT)
+
+      local dirs = provision.project_dirs(ROOT)
+      table.sort(dirs)
+
+      assert.same({ index, target }, dirs)
+    end)
+  end)
+
   describe('ensure()', function()
     it('downloads, extracts a nested binary, links it and returns the container path', function()
       local archive = fixture_tarball('ty.tar.gz', 'ty-aarch64-unknown-linux-musl', 'ty')

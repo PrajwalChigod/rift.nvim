@@ -1062,28 +1062,61 @@ describe('rift.session', function()
       return root .. '/.git/info/exclude'
     end
 
-    it('disconnects and removes the config, exclude entry, env files and fetched files', function()
-      write_config(bound_config({ languages = { enabled = { 'python' } } }))
-      assert.is_true(session.connect(root))
-      vim.fn.writefile({ '# git ls-files --others', '.rift.json', '*.swp' }, exclude_file())
-      local env = run.envfile(nil, app_table(), { SECRET = '1' }, { project = root, server = 'ty' })
-      local files = remote.cache_dir({ image = IMAGE })
-      vim.fn.mkdir(files .. '/usr/lib', 'p')
-      vim.fn.mkdir(cache .. '/bin/linux-arm64', 'p')
+    it(
+      'disconnects and removes the config, exclude entry, env files, fetched files and caches',
+      function()
+        write_config(bound_config({ languages = { enabled = { 'python' } } }))
+        assert.is_true(session.connect(root))
+        vim.fn.writefile({ '# git ls-files --others', '.rift.json', '*.swp' }, exclude_file())
+        local env = run.envfile(
+          nil,
+          app_table(),
+          { SECRET = '1' },
+          { project = root, server = 'ty' }
+        )
+        local old_env = run.envfile(
+          nil,
+          app_table({ id = 'ccc333ccc333' }),
+          nil,
+          { project = root, server = 'ty' }
+        )
+        local files = remote.cache_dir({ image = IMAGE })
+        vim.fn.mkdir(files .. '/usr/lib', 'p')
+        local key, other = run.project_key(root), run.project_key(root .. '-b')
+        local target = cache .. '/target/linux-arm64/' .. key
+        local index = cache .. '/index/' .. key
+        local dap_state = cache .. '/state/dap/' .. key
+        local other_target = cache .. '/target/linux-arm64/' .. other
+        for _, dir in ipairs({ target .. '/debug', index, dap_state, other_target }) do
+          vim.fn.mkdir(dir, 'p')
+        end
+        vim.fn.mkdir(cache .. '/bin/linux-arm64', 'p')
+        vim.fn.mkdir(cache .. '/state/biome', 'p')
 
-      session.cleanup(root)
+        session.cleanup(root)
 
-      assert.same({ 'ty' }, detached)
-      assert.is_nil(session.current())
-      assert.equals(0, vim.fn.filereadable(config.path(root)))
-      assert.same({ '# git ls-files --others', '*.swp' }, vim.fn.readfile(exclude_file()))
-      assert.equals(0, vim.fn.filereadable(env))
-      assert.equals(0, vim.fn.isdirectory(run.env_dir(root)))
-      assert.equals(0, vim.fn.isdirectory(files))
-      -- Shared by every project on the machine.
-      assert.equals(1, vim.fn.isdirectory(cache .. '/bin/linux-arm64'))
-      assert.equals(1, #notified('run :RiftInit to start again'))
-    end)
+        assert.same({ 'ty' }, detached)
+        assert.is_nil(session.current())
+        assert.equals(0, vim.fn.filereadable(config.path(root)))
+        assert.same({ '# git ls-files --others', '*.swp' }, vim.fn.readfile(exclude_file()))
+        assert.equals(0, vim.fn.filereadable(env))
+        assert.equals(0, vim.fn.filereadable(old_env))
+        assert.equals(0, vim.fn.isdirectory(run.env_dir(root)))
+        assert.equals(0, vim.fn.isdirectory(files))
+        assert.equals(0, vim.fn.isdirectory(target))
+        assert.equals(0, vim.fn.isdirectory(index))
+        assert.equals(0, vim.fn.isdirectory(dap_state))
+        -- Another project's, and shared by every project on the machine.
+        assert.equals(1, vim.fn.isdirectory(other_target))
+        assert.equals(1, vim.fn.isdirectory(cache .. '/bin/linux-arm64'))
+        assert.equals(1, vim.fn.isdirectory(cache .. '/state/biome'))
+        local done = notified('run :RiftInit to start again')
+        assert.equals(1, #done)
+        for _, what in ipairs({ 'the env files', 'build artifacts', 'the index', 'saved state' }) do
+          assert.is_truthy(done[1].msg:find(what, 1, true), what .. ' in: ' .. done[1].msg)
+        end
+      end
+    )
 
     it('works without a connected session, reading the binding from the file', function()
       write_config(bound_config())

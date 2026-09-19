@@ -113,6 +113,25 @@ function M.project_dir(kind, root, scope)
   return dir
 end
 
+--- Every per-project directory that exists for `root`: what `project_dir`
+--- made under any kind and scope, plus `state/<adapter>/<key>`, where the
+--- debug and test adapters keep a project's state. For `:RiftCleanup`,
+--- which then needs to know nothing about the layout.
+---@param root string host project path
+---@return string[] host_dirs
+function M.project_dirs(root)
+  local key = run.project_key(root)
+  local found = {}
+  for _, pattern in ipairs({ 'target/*/' .. key, 'index/' .. key, 'state/*/' .. key }) do
+    for _, dir in ipairs(vim.fn.glob(run.cache_dir() .. '/' .. pattern, true, true)) do
+      if vim.fn.isdirectory(dir) == 1 then
+        found[#found + 1] = dir
+      end
+    end
+  end
+  return found
+end
+
 --- How long a scratch file is kept. A week is long enough to still have the
 --- log for a server that misbehaved yesterday, and short enough that the
 --- directory cannot grow without bound.

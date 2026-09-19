@@ -17,6 +17,7 @@ local docker = require('rift.docker')
 local guard = require('rift.lsp.guard')
 local log = require('rift.log')
 local lsp = require('rift.lsp')
+local provision = require('rift.provision')
 local remote = require('rift.remote')
 local run = require('rift.run')
 
@@ -805,14 +806,22 @@ function M.disconnect(root)
   guard.hand_back(stopped)
 end
 
+--- How `cleanup` names each kind of per-project directory it removes.
+local CACHE_KINDS = {
+  target = 'build artifacts',
+  index = 'the index',
+  state = 'saved state',
+}
+
 --- Disconnect, then remove what rift keeps for this project: `.rift.json`,
---- the line it added to `.git/info/exclude`, its env files and the files
---- fetched out of the bound image.
+--- the line it added to `.git/info/exclude`, its env files, the files
+--- fetched out of the bound image and every per-project directory
+--- (`provision.project_dirs`: build artifacts, the index, saved state).
 ---
---- The server binaries under `bin/` stay: every project on this machine
---- shares them, and gopls takes minutes to build again. Removing fetched
---- files another project also uses costs nothing but a refetch: they are a
---- cache.
+--- The server binaries under `bin/` and each server's own `state/<server>`
+--- files stay: every project on this machine shares them, and gopls takes
+--- minutes to build again. Removing fetched files another project also uses
+--- costs nothing but a refetch: they are a cache.
 ---@param root string?
 function M.cleanup(root)
   root = root or (state and state.root) or config.root()
@@ -845,6 +854,16 @@ function M.cleanup(root)
     local dir = remote.cache_dir({ image = image })
     if vim.fn.isdirectory(dir) == 1 and vim.fn.delete(dir, 'rf') == 0 then
       removed[#removed + 1] = 'cached dependency files'
+    end
+  end
+  -- Build artifacts can run to gigabytes. Named once per kind, however many
+  -- platforms or adapters left one behind.
+  local named = {}
+  for _, dir in ipairs(provision.project_dirs(root)) do
+    local what = CACHE_KINDS[dir:sub(#run.cache_dir() + 2):match('^[^/]+')]
+    if vim.fn.delete(dir, 'rf') == 0 and what and not named[what] then
+      named[what] = true
+      removed[#removed + 1] = what
     end
   end
 

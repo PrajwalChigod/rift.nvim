@@ -205,9 +205,14 @@ still running waits for it to finish, and says so.
         - the project's env files, copies of its container's environment
           that may hold secrets
         - dependency files fetched out of the bound image
+        - the project's build artifacts (cargo's `target/`, for every
+          platform), which can run to gigabytes
+        - the project's index (clangd's background index)
+        - state a debug or test adapter saved for the project
 
-        The server binaries in rift's cache stay, because every project on
-        this machine shares them. Run |:RiftInit| to use rift here again.
+        The server binaries in rift's cache stay, and so do the log files
+        a server keeps for itself, because every project on this machine
+        shares them. Run |:RiftInit| to use rift here again.
 
                                                              *rift-daily-flow*
 DAILY FLOW
