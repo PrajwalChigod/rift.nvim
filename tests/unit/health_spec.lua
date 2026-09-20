@@ -535,6 +535,29 @@ describe('rift.health', function()
       assert.equals(1, #matching('not found'))
     end)
 
+    it('says nothing about snapshots when there are none', function()
+      assert.is_true(config.save(root, bound_config()))
+
+      health.check()
+
+      assert.same({}, matching('snapshot'))
+    end)
+
+    it('counts the snapshot images of the app container and removes nothing', function()
+      assert.is_true(config.save(root, bound_config()))
+      docker_responses.image = { 'sha256:aaaa\nsha256:bbbb\n', 0 }
+
+      health.check()
+
+      local found = matching('2 snapshot image%(s%)')
+      assert.equals(1, #found)
+      assert.equals('info', found[1].level)
+      assert.is_truthy(found[1].advice[1]:find(':RiftCleanup', 1, true))
+      for _, call in ipairs(docker_calls) do
+        assert.is_false(call[1] == 'image' and call[2] == 'rm')
+      end
+    end)
+
     it('counts strays from dead sessions and removes nothing', function()
       assert.is_true(config.save(root, bound_config()))
       docker_responses.ps = {

@@ -55,7 +55,10 @@ local MARKER_SKIP = { node_modules = true, target = true, vendor = true }
 local RETRY_WINDOW_MS = 60000
 local MAX_RETRIES = 3
 
---- `{ cfg, app, root }` while bound, `nil` otherwise.
+--- `{ cfg, app, root, snapshot? }` while bound, `nil` otherwise. `snapshot` is
+--- the id of the image `:RiftSnapshot` committed from the app container, while
+--- the servers run from it: `app.image` is that image then, and `app.id` is
+--- still the container's own.
 local state = nil
 
 --- Session operations waiting to run, and whether one is running now.
@@ -155,7 +158,7 @@ function M.shutdown_timeout()
 end
 
 --- The current binding, or nil. Read by `:checkhealth` and the commands.
----@return table? `{ cfg, app, root }`
+---@return table? `{ cfg, app, root, snapshot? }`
 function M.current()
   return state
 end
@@ -864,6 +867,81 @@ function M.reap(cfg, root)
   return removed
 end
 
+--- The `docker commit --change` line that labels an image. The value is
+--- quoted the way a Dockerfile reads it: a path with a space, a quote or a
+--- `$` in it would otherwise end early or be expanded.
+---@param key string
+---@param value string
+---@return string
+local function label_change(key, value)
+  return string.format('LABEL "%s"="%s"', key, (value:gsub('[\\"$]', '\\%0')))
+end
+
+--- `docker image ls` prints `sha256:<hex>`, and `podman` the bare hex; a
+--- commit answers the same way, so compare without the prefix.
+---@param id string
+---@return string
+local function bare_id(id)
+  return (id:gsub('^sha256:', ''))
+end
+
+--- The images `:RiftSnapshot` committed for this project, by id: found by
+--- label, so nothing else on the daemon is ever considered.
+---@param cfg table
+---@param root string
+---@return string[]
+function M.snapshots(cfg, root)
+  local out, code = docker.run(cfg, {
+    'image',
+    'ls',
+    '--no-trunc',
+    '--filter',
+    'label=rift.project=' .. root,
+    '--filter',
+    'label=rift.snapshot=true',
+    '--format',
+    '{{.ID}}',
+  })
+  if code ~= 0 then
+    return {}
+  end
+  local ids = {}
+  for id in vim.gsplit(vim.trim(out), '\n', { plain = true, trimempty = true }) do
+    ids[#ids + 1] = vim.trim(id)
+  end
+  return ids
+end
+
+--- Remove this project's snapshot images, except `keep`. The servers that
+--- ran from one are on their way out when this is called, and an image a
+--- container was created from cannot be removed: wait for those to be gone
+--- first. A removal that still fails is left for the next `:RiftSnapshot` or
+--- `:RiftCleanup`.
+---@param cfg table
+---@param root string
+---@param keep string? the snapshot in use
+---@return integer removed
+local function remove_snapshots(cfg, root, keep)
+  local removed = 0
+  for _, id in ipairs(M.snapshots(cfg, root)) do
+    if not (keep and bare_id(id) == bare_id(keep)) then
+      async.wait(M.shutdown_timeout(), function()
+        return #docker.ps(
+            cfg,
+            { fields = { '.ID' }, all = true, filters = { 'ancestor=' .. id } }
+          ) == 0
+      end, 250)
+      local _, code, stderr = docker.run(cfg, { 'image', 'rm', id })
+      if code == 0 then
+        removed = removed + 1
+      else
+        log.debug(string.format('rift: could not remove snapshot %s: %s', id, vim.trim(stderr)))
+      end
+    end
+  end
+  return removed
+end
+
 --- The everyday verb. Re-resolve the bound container, notice a restart or a
 --- rebuild, put back any server that is not running, and clear away strays.
 --- Idempotent: calling it twice in a row does nothing the second time.
@@ -909,6 +987,20 @@ function M.connect(root, opts)
     state = nil
   end
 
+  -- The servers run from the snapshot `:RiftSnapshot` made of this container
+  -- until the container is replaced: a snapshot is that container's writable
+  -- layer, and means nothing to another. `real_image` is what the container
+  -- was created from, and the only image `.rift.json` ever records.
+  local real_image = app.image
+  local snapshot = state and state.snapshot or nil
+  if snapshot and state.app.id ~= app.id then
+    log.info(string.format('rift: `%s` was recreated; its snapshot no longer applies', app.name))
+    snapshot = nil
+  end
+  if snapshot then
+    app.image = snapshot
+  end
+
   -- Compare against what the servers were started from. While bound that is
   -- the live container, not the file: `:RiftInit <other>`, or another
   -- Neovim that noticed a recreated container first, has already written
@@ -931,13 +1023,20 @@ function M.connect(root, opts)
     -- The tooling containers joined the old container's namespaces, which
     -- are gone. `bind` below puts them back against the new one; a rebuild
     -- also re-runs `provision.ensure`, a cache hit unless the platform moved.
-    log.info(
-      string.format(
-        'rift: container `%s` was %s; restarting servers',
-        app.name,
-        rebuilt and 'rebuilt' or 'restarted'
+    --
+    -- The same id with another image is a snapshot taken or dropped, which
+    -- `snapshot` has said already.
+    if live.id == app.id then
+      log.debug(string.format('rift: `%s` changed image; restarting servers', app.name))
+    else
+      log.info(
+        string.format(
+          'rift: container `%s` was %s; restarting servers',
+          app.name,
+          rebuilt and 'rebuilt' or 'restarted'
+        )
       )
-    )
+    end
     stop_clients()
     state = nil
   elseif rebuilt or restarted then
@@ -961,29 +1060,85 @@ function M.connect(root, opts)
     -- or it died and `on_server_exit` scheduled this connect. The container
     -- has not moved, so the session is otherwise good -- put back only what
     -- is missing.
+    state.snapshot = snapshot
     ensure_servers(cfg, app, root)
     -- Not needed when the id held, but a watcher that gave up is armed again
     -- by the `:RiftConnect` its message asks for.
     M.watch(cfg, app, root)
   else
     M.bind(cfg, app, root)
+    state.snapshot = snapshot
   end
 
   -- Clients already on the project's buffers attached before the watch
   -- above existed.
   report_foreign()
 
-  if stored.id ~= app.id or stored.image ~= app.image or stored.name ~= app.name then
+  if stored.id ~= app.id or stored.image ~= real_image or stored.name ~= app.name then
     config.update(root, function(tbl)
       tbl.container = tbl.container or {}
       tbl.container.name = app.name
       tbl.container.id = app.id
-      tbl.container.image = app.image
+      tbl.container.image = real_image
     end)
   end
 
   M.reap(cfg, root)
   return true
+end
+
+--- Let the servers see what was installed into the running app container
+--- after it started (`pip install`, `npm install`, `go get`): those land in
+--- its writable layer, which a tooling container built from the image does
+--- not have. `docker commit` copies that layer on the daemon in seconds, and
+--- the servers restart on the copy until the next disconnect or until the
+--- container is replaced.
+---
+--- The snapshot is never written to `.rift.json`, and images of older
+--- snapshots are removed only once no server runs from them.
+---@param root string?
+function M.snapshot(root)
+  root = root or (state and state.root) or config.root()
+
+  if not state or state.root ~= root then
+    log.error('rift: not connected; run :RiftConnect first')
+    return
+  end
+  local cfg, app, previous = state.cfg, state.app, state.snapshot
+
+  local tag = string.format('rift-snapshot:%s-%d', run.project_key(root), os.time())
+  local out, code, stderr = docker.run(cfg, {
+    'commit',
+    '--pause=false',
+    '--change',
+    label_change('rift.project', root),
+    '--change',
+    label_change('rift.snapshot', 'true'),
+    app.id,
+    tag,
+  }, { timeout = 120000 })
+  -- The id is the last line: Docker 29 prints a deprecation notice for
+  -- `--pause` on stdout, above it. `--no-pause`, its replacement, is unknown
+  -- to older engines and to podman.
+  local lines = vim.split(vim.trim(out), '\n', { plain = true })
+  local id = vim.trim(lines[#lines])
+  if code ~= 0 or not bare_id(id):match('^%x+$') then
+    log.error('rift: snapshot failed: ' .. vim.trim(code ~= 0 and stderr or out))
+    return
+  end
+
+  state.snapshot = id
+  if not M.connect(root) then
+    if state then
+      state.snapshot = previous
+    end
+    return
+  end
+  log.info(
+    string.format('rift: using a snapshot of %s until the next disconnect or rebuild', app.name)
+  )
+  -- Not before: the servers that ran from the older ones had to stop first.
+  remove_snapshots(cfg, root, id)
 end
 
 --- Containers rift started for this project and this Neovim, still running.
@@ -1072,12 +1227,13 @@ function M.cleanup(root)
 
   -- Read before `disconnect` drops the session. The live app is newer than
   -- the file when a connect noticed a rebuild the file has not caught up on.
-  local stored = {}
-  if vim.fn.filereadable(config.path(root)) == 1 then
-    stored = (config.load(root) or {}).container or {}
-  end
+  local file = vim.fn.filereadable(config.path(root)) == 1 and config.load(root) or nil
+  local stored = (file or {}).container or {}
   local app = (state and state.root == root and state.app) or {}
   local image = app.image or stored.image
+  -- The engine the snapshots were committed on: from the bound session, or
+  -- the file the binding is read from. Without either there is nothing to ask.
+  local cfg = (state and state.root == root and state.cfg) or file
 
   M.disconnect(root)
 
@@ -1099,6 +1255,11 @@ function M.cleanup(root)
     if vim.fn.isdirectory(dir) == 1 and vim.fn.delete(dir, 'rf') == 0 then
       removed[#removed + 1] = 'cached dependency files'
     end
+  end
+  -- After the disconnect: an image the servers were started from cannot be
+  -- removed while they run.
+  if cfg and remove_snapshots(cfg, root, nil) > 0 then
+    removed[#removed + 1] = 'snapshot images'
   end
   -- Build artifacts can run to gigabytes. Named once per kind, however many
   -- platforms or adapters left one behind.

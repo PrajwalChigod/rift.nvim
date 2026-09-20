@@ -63,7 +63,7 @@ come later.
 3. Setup                                                          *rift-setup*
 
 rift works without any setup call: |:RiftInit|, |:RiftConnect|,
-|:RiftDisconnect|, |:RiftUpdate| and |:RiftCleanup| are always defined. Calling `setup()`
+|:RiftDisconnect|, |:RiftUpdate|, |:RiftSnapshot| and |:RiftCleanup| are always defined. Calling `setup()`
 adds connecting automatically at startup, and is where the two options live.
 
 >lua
@@ -222,6 +222,30 @@ still running waits for it to finish, and says so.
         The link is shared by every project on this machine, so updating
         `ty` here updates it everywhere -- which is what `latest` means.
 
+                                                               *:RiftSnapshot*
+:RiftSnapshot
+        Let the servers see packages installed into the running app
+        container after it started. A `pip install`, `npm install` or
+        `go get` run inside the container lands in its writable layer, which
+        the tooling containers, built from its image, do not have: the
+        server reports the import as unresolved.
+
+        `docker commit` copies that layer on the daemon, in seconds and
+        without pausing the container, and the servers restart on the copy.
+        It is opt-in and repeatable: run it again after the next install.
+        The snapshot is used until |:RiftDisconnect| or until the container
+        is recreated; |:RiftConnect| after a disconnect is back on the
+        container's own image. It is never written to `.rift.json`, so the
+        next Neovim starts from the container's image again.
+
+        Each snapshot is an image labelled `rift.project` and
+        `rift.snapshot`. Committing one removes the project's older ones
+        once no server runs from them; |:RiftCleanup| removes them all, and
+        `:checkhealth rift` counts them.
+
+        The image carries the container's environment as image metadata,
+        as `docker commit` always does. It stays on this machine's daemon.
+
                                                                 *:RiftCleanup*
 :RiftCleanup
         After asking, run |:RiftDisconnect| and remove what rift keeps for
@@ -234,6 +258,7 @@ still running waits for it to finish, and says so.
         - the project's build artifacts (cargo's `target/`, for every
           platform), which can run to gigabytes
         - the project's index (clangd's background index)
+        - the project's |:RiftSnapshot| images
         - state a debug or test adapter saved for the project
 
         The server binaries in rift's cache stay, and so do the log files
@@ -723,6 +748,10 @@ run". Later phases add `rift.dap` and `rift.neotest` beside them.
     stray tooling containers
             Containers left by a Neovim that is gone. |:RiftConnect|
             removes them; this check only counts them.
+
+    snapshot images
+            How many |:RiftSnapshot| images this project has, when it has
+            any. Each is a copy of the app container's writable layer.
 
                                                        *:checkhealth-rift-lsp*
 :checkhealth rift.lsp~

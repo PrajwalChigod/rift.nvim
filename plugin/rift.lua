@@ -5,7 +5,7 @@ vim.g.loaded_rift = true
 
 -- Commands are registered eagerly and require nothing: the module tree loads
 -- on first use, so a Neovim that never touches a bound project pays for
--- five command definitions and no docker call.
+-- six command definitions and no docker call.
 --
 -- Each runs in the background, one at a time (`session.enqueue`): the editor
 -- stays usable while rift talks to docker, and the project is read when the
@@ -60,6 +60,16 @@ end, {
     return require('rift.session').complete_servers(arg_lead)
   end,
   desc = 'rift: install the newest release of servers running on `latest`',
+})
+
+vim.api.nvim_create_user_command('RiftSnapshot', function()
+  local session = require('rift.session')
+  local root = require('rift.config').root()
+  session.enqueue(nil, function()
+    session.snapshot(root)
+  end, { waiting = WAITING })
+end, {
+  desc = 'rift: let servers see packages installed into the running container',
 })
 
 vim.api.nvim_create_user_command('RiftCleanup', function()

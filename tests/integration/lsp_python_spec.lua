@@ -505,7 +505,112 @@ describe('rift integration (python, ty)', function()
     assert.is_nil(diff:match('/tmp/%.rift'), 'rift wrote into the container: ' .. diff)
   end)
 
+  --- A module installed into the running container, which the image does not
+  --- have. The fixture container keeps its writable layer between runs, so
+  --- both ends remove it.
+  local PROBE = FIXTURE .. '/app/snapshot_probe.py'
+
+  local function remove_six()
+    sh('docker', 'exec', CONTAINER, 'pip', 'uninstall', '-y', 'six')
+  end
+
+  ---@return string[] ids of the fixture's snapshot images
+  local function snapshot_images()
+    local stdout = sh(
+      'docker',
+      'image',
+      'ls',
+      '--no-trunc',
+      '--filter',
+      'label=rift.snapshot=true',
+      '--filter',
+      'label=rift.project=' .. FIXTURE,
+      '--format',
+      '{{.ID}}'
+    )
+    return vim.split(stdout, '\n', { plain = true, trimempty = true })
+  end
+
+  --- The probe's diagnostics: the planted undefined name is what proves the
+  --- server has answered for this buffer, `six` is what is being asked about.
+  ---@param buf integer
+  ---@return boolean answered
+  ---@return string[] unresolved
+  local function probe_diagnostics(buf)
+    local answered, unresolved = false, {}
+    for _, d in ipairs(vim.diagnostic.get(buf)) do
+      if d.message:match('undefined_probe') then
+        answered = true
+      elseif d.message:lower():match('cannot resolve') then
+        unresolved[#unresolved + 1] = d.message
+      end
+    end
+    return answered, unresolved
+  end
+
+  it('sees a package installed after the container started once it is snapshotted', function()
+    ensure_attached()
+    remove_six()
+    local _, code = sh('docker', 'exec', CONTAINER, 'pip', 'install', '--no-cache-dir', 'six')
+    assert.equals(0, code, 'could not install six into the app container')
+    vim.fn.writefile({ 'import six', '', 'undefined_probe', '' }, PROBE)
+
+    vim.cmd('edit ' .. vim.fn.fnameescape(PROBE))
+    local buf = vim.api.nvim_get_current_buf()
+    local old_client = ty_client().id
+    wait_for('ty to report `six` as unresolved', function()
+      local answered, unresolved = probe_diagnostics(buf)
+      return answered and #unresolved > 0
+    end)
+    assert.same({}, snapshot_images())
+
+    vim.cmd('RiftSnapshot')
+    wait_for('a new ty client on the snapshot', function()
+      local client = ty_client()
+      return client ~= nil and client.id ~= old_client and vim.lsp.buf_is_attached(buf, client.id)
+    end)
+    wait_for('ty to answer for the probe again', function()
+      return (probe_diagnostics(buf))
+    end)
+
+    local _, unresolved = probe_diagnostics(buf)
+    assert.same({}, unresolved, '`six` is still unresolved on the snapshot')
+    assert.equals(1, #snapshot_images())
+    assert.equals(
+      (config.load(FIXTURE).container or {}).image,
+      sh('docker', 'inspect', '--format', '{{.Image}}', CONTAINER),
+      'the snapshot must never be recorded as the container image'
+    )
+
+    vim.api.nvim_buf_delete(buf, { force = true })
+    vim.fn.delete(PROBE)
+    remove_six()
+  end)
+
+  it('removes the snapshot images on :RiftCleanup', function()
+    ensure_attached()
+    vim.cmd('RiftSnapshot')
+    wait_for('the snapshot image', function()
+      return #snapshot_images() == 1
+    end)
+    wait_for('the snapshot to finish', function()
+      return not require('rift.session').busy()
+    end)
+
+    local confirm = vim.fn.confirm
+    vim.fn.confirm = function()
+      return 1
+    end
+    vim.cmd('RiftCleanup')
+    vim.fn.confirm = confirm
+
+    wait_for('the cleanup to finish', function()
+      return not require('rift.session').busy() and #snapshot_images() == 0
+    end)
+  end)
+
   after_each(function()
+    vim.fn.delete(PROBE)
     -- Leave no fetched dependency buffers behind: they are filetype python and
     -- would take part in the next test's attach.
     for _, buf in ipairs(vim.api.nvim_list_bufs()) do

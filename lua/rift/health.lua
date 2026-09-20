@@ -331,6 +331,17 @@ function M.check()
     health.ok('no stray tooling containers')
   end
 
+  local snapshots = #session.snapshots(cfg, root)
+  if snapshots > 0 then
+    health.info(
+      string.format(
+        '%d snapshot image(s) of the app container, each a copy of its writable layer',
+        snapshots
+      ),
+      { ':RiftCleanup removes them' }
+    )
+  end
+
   health.info('log: ' .. log.path())
 end
 

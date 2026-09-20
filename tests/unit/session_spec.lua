@@ -9,6 +9,8 @@ local H = require('tests.helpers')
 
 local IMAGE = 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
 local IMAGE2 = 'sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+local SNAP = 'sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc'
+local SNAP2 = 'sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd'
 
 --- A pid that is certainly not running: above every platform's pid_max.
 local DEAD_PID = 4000000
@@ -50,6 +52,9 @@ describe('rift.session', function()
   --- Canned `docker ps` output for the reaper and for `disconnect`, keyed by
   --- the subcommand under test. Anything not listed exits 0 with no output.
   local ps_output
+  --- Canned answers `{ stdout, code?, stderr? }` for one subcommand
+  --- (`'commit'`) or two (`'image ls'`).
+  local docker_answers
 
   local function stub_docker()
     docker.run = function(_, args)
@@ -57,6 +62,10 @@ describe('rift.session', function()
       local key = args[1]
       if key == 'ps' then
         return (ps_output or ''), 0, ''
+      end
+      local answer = docker_answers[key] or docker_answers[key .. ' ' .. tostring(args[2])]
+      if answer then
+        return answer[1] or '', answer[2] or 0, answer[3] or ''
       end
       return '', 0, ''
     end
@@ -87,6 +96,7 @@ describe('rift.session', function()
     stopped = {}
     enabled = {}
     ps_output = ''
+    docker_answers = {}
     resolved_app, resolve_err = app_table(), nil
     foreign, foreign_filters = {}, {}
     watchers = {}
@@ -146,8 +156,10 @@ describe('rift.session', function()
       return root
     end
 
+    -- A fresh table each time, as the real one returns: `connect` sets the
+    -- image of the one it is given.
     container.resolve = function()
-      return resolved_app, resolve_err
+      return resolved_app and vim.deepcopy(resolved_app), resolve_err
     end
 
     lsp.attach = function(cfg, app, _, server)
@@ -1292,6 +1304,194 @@ describe('rift.session', function()
     end)
   end)
 
+  describe('snapshot()', function()
+    --- Every `app` `lsp.attach` was handed, in order.
+    local apps
+
+    before_each(function()
+      apps = {}
+      local stub = lsp.attach
+      lsp.attach = function(cfg, app, root_, server)
+        apps[#apps + 1] = app
+        return stub(cfg, app, root_, server)
+      end
+      write_config(bound_config())
+      vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
+      docker_answers['commit'] = { SNAP .. '\n' }
+    end)
+
+    --- Every `docker image rm` target so far.
+    ---@return string[]
+    local function removed_images()
+      local ids = {}
+      for _, args in ipairs(docker_calls) do
+        if args[1] == 'image' and args[2] == 'rm' then
+          ids[#ids + 1] = args[#args]
+        end
+      end
+      return ids
+    end
+
+    it('refuses when nothing is connected, without touching docker', function()
+      session.snapshot(root)
+
+      assert.same({}, docker_calls)
+      assert.equals(1, #notified('not connected'))
+    end)
+
+    it('commits the app container with the project labels and no pause', function()
+      assert.is_true(session.connect(root))
+
+      session.snapshot(root)
+
+      local commits = docker_calls_for('commit')
+      assert.equals(1, #commits)
+      local args = commits[1]
+      assert.equals('--pause=false', args[2])
+      assert.is_truthy(table.concat(args, ' '):find('LABEL "rift.snapshot"="true"', 1, true))
+      assert.is_truthy(
+        table.concat(args, ' '):find('LABEL "rift.project"="' .. root .. '"', 1, true)
+      )
+      assert.equals('aaa111aaa111', args[#args - 1])
+      local prefix = 'rift-snapshot:' .. run.project_key(root) .. '-'
+      assert.is_true(vim.startswith(args[#args], prefix))
+      assert.is_truthy(args[#args]:sub(#prefix + 1):match('^%d+$'))
+    end)
+
+    it("reads the image id past the engine's deprecation notice on stdout", function()
+      assert.is_true(session.connect(root))
+      docker_answers['commit'] = {
+        'Flag --pause has been deprecated, and enabled by default.\n' .. SNAP .. '\n',
+      }
+
+      session.snapshot(root)
+
+      assert.equals(SNAP, session.current().snapshot)
+      assert.equals(SNAP, apps[#apps].image)
+    end)
+
+    it('escapes what would end a LABEL value early', function()
+      local odd = root .. '/a "b" $c'
+      vim.fn.mkdir(odd, 'p')
+      config.save(odd, bound_config())
+      assert.is_true(session.connect(odd))
+
+      session.snapshot(odd)
+
+      local change = table.concat(docker_calls_for('commit')[1], ' ')
+      local escaped = odd:gsub('["$]', '\\%0')
+      assert.is_truthy(change:find('LABEL "rift.project"="' .. escaped .. '"', 1, true))
+    end)
+
+    it('restarts the servers on the snapshot image and keeps the same container', function()
+      assert.is_true(session.connect(root))
+
+      session.snapshot(root)
+
+      assert.same({ 'ty' }, detached)
+      assert.same({ 'ty', 'ty' }, attached)
+      assert.equals(IMAGE, apps[1].image)
+      assert.equals(SNAP, apps[2].image)
+      -- `--volumes-from` and the namespaces follow this id: it must not move.
+      assert.equals('aaa111aaa111', apps[2].id)
+      assert.equals(SNAP, session.current().snapshot)
+      assert.equals(1, #notified('using a snapshot of myapp-app-1'))
+      assert.equals(0, #notified('was rebuilt'))
+    end)
+
+    it('never writes the snapshot into .rift.json', function()
+      assert.is_true(session.connect(root))
+
+      session.snapshot(root)
+
+      local text = table.concat(vim.fn.readfile(config.path(root)), '\n')
+      assert.is_nil(text:find(SNAP, 1, true))
+      assert.equals(IMAGE, config.load(root).container.image)
+    end)
+
+    it('keeps the snapshot across the connects that follow', function()
+      assert.is_true(session.connect(root))
+      session.snapshot(root)
+
+      assert.is_true(session.connect(root))
+
+      assert.same({ 'ty', 'ty' }, attached)
+      assert.same({ 'ty' }, detached)
+      assert.equals(SNAP, session.current().app.image)
+      assert.equals(IMAGE, config.load(root).container.image)
+    end)
+
+    it('forgets the snapshot on disconnect', function()
+      assert.is_true(session.connect(root))
+      session.snapshot(root)
+      session.disconnect(root)
+
+      assert.is_true(session.connect(root))
+
+      assert.equals(IMAGE, apps[#apps].image)
+      assert.is_nil(session.current().snapshot)
+    end)
+
+    it('forgets the snapshot when the container id changes', function()
+      assert.is_true(session.connect(root))
+      session.snapshot(root)
+
+      resolved_app = app_table({ id = 'ccc333ccc333', image = IMAGE2 })
+      assert.is_true(session.connect(root))
+
+      assert.equals(IMAGE2, apps[#apps].image)
+      assert.equals('ccc333ccc333', apps[#apps].id)
+      assert.is_nil(session.current().snapshot)
+    end)
+
+    it('removes the older snapshots, once the servers are off them', function()
+      assert.is_true(session.connect(root))
+      docker_answers['image ls'] = { SNAP .. '\n' }
+      session.snapshot(root)
+      docker_answers['commit'] = { SNAP2 .. '\n' }
+      docker_answers['image ls'] = { SNAP .. '\n' .. SNAP2 .. '\n' }
+      docker_calls = {}
+
+      session.snapshot(root)
+
+      -- The one in use is never removed, and the old one goes only after
+      -- the new one is committed and the servers have moved: an image a
+      -- running container was started from cannot be removed.
+      assert.same({ SNAP }, removed_images())
+      assert.equals(SNAP2, session.current().snapshot)
+      local order = {}
+      for _, args in ipairs(docker_calls) do
+        order[#order + 1] = args[1] == 'image' and args[2] or args[1]
+      end
+      assert.is_true(vim.fn.index(order, 'commit') < vim.fn.index(order, 'rm'))
+    end)
+
+    it('reports a failed commit and leaves the servers where they were', function()
+      assert.is_true(session.connect(root))
+      docker_answers['commit'] = { '', 1, 'Error response from daemon: no space left\n' }
+
+      session.snapshot(root)
+
+      assert.same({ 'ty' }, attached)
+      assert.same({}, detached)
+      assert.is_nil(session.current().snapshot)
+      assert.equals(1, #notified('snapshot failed: Error response from daemon: no space left'))
+      assert.same({}, removed_images())
+    end)
+
+    it('keeps the previous snapshot when the connect that follows fails', function()
+      assert.is_true(session.connect(root))
+      session.snapshot(root)
+      docker_answers['commit'] = { SNAP2 .. '\n' }
+      resolved_app, resolve_err = nil, { kind = 'none', message = 'rift: container gone' }
+
+      session.snapshot(root)
+
+      assert.equals(SNAP, session.current().snapshot)
+      assert.same({}, removed_images())
+    end)
+  end)
+
   describe('cleanup()', function()
     local function exclude_file()
       vim.fn.mkdir(root .. '/.git/info', 'p')
@@ -1354,13 +1554,40 @@ describe('rift.session', function()
       end
     )
 
+    it("removes the project's snapshot images, after the servers are gone", function()
+      write_config(bound_config())
+      assert.is_true(session.connect(root))
+      docker_answers['commit'] = { SNAP .. '\n' }
+      session.snapshot(root)
+      docker_answers['image ls'] = { SNAP .. '\n' .. SNAP2 .. '\n' }
+      docker_calls = {}
+
+      session.cleanup(root)
+
+      local removed = {}
+      for _, args in ipairs(docker_calls) do
+        if args[1] == 'image' and args[2] == 'rm' then
+          removed[#removed + 1] = args[#args]
+        end
+      end
+      assert.same({ SNAP, SNAP2 }, removed)
+      local listing = vim.tbl_filter(function(args)
+        return args[1] == 'image' and args[2] == 'ls'
+      end, docker_calls)[1]
+      assert.is_truthy(vim.tbl_contains(listing, 'label=rift.project=' .. root))
+      assert.is_truthy(vim.tbl_contains(listing, 'label=rift.snapshot=true'))
+      assert.equals(1, #notified('snapshot images'))
+    end)
+
     it('works without a connected session, reading the binding from the file', function()
       write_config(bound_config())
       local env = run.envfile(nil, app_table(), { SECRET = '1' }, { project = root, server = 'ty' })
 
       session.cleanup(root)
 
-      assert.same({}, docker_calls)
+      -- Only the look for snapshots an earlier Neovim left: nothing is removed.
+      assert.equals(1, #docker_calls)
+      assert.same({ 'image', 'ls' }, vim.list_slice(docker_calls[1], 1, 2))
       assert.equals(0, vim.fn.filereadable(config.path(root)))
       assert.equals(0, vim.fn.filereadable(env))
     end)

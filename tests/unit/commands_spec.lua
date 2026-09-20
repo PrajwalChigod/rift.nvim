@@ -16,13 +16,14 @@ describe('rift commands', function()
     vim.cmd('runtime plugin/rift.lua')
   end)
 
-  it('registers the five verbs without any module being loaded first', function()
+  it('registers the six verbs without any module being loaded first', function()
     local commands = vim.api.nvim_get_commands({})
     assert.is_truthy(commands.RiftInit)
     assert.is_truthy(commands.RiftConnect)
     assert.is_truthy(commands.RiftDisconnect)
     assert.is_truthy(commands.RiftUpdate)
     assert.is_truthy(commands.RiftCleanup)
+    assert.is_truthy(commands.RiftSnapshot)
   end)
 
   it('takes an optional argument on :RiftInit and :RiftUpdate only', function()
@@ -34,6 +35,45 @@ describe('rift commands', function()
     -- Cleanup is its own verb, not a bang on disconnect that is easy to miss.
     assert.is_false(commands.RiftDisconnect.bang)
     assert.is_false(commands.RiftCleanup.bang)
+    assert.equals('0', commands.RiftSnapshot.nargs)
+    assert.is_false(commands.RiftSnapshot.bang)
+  end)
+
+  describe(':RiftSnapshot', function()
+    local originals = {}
+
+    before_each(function()
+      originals = {
+        enqueue = session.enqueue,
+        snapshot = session.snapshot,
+        config_root = config.root,
+      }
+    end)
+
+    after_each(function()
+      session.enqueue = originals.enqueue
+      session.snapshot = originals.snapshot
+      config.root = originals.config_root
+    end)
+
+    it('goes through the queue', function()
+      local queued, called = 0, {}
+      session.enqueue = function(_, fn)
+        queued = queued + 1
+        fn()
+      end
+      session.snapshot = function(root)
+        called[#called + 1] = root
+      end
+      config.root = function()
+        return '/p'
+      end
+
+      vim.cmd('RiftSnapshot')
+
+      assert.equals(1, queued)
+      assert.same({ '/p' }, called)
+    end)
   end)
 
   describe(':RiftUpdate', function()
