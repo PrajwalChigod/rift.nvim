@@ -43,6 +43,9 @@ describe('rift.session', function()
   local resolved_app, resolve_err
   --- What `lsp.foreign_clients` returns, and every filter it was asked with.
   local foreign, foreign_filters
+  --- Every `docker events` process rift asked for. `on_action` and `on_exit`
+  --- are the callbacks it handed over, for a test to call.
+  local watchers
 
   --- Canned `docker ps` output for the reaper and for `disconnect`, keyed by
   --- the subcommand under test. Anything not listed exits 0 with no output.
@@ -86,8 +89,11 @@ describe('rift.session', function()
     ps_output = ''
     resolved_app, resolve_err = app_table(), nil
     foreign, foreign_filters = {}, {}
+    watchers = {}
 
     originals = {
+      events = docker.events,
+      watch_restart_delay = session.watch_restart_delay,
       foreign_clients = lsp.foreign_clients,
       docker_run = docker.run,
       docker_remote = docker.remote,
@@ -119,6 +125,16 @@ describe('rift.session', function()
     end
 
     stub_docker()
+    docker.events = function(cfg, id, on_action, on_exit)
+      local w = { cfg = cfg, id = id, on_action = on_action, on_exit = on_exit, killed = false }
+      w.handle = {
+        kill = function()
+          w.killed = true
+        end,
+      }
+      watchers[#watchers + 1] = w
+      return w.handle
+    end
     -- A local engine unless a test says otherwise.
     docker.remote = function()
       return nil
@@ -199,6 +215,8 @@ describe('rift.session', function()
     session.disconnect(root)
 
     docker.run = originals.docker_run
+    docker.events = originals.events
+    session.watch_restart_delay = originals.watch_restart_delay
     docker.remote = originals.docker_remote
     container.resolve = originals.resolve
     container.inspect = originals.inspect
@@ -1364,6 +1382,238 @@ describe('rift.session', function()
       session.cleanup(root)
 
       assert.equals(1, #notified('nothing to clean up'))
+    end)
+  end)
+
+  describe('the container watcher', function()
+    local connects
+
+    --- Give the debounce and any timer it started time to fire.
+    local function settle(ms)
+      vim.wait(ms or 150, function()
+        return false
+      end, 10)
+    end
+
+    before_each(function()
+      connects = {}
+      session.reconnect_delay = function()
+        return 30
+      end
+      session.watch_restart_delay = function()
+        return 20
+      end
+      session.connect = function(target)
+        connects[#connects + 1] = target
+        return true
+      end
+    end)
+
+    it('starts one events process for the bound container', function()
+      session.bind(bound_config(), app_table(), root)
+
+      assert.equals(1, #watchers)
+      assert.equals('aaa111aaa111', watchers[1].id)
+      assert.is_true(session.watching())
+    end)
+
+    it('queues one connect for a die followed by a destroy', function()
+      session.bind(bound_config(), app_table(), root)
+
+      watchers[1].on_action('die')
+      watchers[1].on_action('destroy')
+      settle()
+
+      assert.same({ root }, connects)
+    end)
+
+    it('waits out the debounce before connecting', function()
+      session.reconnect_delay = function()
+        return 200
+      end
+      session.bind(bound_config(), app_table(), root)
+
+      watchers[1].on_action('die')
+      settle(50)
+      assert.same({}, connects)
+
+      vim.wait(500, function()
+        return #connects == 1
+      end, 10)
+      assert.same({ root }, connects)
+    end)
+
+    it('connects again for a later change once the first has run', function()
+      session.bind(bound_config(), app_table(), root)
+
+      watchers[1].on_action('die')
+      settle()
+      watchers[1].on_action('die')
+      settle()
+
+      assert.equals(2, #connects)
+    end)
+
+    it('ignores an action that is neither die nor destroy', function()
+      session.bind(bound_config(), app_table(), root)
+
+      watchers[1].on_action('start')
+      settle()
+
+      assert.same({}, connects)
+    end)
+
+    it('is stopped by disconnect, and a pending connect goes with it', function()
+      session.bind(bound_config(), app_table(), root)
+      watchers[1].on_action('die')
+
+      session.disconnect(root)
+      settle()
+
+      assert.is_true(watchers[1].killed)
+      assert.is_false(session.watching())
+      assert.same({}, connects)
+    end)
+
+    it('moves to the new container when the app is rebound to another id', function()
+      session.bind(bound_config(), app_table(), root)
+      session.bind(bound_config(), app_table({ id = 'bbb222bbb222' }), root)
+
+      assert.equals(2, #watchers)
+      assert.is_true(watchers[1].killed)
+      assert.is_false(watchers[2].killed)
+      assert.equals('bbb222bbb222', watchers[2].id)
+
+      -- The old process may still deliver what it had already read.
+      watchers[1].on_action('die')
+      settle()
+      assert.same({}, connects)
+    end)
+
+    describe('through connect()', function()
+      before_each(function()
+        session.connect = originals.connect
+      end)
+
+      it('follows a recreated container', function()
+        write_config(bound_config())
+        assert.is_true(session.connect(root))
+        assert.equals(1, #watchers)
+
+        resolved_app = app_table({ id = 'ccc333ccc333' })
+        assert.is_true(session.connect(root))
+
+        assert.equals(2, #watchers)
+        assert.is_true(watchers[1].killed)
+        assert.equals('ccc333ccc333', watchers[2].id)
+        assert.is_true(session.watching())
+      end)
+
+      it('keeps the process it has when nothing moved', function()
+        write_config(bound_config())
+        assert.is_true(session.connect(root))
+        assert.is_true(session.connect(root))
+
+        assert.equals(1, #watchers)
+        assert.is_false(watchers[1].killed)
+      end)
+
+      it('connects once for a burst of die and destroy events', function()
+        write_config(bound_config())
+        assert.is_true(session.connect(root))
+        local calls = 0
+        session.connect = function(target, opts)
+          calls = calls + 1
+          return originals.connect(target, opts)
+        end
+
+        watchers[1].on_action('die')
+        watchers[1].on_action('destroy')
+        watchers[1].on_action('die')
+        settle()
+
+        assert.equals(1, calls)
+      end)
+    end)
+
+    describe('when the events process exits', function()
+      it('starts another after a pause', function()
+        session.bind(bound_config(), app_table(), root)
+
+        watchers[1].on_exit(1, 'daemon went away')
+        assert.is_false(session.watching())
+        vim.wait(500, function()
+          return #watchers == 2
+        end, 10)
+
+        assert.equals(2, #watchers)
+        assert.equals('aaa111aaa111', watchers[2].id)
+        assert.is_true(session.watching())
+      end)
+
+      it('does not start another after being stopped on purpose', function()
+        session.bind(bound_config(), app_table(), root)
+
+        session.unwatch()
+        watchers[1].on_exit(nil, '')
+        settle()
+
+        assert.equals(1, #watchers)
+      end)
+
+      it('gives up after three exits in a minute, saying so once', function()
+        session.bind(bound_config(), app_table(), root)
+
+        for i = 1, 2 do
+          watchers[i].on_exit(1, '')
+          vim.wait(500, function()
+            return #watchers == i + 1
+          end, 10)
+        end
+        assert.equals(3, #watchers)
+        assert.equals(0, #notified('not watching the container'))
+
+        watchers[3].on_exit(1, '')
+        settle()
+
+        assert.equals(3, #watchers)
+        assert.is_false(session.watching())
+        assert.equals(1, #notified('not watching the container'))
+        assert.equals(1, #notified(':RiftConnect after a recreate'))
+      end)
+
+      it('is armed again by the next connect', function()
+        write_config(bound_config())
+        session.connect = originals.connect
+        assert.is_true(session.connect(root))
+        for i = 1, 2 do
+          watchers[i].on_exit(1, '')
+          vim.wait(500, function()
+            return #watchers == i + 1
+          end, 10)
+        end
+        watchers[3].on_exit(1, '')
+        settle()
+        assert.is_false(session.watching())
+
+        assert.is_true(session.connect(root))
+
+        assert.equals(4, #watchers)
+        assert.is_true(session.watching())
+      end)
+
+      it('keeps going when the process cannot be spawned at all', function()
+        docker.events = function()
+          return nil, 'ENOENT'
+        end
+
+        session.bind(bound_config(), app_table(), root)
+        assert.is_false(session.watching())
+        settle()
+
+        -- Bound all the same: the watcher is a convenience.
+        assert.is_not_nil(session.current())
+      end)
     end)
   end)
 

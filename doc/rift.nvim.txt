@@ -246,7 +246,9 @@ DAILY FLOW
 |:RiftInit| once, when you first work on the project. After that
 |:RiftConnect| runs itself at startup, servers attach when you open a
 matching buffer, and quitting Neovim cleans up. `docker compose up`
-replaced your container? Run |:RiftConnect| and the servers follow it.
+replaced your container? rift sees it stop or go away and the servers
+follow it, a couple of seconds later. If it could not keep watching, it
+says so and |:RiftConnect| does the same by hand.
 
 ==============================================================================
 5. Configuration                                                 *rift-config*

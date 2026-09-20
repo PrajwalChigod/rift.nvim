@@ -415,11 +415,11 @@ describe('rift integration (python, ty)', function()
     assert.equals(before, config.load(FIXTURE).container.id, 'a restart should not re-bind')
   end)
 
-  it('re-binds and re-attaches when the container is replaced', function()
-    ensure_attached()
+  --- Replace the app container with a new one under the same name, as
+  --- `docker compose up --force-recreate` does, and return the id it had.
+  ---@return string before
+  local function replace_container()
     local before = config.load(FIXTURE).container.id
-    local old_client = ty_client().id
-
     sh('docker', 'rm', '-f', CONTAINER)
     local _, code = sh(
       'docker',
@@ -438,16 +438,20 @@ describe('rift integration (python, ty)', function()
     )
     assert.equals(0, code, 'could not recreate the app container')
     assert.is_not.equals(before, app_id(), 'the recreated container kept its id')
+    return before
+  end
 
-    vim.cmd('RiftConnect')
-
+  --- The binding follows the new container: one client, and not the old
+  --- one -- the client rift is shutting down stays in the list for a moment
+  --- and would satisfy a bare "is anything attached" check while proving
+  --- nothing -- attached to the buffer that was already open.
+  ---@param before string the id before the replacement
+  ---@param old_client integer
+  local function assert_followed(before, old_client)
     wait_for('the binding to follow the new container', function()
       return config.load(FIXTURE).container.id ~= before
     end)
 
-    -- One client, and not the old one: the client rift is shutting down stays
-    -- in the list for a moment and would satisfy a bare "is anything attached"
-    -- check while proving nothing.
     wait_for('the old client to go and a new one to take over', function()
       local clients = vim.lsp.get_clients({ name = 'ty' })
       return #clients == 1 and clients[1].id ~= old_client
@@ -465,6 +469,32 @@ describe('rift integration (python, ty)', function()
     wait_for('diagnostics from the new container', function()
       return #vim.diagnostic.get(main_buf) > 0
     end)
+  end
+
+  it('re-binds and re-attaches on its own when the container is replaced', function()
+    ensure_attached()
+    local old_client = ty_client().id
+    assert.is_true(require('rift.session').watching(), 'nothing is watching the container')
+
+    -- No `:RiftConnect`: the tooling container keeps the old container's
+    -- network namespace alive, so the server never exits and would not have
+    -- said anything.
+    local before = replace_container()
+
+    assert_followed(before, old_client)
+    assert.is_true(require('rift.session').watching(), 'the new container is not watched')
+  end)
+
+  it('re-binds and re-attaches on :RiftConnect when nothing is watching', function()
+    ensure_attached()
+    local old_client = ty_client().id
+    require('rift.session').unwatch()
+    assert.is_false(require('rift.session').watching())
+
+    local before = replace_container()
+    vim.cmd('RiftConnect')
+
+    assert_followed(before, old_client)
   end)
 
   it('never writes into the app container', function()

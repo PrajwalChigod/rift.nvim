@@ -82,6 +82,9 @@ end, {
   desc = "rift: disconnect and remove .rift.json and this project's cached data",
 })
 
--- No `VimLeavePre` autocmd, deliberately: Neovim closing each client's stdin
--- already kills its tooling container, so anything here would only slow the
--- quit down. Strays from an abnormal exit are the next session's job.
+-- No `VimLeavePre` autocmd for the servers, deliberately: Neovim closing each
+-- client's stdin already kills its tooling container, so anything here would
+-- only slow the quit down. Strays from an abnormal exit are the next
+-- session's job. (The one exception is in `session.watch`: the `docker events`
+-- follower is not a client, nothing closes its stdin, and killing it is
+-- instant.)

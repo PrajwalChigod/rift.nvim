@@ -147,6 +147,110 @@ describe('rift.docker', function()
     end)
   end)
 
+  describe('events()', function()
+    local cfg = { docker = { bin = 'docker', args = { '--context', 'default' } } }
+
+    --- Capture the `vim.system` call `events` makes and let the test push
+    --- stdout chunks and the exit through the callbacks it was given.
+    local function capture()
+      local seen = {}
+      local restore = stub_system(function(argv, opts, on_exit)
+        seen.argv, seen.opts, seen.on_exit = argv, opts, on_exit
+        return { kill = function() end }
+      end)
+      return seen, restore
+    end
+
+    local function wait_for(cond)
+      vim.wait(500, cond, 5)
+    end
+
+    it('follows die and destroy for exactly the bound container', function()
+      local seen, restore = capture()
+      docker.events(cfg, 'abc123', function() end, function() end)
+      restore()
+
+      assert.same({
+        'docker',
+        '--context',
+        'default',
+        'events',
+        '--filter',
+        'container=abc123',
+        '--filter',
+        'event=die',
+        '--filter',
+        'event=destroy',
+        '--format',
+        '{{json .}}',
+      }, seen.argv)
+    end)
+
+    it('reports each action once, whatever way stdout is chunked', function()
+      local seen, restore = capture()
+      local actions = {}
+      docker.events(cfg, 'abc123', function(action)
+        actions[#actions + 1] = action
+      end, function() end)
+      restore()
+
+      local die = '{"Type":"container","Action":"die","Actor":{"ID":"abc123"}}'
+      local destroy = '{"Type":"container","Action":"destroy","Actor":{"ID":"abc123"}}'
+      -- One line split in two, then two lines in one chunk.
+      seen.opts.stdout(nil, die:sub(1, 20))
+      seen.opts.stdout(nil, die:sub(21) .. '\n' .. destroy .. '\n')
+      wait_for(function()
+        return #actions == 2
+      end)
+
+      assert.same({ 'die', 'destroy' }, actions)
+    end)
+
+    it('reads the older `status` key and ignores lines it cannot decode', function()
+      local seen, restore = capture()
+      local actions = {}
+      docker.events(cfg, 'abc123', function(action)
+        actions[#actions + 1] = action
+      end, function() end)
+      restore()
+
+      seen.opts.stdout(nil, 'not json\n{"status":"die","id":"abc123"}\n[1,2]\n')
+      wait_for(function()
+        return #actions == 1
+      end)
+
+      assert.same({ 'die' }, actions)
+    end)
+
+    it('reports the exit with its stderr', function()
+      local seen, restore = capture()
+      local exited
+      docker.events(cfg, 'abc123', function() end, function(code, stderr)
+        exited = { code = code, stderr = stderr }
+      end)
+      restore()
+
+      seen.on_exit({ code = 1, signal = 0, stdout = '', stderr = 'daemon went away' })
+      wait_for(function()
+        return exited ~= nil
+      end)
+
+      assert.same({ code = 1, stderr = 'daemon went away' }, exited)
+    end)
+
+    it('returns nil and the error when the binary cannot be spawned', function()
+      local restore = stub_system(function()
+        error('ENOENT: no such file or directory')
+      end)
+      local ok, handle, err = pcall(docker.events, cfg, 'abc123', function() end, function() end)
+      restore()
+
+      assert.is_true(ok)
+      assert.is_nil(handle)
+      assert.is_truthy(err:find('ENOENT', 1, true))
+    end)
+  end)
+
   describe('unreachable()', function()
     it('tells an engine binary that cannot run from a daemon that is not running', function()
       -- Real wording, one per engine and version.

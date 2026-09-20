@@ -267,6 +267,17 @@ function M.check()
     })
   end
 
+  -- Only a Neovim that connected has anything to watch with.
+  if session.current() then
+    if session.watching() then
+      health.ok('watching container for changes')
+    else
+      health.warn('not watching the container for changes', {
+        'a recreated container is only noticed by :RiftConnect',
+      })
+    end
+  end
+
   local mount = container.project_mount(app, root)
   if mount then
     health.ok(string.format('`%s` mounts the project at %s', app.name, mount.destination))

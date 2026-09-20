@@ -8,6 +8,7 @@ local guard = require('rift.lsp.guard')
 local lsp = require('rift.lsp')
 local lsp_health = require('rift.lsp.health')
 local run = require('rift.run')
+local session = require('rift.session')
 local H = require('tests.helpers')
 
 local IMAGE = 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
@@ -450,6 +451,59 @@ describe('rift.health', function()
       assert.equals(1, #matching('bound to `myapp%-app%-1`'))
       assert.equals(1, #matching('mounts the project at /app'))
       assert.equals(1, #matching('no stray tooling containers'))
+    end)
+
+    describe('the container watcher', function()
+      local original_current, original_watching
+
+      before_each(function()
+        original_current, original_watching = session.current, session.watching
+        assert.is_true(config.save(root, bound_config()))
+      end)
+
+      after_each(function()
+        session.current, session.watching = original_current, original_watching
+      end)
+
+      it('is reported while this Neovim is connected and watching', function()
+        session.current = function()
+          return { root = root }
+        end
+        session.watching = function()
+          return true
+        end
+
+        health.check()
+
+        assert.equals(1, #matching('watching container for changes'))
+        assert.equals(0, #matching('not watching'))
+      end)
+
+      it('warns, with the way out, when connected but not watching', function()
+        session.current = function()
+          return { root = root }
+        end
+        session.watching = function()
+          return false
+        end
+
+        health.check()
+
+        local warning = matching('not watching the container')
+        assert.equals(1, #warning)
+        assert.equals(':RiftConnect', warning[1].advice[1]:match(':RiftConnect'))
+      end)
+
+      it('says nothing when this Neovim has not connected', function()
+        session.current = function()
+          return nil
+        end
+
+        health.check()
+
+        assert.equals(0, #matching('watching'))
+        assert.equals(0, #matching('not watching'))
+      end)
     end)
 
     it('warns about a stopped container without calling it an error', function()

@@ -132,6 +132,71 @@ function M.run(cfg, args, opts)
   return M.exec(M.argv(cfg, unpack(args)), opts)
 end
 
+--- Follow the engine's `die` and `destroy` events for one container, in the
+--- background, until the returned handle is killed or the CLI exits.
+---
+--- The events come out as JSON lines because `{{.Status}}`, the obvious
+--- format, is gone from the event type in current Docker. The action sits
+--- under `Action`, or under `status` in what older engines and podman print.
+--- A line that is not an event object is skipped.
+---
+--- Both callbacks run scheduled, never in a fast context, and `on_exit` also
+--- follows a `kill`: a caller that stopped the process on purpose has to
+--- recognise its own exit.
+---@param cfg table
+---@param id string the full container id; a short one matches nothing
+---@param on_action fun(action: string)
+---@param on_exit fun(code: integer, stderr: string)
+---@return vim.SystemObj? handle
+---@return string? err when the binary could not be run
+function M.events(cfg, id, on_action, on_exit)
+  local argv = M.argv(
+    cfg,
+    'events',
+    '--filter',
+    'container=' .. id,
+    '--filter',
+    'event=die',
+    '--filter',
+    'event=destroy',
+    '--format',
+    '{{json .}}'
+  )
+  log.debug('rift.docker: ' .. table.concat(argv, ' '))
+
+  -- A chunk can end mid-line and can hold several lines.
+  local pending = ''
+  local ok, handle = pcall(vim.system, argv, {
+    text = true,
+    stdout = function(_, data)
+      if not data then
+        return
+      end
+      pending = pending .. data
+      local lines = vim.split(pending, '\n', { plain = true })
+      pending = table.remove(lines)
+      for _, line in ipairs(lines) do
+        local decoded_ok, event = pcall(vim.json.decode, line)
+        local action = decoded_ok and type(event) == 'table' and (event.Action or event.status)
+        if type(action) == 'string' then
+          vim.schedule(function()
+            on_action(action)
+          end)
+        end
+      end
+    end,
+  }, function(result)
+    vim.schedule(function()
+      on_exit(result.code, result.stderr or '')
+    end)
+  end)
+
+  if not ok then
+    return nil, tostring(handle)
+  end
+  return handle, nil
+end
+
 --- `docker ps` as rows of fields.
 ---
 --- `fields` are Go template expressions (`'.ID'`, `'.Label "rift.session"'`)

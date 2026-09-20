@@ -229,6 +229,152 @@ local function cancel_reconnect()
   end
 end
 
+--- How long to wait before starting `docker events` again after it exits.
+--- A function so tests can shorten it.
+---@return integer milliseconds
+function M.watch_restart_delay()
+  return 5000
+end
+
+--- The `docker events` process following the bound container, or nil:
+--- `{ cfg, id, root, handle?, debounce?, restart?, exits }`. `handle` is nil
+--- while a restart is waiting; `exits` holds when it has exited lately.
+local watcher = nil
+
+local WATCH_GROUP = 'rift.watch'
+
+--- Whether the container is being watched for a stop or a removal.
+---@return boolean
+function M.watching()
+  return watcher ~= nil and watcher.handle ~= nil
+end
+
+--- Stop a timer without leaving it to fire, or to leak.
+---@param timer uv.uv_timer_t?
+local function drop_timer(timer)
+  if timer and not timer:is_closing() then
+    timer:stop()
+    timer:close()
+  end
+end
+
+--- Stop watching. The process is killed rather than left to notice: Neovim
+--- does not reap its children on exit, and a `docker events` that is never
+--- read again would outlive it.
+function M.unwatch()
+  local w = watcher
+  watcher = nil
+  pcall(vim.api.nvim_del_augroup_by_name, WATCH_GROUP)
+  if not w then
+    return
+  end
+  drop_timer(w.debounce)
+  drop_timer(w.restart)
+  if w.handle then
+    pcall(w.handle.kill, w.handle, 15)
+  end
+end
+
+--- One `die` or `destroy` on the bound container. A recreate says both, a
+--- moment apart, and the replacement is not there yet: wait, then connect
+--- once, which resolves whatever the container is by then.
+---@param w table
+---@param action string
+local function on_container_event(w, action)
+  if watcher ~= w or (action ~= 'die' and action ~= 'destroy') or w.debounce then
+    return
+  end
+  log.debug(string.format('rift: container %s reported %s', w.id, action))
+  w.debounce = vim.defer_fn(function()
+    w.debounce = nil
+    if watcher ~= w then
+      return
+    end
+    M.enqueue('connect:' .. w.root, function()
+      M.connect(w.root)
+    end)
+  end, M.reconnect_delay())
+end
+
+local start_watcher
+
+--- The events process ended. The daemon restarting, or the CLI being
+--- killed, both end up here; a few restarts are worth trying and then it is
+--- not worth a loop.
+---@param w table
+---@param code integer?
+---@param detail string
+local function on_watcher_exit(w, code, detail)
+  if watcher ~= w then
+    return
+  end
+  w.handle = nil
+  log.debug(string.format('rift: docker events exited (%s): %s', tostring(code), vim.trim(detail)))
+
+  local now = vim.uv.now()
+  w.exits = vim.tbl_filter(function(at)
+    return now - at <= RETRY_WINDOW_MS
+  end, w.exits)
+  w.exits[#w.exits + 1] = now
+
+  if #w.exits >= MAX_RETRIES then
+    M.unwatch()
+    log.warn('rift: not watching the container for changes; run :RiftConnect after a recreate')
+    return
+  end
+
+  w.restart = vim.defer_fn(function()
+    w.restart = nil
+    start_watcher(w)
+  end, M.watch_restart_delay())
+end
+
+---@param w table
+start_watcher = function(w)
+  if watcher ~= w then
+    return
+  end
+  local handle, err = docker.events(w.cfg, w.id, function(action)
+    on_container_event(w, action)
+  end, function(code, stderr)
+    on_watcher_exit(w, code, stderr)
+  end)
+  if not handle then
+    on_watcher_exit(w, nil, err or '')
+    return
+  end
+  w.handle = handle
+end
+
+--- Watch `app` for a stop or a removal, so a container that is recreated
+--- under a running session is noticed at once. A server exiting is the other
+--- way it is noticed, but a tooling container that joined the old container's
+--- network namespace keeps that alive, and never exits.
+---
+--- Idempotent for the container already watched. Anything else replaces the
+--- watcher, and a watcher that gave up starts again with a fresh budget.
+---@param cfg table
+---@param app table from `container.inspect`
+---@param root string host project path
+function M.watch(cfg, app, root)
+  if watcher and watcher.id == app.id and watcher.root == root then
+    watcher.cfg = cfg
+    return
+  end
+  M.unwatch()
+
+  watcher = { cfg = cfg, id = app.id, root = root, exits = {} }
+  -- Neovim leaves its children running on exit. Killing one is instant, so
+  -- unlike stopping the servers it costs the quit nothing.
+  vim.api.nvim_create_autocmd('VimLeavePre', {
+    group = vim.api.nvim_create_augroup(WATCH_GROUP, { clear = true }),
+    callback = function()
+      M.unwatch()
+    end,
+  })
+  start_watcher(watcher)
+end
+
 --- Servers rift is about to stop on purpose, and until when. A stopped
 --- server exits 143, which is indistinguishable from a crash at the
 --- `on_exit` callback; without this a `docker compose restart` would spend
@@ -590,6 +736,7 @@ function M.bind(cfg, app, root)
   })
 
   local attached = ensure_servers(cfg, app, root)
+  M.watch(cfg, app, root)
 
   log.debug(string.format('rift: bound %s to %s (%d servers)', root, app.name, attached))
   return attached
@@ -815,6 +962,9 @@ function M.connect(root, opts)
     -- has not moved, so the session is otherwise good -- put back only what
     -- is missing.
     ensure_servers(cfg, app, root)
+    -- Not needed when the id held, but a watcher that gave up is armed again
+    -- by the `:RiftConnect` its message asks for.
+    M.watch(cfg, app, root)
   else
     M.bind(cfg, app, root)
   end
@@ -860,6 +1010,7 @@ function M.disconnect(root)
   local bound = state ~= nil
 
   cancel_reconnect()
+  M.unwatch()
   local stopped = stop_clients()
   -- A disconnect before the startup connect finished: whatever was held
   -- goes back to the user's config.
