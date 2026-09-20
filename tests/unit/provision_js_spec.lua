@@ -34,7 +34,7 @@ local scratch = H.scratch
 
 describe('rift.provision js_bundle', function()
   local cache, fixtures, original_system, original_cache_dir, original_libc
-  local curls
+  local curls, tools
   --- What `provision.libc` answers for the image: `gnu` unless a test says.
   local libc
 
@@ -57,12 +57,37 @@ describe('rift.provision js_bundle', function()
     return archive
   end
 
-  --- Serve `curl` from fixtures: a registry lookup answers JSON, a download
-  --- copies the archive into place. Everything else runs for real.
-  ---@param opts { registry: table?, archive: string?, fail: boolean? }
+  ---@param path string
+  ---@param bits string
+  ---@return string
+  local function digest(path, bits)
+    return original_system({ 'shasum', '-a', bits, path }):wait().stdout:match('^(%x+)')
+  end
+
+  --- A `SHASUMS256.txt` as nodejs.org publishes it, listing `archive`'s hash
+  --- under the name of every Node tarball rift could ask for.
+  ---@param archive string
+  ---@return string
+  local function node_sums(archive)
+    local hash = digest(archive, '256')
+    local lines = {}
+    for _, platform in ipairs({ ARM, AMD }) do
+      for _, musl in ipairs({ false, true }) do
+        lines[#lines + 1] = hash .. '  ' .. vim.fs.basename(node.url(platform, musl))
+      end
+    end
+    return table.concat(lines, '\n') .. '\n'
+  end
+
+  --- Serve `curl` from fixtures: a registry lookup answers JSON, Node's
+  --- `SHASUMS256.txt` answers `sums` or the archive's real hash, a download
+  --- copies the archive into place. Everything else runs for real, and is
+  --- recorded in `tools`.
+  ---@param opts { registry: table?, archive: string?, fail: boolean?, sums: string? }
   local function stub_curl(opts)
     vim.system = function(argv, ...)
       if argv[1] ~= 'curl' then
+        tools[#tools + 1] = argv
         return original_system(argv, ...)
       end
       curls[#curls + 1] = argv
@@ -82,6 +107,8 @@ describe('rift.provision js_bundle', function()
           vim.fn.mkdir(vim.fs.dirname(dest), 'p')
           vim.uv.fs_copyfile(opts.archive, dest)
         end
+      elseif argv[#argv]:match('/SHASUMS256%.txt$') and (opts.sums or opts.archive) then
+        stdout = opts.sums or node_sums(opts.archive)
       elseif opts.registry then
         stdout = vim.json.encode(opts.registry)
       else
@@ -114,7 +141,7 @@ describe('rift.provision js_bundle', function()
   before_each(function()
     cache, fixtures = scratch(), scratch()
     vim.fn.mkdir(cache .. '/bin/linux-arm64', 'p')
-    curls = {}
+    curls, tools = {}, {}
     libc = 'gnu'
 
     original_system = vim.system
@@ -217,7 +244,8 @@ describe('rift.provision js_bundle', function()
 
       assert.is_nil(err)
       assert.equals(cache .. '/bin/linux-arm64/node', bin)
-      assert.equals(before + 1, #curls)
+      -- SHASUMS256.txt and the tarball.
+      assert.equals(before + 2, #curls)
       assert.equals(
         'versions/node/musl/' .. node.VERSION .. '/bin/node',
         vim.uv.fs_readlink(cache .. '/bin/linux-arm64/node')
@@ -248,8 +276,64 @@ describe('rift.provision js_bundle', function()
       assert.equals(before, #curls)
     end)
 
+    it('extracts into a directory of its own, then moves it into place', function()
+      stub_curl({ archive = node_tarball('arm64') })
+
+      node.ensure(ctx())
+
+      -- The checksum runs first; the extraction is the `tar`.
+      local tar = vim.tbl_filter(function(argv)
+        return argv[1] == 'tar'
+      end, tools)[1]
+      assert.equals(
+        string.format(
+          '%s/bin/linux-arm64/versions/node/gnu/.%s.%d',
+          cache,
+          node.VERSION,
+          vim.fn.getpid()
+        ),
+        tar[H.index_of(tar, '-C') + 1]
+      )
+      assert.same({ node.VERSION }, vim.fn.readdir(cache .. '/bin/linux-arm64/versions/node/gnu'))
+    end)
+
+    it('checks the tarball against SHASUMS256.txt beside it', function()
+      stub_curl({ archive = node_tarball('arm64') })
+
+      node.ensure(ctx())
+
+      assert.equals(
+        string.format('https://nodejs.org/dist/v%s/SHASUMS256.txt', node.VERSION),
+        curls[1][#curls[1]]
+      )
+    end)
+
+    it('rejects a tarball SHASUMS256.txt disagrees with, and links nothing', function()
+      local archive = node_tarball('arm64')
+      stub_curl({
+        archive = archive,
+        sums = node_sums(archive):gsub('%x+  ', string.rep('0', 64) .. '  '),
+      })
+
+      local bin, err = node.ensure(ctx())
+
+      assert.is_nil(bin)
+      assert.is_truthy(err:find('sha256 mismatch', 1, true), err)
+      assert.equals(0, vim.fn.filereadable(cache .. '/bin/linux-arm64/node'))
+      assert.equals(0, vim.fn.isdirectory(cache .. '/bin/linux-arm64/versions/node/gnu'))
+    end)
+
+    it('refuses a tarball SHASUMS256.txt does not list', function()
+      stub_curl({ archive = node_tarball('arm64'), sums = 'abc  something-else.tar.xz\n' })
+
+      local bin, err = node.ensure(ctx())
+
+      assert.is_nil(bin)
+      assert.is_truthy(err:find('SHASUMS256.txt', 1, true), err)
+    end)
+
     it('reports a failed download rather than leaving a broken link', function()
-      stub_curl({ fail = true })
+      stub_curl({ fail = true, sums = node_sums(node_tarball('arm64')) })
 
       local bin, err = node.ensure(ctx())
 
@@ -266,17 +350,45 @@ describe('rift.provision js_bundle', function()
   end)
 
   describe('resolve()', function()
+    it('says when the registry cannot be reached', function()
+      vim.system = function(argv, ...)
+        if argv[1] ~= 'curl' then
+          return original_system(argv, ...)
+        end
+        return {
+          wait = function()
+            return {
+              code = 6,
+              stdout = '',
+              stderr = 'curl: (6) Could not resolve host: registry.npmjs.org',
+            }
+          end,
+        }
+      end
+
+      local version, _, err = js_bundle.resolve('pyright', 'latest')
+
+      assert.is_nil(version)
+      assert.is_truthy(err:find('npm lookup failed', 1, true), err)
+      assert.is_truthy(err:find('could not reach registry.npmjs.org', 1, true), err)
+      assert.is_truthy(err:find('network', 1, true), err)
+    end)
+
     it('reads the version and tarball out of the registry', function()
       stub_curl({
-        registry = { version = '1.1.414', dist = { tarball = 'https://x/pyright-1.1.414.tgz' } },
+        registry = {
+          version = '1.1.414',
+          dist = { tarball = 'https://x/pyright-1.1.414.tgz', shasum = 'abc' },
+        },
       })
 
-      local version, tarball_url, err = js_bundle.resolve('pyright', 'latest')
+      local version, dist, err = js_bundle.resolve('pyright', 'latest')
 
       assert.is_nil(err)
       assert.equals('1.1.414', version)
-      assert.equals('https://x/pyright-1.1.414.tgz', tarball_url)
+      assert.equals('https://x/pyright-1.1.414.tgz', dist.tarball)
       assert.is_truthy(curls[1][#curls[1]]:find('registry.npmjs.org/pyright/latest', 1, true))
+      assert.equals('abc', dist.shasum)
     end)
 
     it('reports a registry answer it cannot use', function()
@@ -299,12 +411,19 @@ describe('rift.provision js_bundle', function()
     end
 
     --- Serve both the node tarball and the npm one from a single stub.
-    local function stub_both(npm)
+    --- `shasum` is what the registry publishes for the npm tarball.
+    ---@param npm string?
+    ---@param shasum string?
+    local function stub_both(npm, shasum)
       local node_archive = node_tarball('arm64')
-      local registry = { version = '1.1.414', dist = { tarball = 'https://x/pyright.tgz' } }
+      local registry = {
+        version = '1.1.414',
+        dist = { tarball = 'https://x/pyright.tgz', shasum = shasum },
+      }
 
       vim.system = function(argv, ...)
         if argv[1] ~= 'curl' then
+          tools[#tools + 1] = argv
           return original_system(argv, ...)
         end
         curls[#curls + 1] = argv
@@ -326,6 +445,8 @@ describe('rift.provision js_bundle', function()
           else
             code = 22
           end
+        elseif url:match('/SHASUMS256%.txt$') then
+          stdout = node_sums(node_archive)
         else
           stdout = vim.json.encode(registry)
         end
@@ -370,6 +491,41 @@ describe('rift.provision js_bundle', function()
         0,
         vim.fn.isdirectory(cache .. '/bin/linux-arm64/versions/pyright/1.1.414/package')
       )
+    end)
+
+    it('extracts the bundle into a directory of its own, then moves it into place', function()
+      stub_both(npm_tarball('langserver.index.js'))
+
+      js_bundle.ensure(ctx())
+
+      local tar = tools[#tools]
+      assert.equals(
+        string.format('%s/bin/linux-arm64/versions/pyright/.1.1.414.%d', cache, vim.fn.getpid()),
+        tar[H.index_of(tar, '-C') + 1]
+      )
+      assert.same({ '1.1.414' }, vim.fn.readdir(cache .. '/bin/linux-arm64/versions/pyright'))
+    end)
+
+    it('installs a tarball whose sha1 matches dist.shasum', function()
+      local archive = npm_tarball('langserver.index.js')
+      stub_both(archive, digest(archive, '1'))
+
+      local bin, err = js_bundle.ensure(ctx())
+
+      assert.is_nil(err)
+      assert.is_truthy(bin)
+    end)
+
+    it('rejects a tarball whose sha1 does not match dist.shasum, and links nothing', function()
+      stub_both(npm_tarball('langserver.index.js'), string.rep('0', 40))
+
+      local bin, err = js_bundle.ensure(ctx())
+
+      assert.is_nil(bin)
+      assert.is_truthy(err:find('sha1 mismatch', 1, true), err)
+      assert.equals(0, vim.fn.isdirectory(cache .. '/bin/linux-arm64/lib/js/pyright'))
+      assert.equals(0, vim.fn.isdirectory(cache .. '/bin/linux-arm64/versions/pyright'))
+      assert.same({}, vim.fn.glob(cache .. '/downloads/*.tgz', false, true))
     end)
 
     it('refuses a package that does not contain the entry it declares', function()

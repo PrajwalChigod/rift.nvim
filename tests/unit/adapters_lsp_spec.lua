@@ -976,6 +976,39 @@ describe('rift.lsp', function()
     assert.is_truthy(notifications[#notifications].msg:find('ty', 1, true))
   end)
 
+  it('reports a failed download once', function()
+    stub_system()
+    stub_lsp()
+    -- The release lookup answers; the download itself fails.
+    local stubbed = vim.system
+    vim.system = function(argv, ...)
+      if argv[1] == 'curl' then
+        -- The download, not the release lookup, which also names `-o`.
+        local failed = vim.tbl_contains(argv, '-o') and not vim.tbl_contains(argv, '-I')
+        local answer = argv[#argv]:match('%.sha256$') and string.rep('a', 64)
+          or '302 https://github.com/astral-sh/ty/releases/tag/v0.0.79'
+        return {
+          wait = function()
+            return {
+              code = failed and 22 or 0,
+              stdout = failed and '' or answer,
+              stderr = failed and 'curl: (22) 404' or '',
+            }
+          end,
+        }
+      end
+      return stubbed(argv, ...)
+    end
+
+    assert.is_false(lsp.attach(cfg(), APP, ROOT, 'ty'))
+
+    local errors = vim.tbl_filter(function(n)
+      return n.level == vim.log.levels.ERROR
+    end, notifications)
+    assert.equals(1, #errors, vim.inspect(errors))
+    assert.is_truthy(errors[1].msg:find('download failed', 1, true))
+  end)
+
   it('refuses an unsupported image platform before touching the network', function()
     stub_system()
     stub_lsp()

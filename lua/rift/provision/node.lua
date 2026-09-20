@@ -61,6 +61,35 @@ function M.url(platform, musl)
   )
 end
 
+--- The sha256 the release publishes for the tarball at `url`, from the
+--- `SHASUMS256.txt` beside it -- nodejs.org and unofficial-builds both keep
+--- one per release, a line of `<hex>  <file>` per artifact.
+---@param url string
+---@return table? sums
+---@return string? err
+function M.checksum(url)
+  local base, name = url:match('^(.*)/([^/]+)$')
+  local sums_url = base .. '/SHASUMS256.txt'
+  local body, err = provision.fetch(sums_url)
+  if not body then
+    return nil, err
+  end
+  for line in vim.gsplit(body, '\n', { plain = true }) do
+    local hex, file = line:match('^(%x+)%s+%*?(%S+)%s*$')
+    if file == name and #hex == 64 then
+      return { sha256 = hex }, nil
+    end
+  end
+  return nil, string.format('%s does not list %s', sums_url, name)
+end
+
+--- Host tools installing Node needs. `xz` is `provision.host_tools`' to
+--- drop off Linux.
+---@return string[]
+function M.host_tools()
+  return { 'curl', 'tar', 'xz', 'shasum' }
+end
+
 --- Make sure `<bin_dir>/node` exists for this image's platform and libc.
 ---@param ctx rift.provision.Ctx
 ---@return string? host_bin
@@ -93,33 +122,41 @@ function M.ensure(ctx)
     )
   )
 
-  local archive = ctx.downloads .. '/' .. vim.fs.basename(url)
-  local ok, derr = provision.download(url, archive)
+  local sums, cerr = M.checksum(url)
+  if not sums then
+    return nil, 'rift: ' .. cerr
+  end
+
+  local archive = provision.download_path(ctx.downloads, vim.fs.basename(url))
+  local ok, derr = provision.download(url, archive, { checksum = sums })
   if not ok then
     return nil, 'rift: ' .. derr
   end
 
-  -- A fresh dir every time: a half-extracted one from an earlier failure
-  -- must not be mistaken for a complete install.
   local dir = string.format('%s/versions/node/%s/%s', ctx.bin_dir, libc, M.VERSION)
-  vim.fn.delete(dir, 'rf')
-  vim.fn.mkdir(dir, 'p')
+  local tmp = provision.stage_version(dir)
 
   -- `strip = 1` drops the `node-v<ver>-linux-<arch>/` wrapper, so the
   -- binary lands at a path that does not name the platform.
-  local xok, xerr = provision.extract(archive, dir, 1)
+  local xok, xerr = provision.extract(archive, tmp, 1)
   vim.fn.delete(archive)
   if not xok then
+    vim.fn.delete(tmp, 'rf')
     return nil, 'rift: ' .. xerr
   end
 
-  local found = dir .. '/bin/node'
-  if not vim.uv.fs_stat(found) then
+  if not vim.uv.fs_stat(tmp .. '/bin/node') then
+    vim.fn.delete(tmp, 'rf')
     return nil, string.format('rift: %s did not contain bin/node', url)
   end
 
+  local mok, merr = provision.commit_version(tmp, dir, 'bin/node')
+  if not mok then
+    return nil, 'rift: ' .. merr
+  end
+
   -- The container may run as a different user than the host.
-  vim.uv.fs_chmod(found, 493) -- 0755
+  vim.uv.fs_chmod(dir .. '/bin/node', 493) -- 0755
 
   local lok, lerr =
     provision.link(link, string.format('versions/node/%s/%s/bin/node', libc, M.VERSION))

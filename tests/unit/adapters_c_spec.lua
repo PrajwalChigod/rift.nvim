@@ -232,7 +232,8 @@ describe('rift.adapters.lsp.clangd', function()
             dest = argv[i + 1]
           end
         end
-        if dest then
+        -- `-I` is the release lookup, which also names `-o /dev/null`.
+        if dest and not vim.tbl_contains(argv, '-I') then
           vim.fn.mkdir(vim.fs.dirname(dest), 'p')
           vim.uv.fs_copyfile(archive, dest)
           return {
@@ -243,7 +244,11 @@ describe('rift.adapters.lsp.clangd', function()
         end
         return {
           wait = function()
-            return { code = 0, stdout = vim.json.encode({ tag_name = '22.1.6' }), stderr = '' }
+            return {
+              code = 0,
+              stdout = '302 https://github.com/clangd/clangd/releases/tag/22.1.6',
+              stderr = '',
+            }
           end,
         }
       end

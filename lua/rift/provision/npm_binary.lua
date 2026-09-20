@@ -40,6 +40,12 @@ function M.package_name(desc, platform)
   return string.format(desc.npm, platform.arch_npm)
 end
 
+--- Host tools installing `desc` needs.
+---@return string[]
+function M.host_tools()
+  return { 'curl', 'tar', 'shasum' }
+end
+
 --- The binary's path **inside the container**. The layout lives here rather
 --- than in the adapter, so a change to it is one edit.
 ---@param desc table the descriptor
@@ -133,40 +139,44 @@ function M.ensure(ctx)
   end
 
   local pkg = M.package_name(desc, ctx.platform)
-  local _, tarball, rerr = js_bundle.resolve(pkg, version)
-  if not tarball then
+  local _, dist, rerr = js_bundle.resolve(pkg, version)
+  if not dist then
     return nil, 'rift: cannot resolve ' .. pkg .. ': ' .. rerr
   end
 
   log.progress(string.format('rift: downloading %s %s for %s…', name, version, ctx.platform.id))
 
-  local archive = ctx.downloads .. '/' .. name .. '-' .. version .. '.tgz'
-  local ok, derr = provision.download(tarball, archive)
+  local archive = provision.download_path(ctx.downloads, name .. '-' .. version .. '.tgz')
+  local ok, derr =
+    provision.download(dist.tarball, archive, { checksum = js_bundle.checksum(dist) })
   if not ok then
     return nil, 'rift: ' .. derr
   end
 
-  -- A fresh dir every time: a half-extracted one from an earlier failure
-  -- must not be mistaken for a complete install.
   local dir = versions .. '/' .. version
-  vim.fn.delete(dir, 'rf')
-  vim.fn.mkdir(dir, 'p')
+  local tmp = provision.stage_version(dir)
 
   -- `strip = 1`: every npm tarball wraps its contents in `package/`.
-  local xok, xerr = provision.extract(archive, dir, 1)
+  local xok, xerr = provision.extract(archive, tmp, 1)
   vim.fn.delete(archive)
   if not xok then
+    vim.fn.delete(tmp, 'rf')
     return nil, 'rift: ' .. xerr
   end
 
-  local found = string.format('%s/%s/%s', dir, desc.subdir, desc.bin)
-  if not vim.uv.fs_stat(found) then
-    return nil,
-      string.format('rift: %s %s does not contain %s/%s', pkg, version, desc.subdir, desc.bin)
+  local relative = desc.subdir .. '/' .. desc.bin
+  if not vim.uv.fs_stat(tmp .. '/' .. relative) then
+    vim.fn.delete(tmp, 'rf')
+    return nil, string.format('rift: %s %s does not contain %s', pkg, version, relative)
+  end
+
+  local mok, merr = provision.commit_version(tmp, dir, relative)
+  if not mok then
+    return nil, 'rift: ' .. merr
   end
 
   -- The container may run as a different user than the host.
-  vim.uv.fs_chmod(found, 493) -- 0755
+  vim.uv.fs_chmod(dir .. '/' .. relative, 493) -- 0755
 
   local lok, lerr = install(ctx, version)
   if not lok then

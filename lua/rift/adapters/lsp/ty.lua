@@ -19,6 +19,8 @@ M.provision = {
   kind = 'static_binary',
   repo = 'astral-sh/ty',
   asset = 'ty-%s-unknown-linux-musl.tar.gz',
+  -- Every release asset has a `.sha256` beside it.
+  checksum = 'sha256_file',
   bin = 'ty',
 }
 

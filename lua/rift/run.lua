@@ -23,6 +23,24 @@ function M.cache_dir()
   return vim.fn.stdpath('cache') .. '/rift'
 end
 
+--- `mkdir -p` that survives another process creating the same directories
+--- at the same moment -- two Neovims on a cold cache. Vim's checks each
+--- component, then creates it, and raises E739 when it loses that race; the
+--- component is then there, so trying again goes on past it.
+---@param dir string
+function M.mkdir(dir)
+  for _ = 1, 5 do
+    local ok, err = pcall(vim.fn.mkdir, dir, 'p')
+    if vim.fn.isdirectory(dir) == 1 then
+      return
+    end
+    if not ok and not tostring(err):find('E739', 1, true) then
+      error(err, 0)
+    end
+  end
+  vim.fn.mkdir(dir, 'p')
+end
+
 --- Host dir bind-mounted read-only at `/opt/rift`, for the **image's**
 --- platform rather than the host's: on Apple Silicon a `linux/amd64` image
 --- under Rosetta needs amd64 binaries. An image whose platform could not be
@@ -37,7 +55,7 @@ function M.bin_mount(app)
     platform = 'unknown'
   end
   local dir = M.cache_dir() .. '/bin/' .. platform
-  vim.fn.mkdir(dir, 'p')
+  M.mkdir(dir)
   return dir
 end
 
@@ -264,7 +282,7 @@ function M.envfile(_cfg, app, extra, opts)
     error('rift.run: envfile needs opts.project and opts.server')
   end
   local dir = M.env_dir(opts.project, app.id)
-  vim.fn.mkdir(dir, 'p')
+  M.mkdir(dir)
   local path = dir .. '/' .. M.sanitise(opts.server)
 
   local lines = {}

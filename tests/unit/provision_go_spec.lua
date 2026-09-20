@@ -217,6 +217,20 @@ describe('rift.provision.go_install', function()
     assert.equals('https://proxy.golang.org/golang.org/x/tools/gopls/@latest', url)
   end)
 
+  it('says when the module proxy cannot be reached', function()
+    local original = provision.exec
+    provision.exec = function()
+      return '', 6, 'curl: (6) Could not resolve host: proxy.golang.org'
+    end
+
+    local version, err = go_install.resolve('golang.org/x/tools/gopls', 'latest')
+
+    provision.exec = original
+    assert.is_nil(version)
+    assert.is_truthy(err:find('module lookup failed', 1, true), err)
+    assert.is_truthy(err:find('could not reach proxy.golang.org', 1, true), err)
+  end)
+
   it('reports a proxy answer that carries no version', function()
     local original = provision.exec
     provision.exec = function()
@@ -319,6 +333,25 @@ describe('rift.provision.ensure(go_install)', function()
     assert.equals('/tmp/go', env.GOPATH)
   end)
 
+  it('builds into a directory of its own, then moves it into place', function()
+    local argvs
+    argvs, restore = stub_build({ produce = true })
+
+    provision.ensure(cfg(), APP, ADAPTER)
+
+    local out
+    for i, a in ipairs(argvs[1]) do
+      if a == '-v' then
+        out = argvs[1][i + 1]:match('^(.*):/out$') or out
+      end
+    end
+    assert.equals(
+      string.format('%s/bin/linux-amd64/versions/gopls/.v0.23.0.%d', cache, vim.fn.getpid()),
+      out
+    )
+    assert.same({ 'v0.23.0' }, vim.fn.readdir(cache .. '/bin/linux-amd64/versions/gopls'))
+  end)
+
   it('links the built binary into the mount root', function()
     _, restore = stub_build({ produce = true })
 
@@ -367,10 +400,10 @@ describe('rift.provision.ensure(go_install)', function()
 
     assert.is_nil(server_bin)
     assert.is_truthy(err:match('module lookup disabled'), err)
-    assert.equals(
-      0,
-      vim.fn.isdirectory(cache .. '/bin/linux-amd64/versions/gopls/v0.23.0'),
-      'a failed build left its version dir behind'
+    assert.same(
+      {},
+      vim.fn.readdir(cache .. '/bin/linux-amd64/versions/gopls'),
+      'a failed build left a directory behind'
     )
   end)
 

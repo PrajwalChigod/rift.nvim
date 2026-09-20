@@ -34,6 +34,9 @@ end
 
 describe('rift.health', function()
   local root, cache, report, docker_calls, docker_responses, resolved_app, resolve_err
+  --- Host tools `vim.fn.executable` reports missing: none unless a test says,
+  --- so no test depends on what this machine has installed.
+  local missing
   local originals = {}
 
   --- Every line the check emitted, in order. `vim.health`'s functions are
@@ -104,9 +107,16 @@ describe('rift.health', function()
       settings_files = health.settings_files,
       attached = lsp.attached,
       requires = adapters_ty.requires,
+      executable = vim.fn.executable,
+      has = vim.fn.has,
     }
 
     stub_health()
+
+    missing = {}
+    vim.fn.executable = function(bin)
+      return missing[bin] and 0 or 1
+    end
 
     docker.run = function(_, args)
       docker_calls[#docker_calls + 1] = args
@@ -146,6 +156,8 @@ describe('rift.health', function()
     health.settings_files = originals.settings_files
     lsp.attached = originals.attached
     adapters_ty.requires = originals.requires
+    vim.fn.executable = originals.executable
+    vim.fn.has = originals.has
   end)
 
   describe('synchronized_dirs()', function()
@@ -198,8 +210,8 @@ describe('rift.health', function()
 
       health.check()
 
-      -- The version line, then the one error.
-      assert.equals(2, #lines())
+      -- The version line, the host tools, then the one error.
+      assert.equals(3, #lines())
       assert.equals(1, #lines('error'))
       assert.equals(1, #matching('rift%.nvim ' .. vim.pesc(require('rift').version)))
       assert.equals(1, #matching('Cannot connect to the Docker daemon'))
@@ -215,7 +227,7 @@ describe('rift.health', function()
     it('reports an unbound project in a handful of lines, none red', function()
       health.check()
 
-      assert.is_true(#lines() >= 4 and #lines() <= 5)
+      assert.is_true(#lines() >= 5 and #lines() <= 6)
       assert.same({}, lines('error'))
       assert.same({}, lines('warn'))
       assert.equals(1, #matching('not bound; run :RiftInit'))
@@ -277,6 +289,68 @@ describe('rift.health', function()
 
       assert.equals(1, #lines('error'))
       assert.equals(1, #matching('run%.extra_args: expected a list of strings'))
+    end)
+
+    it('says in one line that every host tool is there', function()
+      health.check()
+
+      assert.equals(1, #matching('host tools'))
+      assert.equals('ok', matching('host tools')[1].level)
+      assert.same({}, lines('warn'))
+    end)
+
+    it('warns about a missing host tool, naming the servers that need it', function()
+      missing.unzip = true
+
+      health.check()
+
+      local warned = matching('`unzip`')
+      assert.equals(1, #warned)
+      assert.equals('warn', warned[1].level)
+      assert.is_truthy(warned[1].msg:find('clangd', 1, true), warned[1].msg)
+      assert.is_nil(warned[1].msg:find('biome', 1, true), warned[1].msg)
+      assert.equals(0, #matching('host tools present'))
+    end)
+
+    it('accepts sha256sum where shasum is missing', function()
+      missing.shasum = true
+
+      health.check()
+
+      assert.equals(0, #matching('`shasum`'))
+      missing['sha256sum'] = true
+      report = {}
+
+      health.check()
+
+      assert.equals(1, #matching('`shasum`'))
+    end)
+
+    it('does not ask for xz off Linux, where tar reads it itself', function()
+      vim.fn.has = function(feature)
+        if feature == 'linux' then
+          return 0
+        end
+        return originals.has(feature)
+      end
+      missing.xz = true
+
+      health.check()
+
+      assert.equals(0, #matching('`xz`'))
+
+      vim.fn.has = function(feature)
+        if feature == 'linux' then
+          return 1
+        end
+        return originals.has(feature)
+      end
+      report = {}
+
+      health.check()
+
+      assert.equals(1, #matching('`xz`'))
+      assert.is_truthy(matching('`xz`')[1].msg:find('pyright', 1, true))
     end)
 
     it('warns when the daemon reports no init binary', function()

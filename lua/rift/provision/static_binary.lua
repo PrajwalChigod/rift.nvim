@@ -12,6 +12,10 @@
 ---
 --- Prefer musl-static assets: they run identically on Alpine, Debian and
 --- `scratch`, so libc never has to be detected.
+---
+--- `checksum = 'sha256_file'` when the project publishes `<asset>.sha256`
+--- beside each asset: the download is checked against it and refused on a
+--- mismatch. See `provision.release_checksum`.
 local log = require('rift.log')
 local provision = require('rift.provision')
 
@@ -33,6 +37,33 @@ function M.asset_name(desc, platform, tag)
     return desc.asset(vim.tbl_extend('force', platform, { tag = tag }))
   end
   return string.format(desc.asset, platform.arch_name)
+end
+
+--- A platform to name an asset for when no image is at hand: which host
+--- tools an adapter needs depends on the asset's suffix, and no adapter's
+--- suffix depends on the platform.
+local SAMPLE_PLATFORM = {
+  id = 'linux/amd64',
+  os = 'linux',
+  arch = 'amd64',
+  arch_name = 'x86_64',
+  arch_npm = 'x64',
+  libc = 'gnu',
+}
+
+--- Host tools installing `desc` needs, for `provision.host_tools`.
+---@param desc table
+---@return string[]
+function M.host_tools(desc)
+  local tools = { 'curl' }
+  local ok, asset = pcall(M.asset_name, desc, SAMPLE_PLATFORM, 'latest')
+  if ok and type(asset) == 'string' then
+    vim.list_extend(tools, provision.archive_tools(asset))
+  end
+  if desc.checksum then
+    tools[#tools + 1] = 'shasum'
+  end
+  return tools
 end
 
 ---@param ctx rift.provision.Ctx
@@ -67,63 +98,66 @@ function M.ensure(ctx)
 
   local asset, aerr = M.asset_name(desc, provision.platform_for(ctx), tag)
   if not asset then
-    local msg = string.format('rift: cannot install %s: %s', name, aerr or 'no asset')
-    log.error(msg)
-    return nil, msg
+    return nil, string.format('rift: cannot install %s: %s', name, aerr or 'no asset')
   end
 
   local url = string.format('https://github.com/%s/releases/download/%s/%s', desc.repo, tag, asset)
   log.progress(string.format('rift: downloading %s %s for %s…', name, tag, ctx.platform.id))
 
-  local archive = ctx.downloads .. '/' .. asset
-  local ok, derr = provision.download(url, archive)
+  local sums, cerr = provision.release_checksum(desc, url)
+  if cerr then
+    return nil, 'rift: ' .. cerr
+  end
+
+  local archive = provision.download_path(ctx.downloads, asset)
+  local ok, derr = provision.download(url, archive, { checksum = sums })
   if not ok then
-    log.error('rift: ' .. derr)
     return nil, 'rift: ' .. derr
   end
 
-  -- A fresh version dir every time: a half-extracted one from an earlier
-  -- failure must not be mistaken for a complete install.
   local dir = provision.version_dir(ctx, tag)
-  vim.fn.delete(dir, 'rf')
-  vim.fn.mkdir(dir, 'p')
+  local tmp = provision.stage_version(dir)
 
   local found
   if provision.is_archive(archive) then
-    local xok, xerr = provision.extract(archive, dir, desc.strip)
+    local xok, xerr = provision.extract(archive, tmp, desc.strip)
     if not xok then
       vim.fn.delete(archive)
-      log.error('rift: ' .. xerr)
+      vim.fn.delete(tmp, 'rf')
       return nil, 'rift: ' .. xerr
     end
-    found = provision.find_file(dir, desc.bin, 2)
+    found = provision.find_file(tmp, desc.bin, 2)
   elseif archive:match('%.gz$') then
     -- A bare gzipped executable rather than a tarball -- how rust-analyzer
     -- publishes its server. There is exactly one file in it and it is the
     -- binary, so it lands under the name the adapter asked for instead of
     -- the asset's long triple-suffixed one.
-    found = dir .. '/' .. desc.bin
+    found = tmp .. '/' .. desc.bin
     local gok, gerr = provision.gunzip(archive, found)
     if not gok then
       vim.fn.delete(archive)
-      log.error('rift: ' .. gerr)
+      vim.fn.delete(tmp, 'rf')
       return nil, 'rift: ' .. gerr
     end
   else
-    found = dir .. '/' .. desc.bin
+    found = tmp .. '/' .. desc.bin
     vim.uv.fs_rename(archive, found)
   end
   vim.fn.delete(archive)
 
   if not found or not vim.uv.fs_stat(found) then
-    local msg = string.format('rift: %s did not contain a `%s` binary', url, desc.bin)
-    log.error(msg)
-    return nil, msg
+    vim.fn.delete(tmp, 'rf')
+    return nil, string.format('rift: %s did not contain a `%s` binary', url, desc.bin)
   end
 
-  local installed, ierr = provision.install_bin(ctx, found)
+  local relative = found:sub(#tmp + 2)
+  local mok, merr = provision.commit_version(tmp, dir, relative)
+  if not mok then
+    return nil, 'rift: ' .. merr
+  end
+
+  local installed, ierr = provision.install_bin(ctx, dir .. '/' .. relative)
   if not installed then
-    log.error(ierr)
     return nil, ierr
   end
 

@@ -105,7 +105,7 @@ function M.project_dir(kind, root, scope)
   parts[#parts + 1] = key
 
   local dir = table.concat(parts, '/')
-  vim.fn.mkdir(dir, 'p')
+  run.mkdir(dir)
   -- The container runs as the app's user, whose uid need not be the host
   -- user's, and the server must be able to write here. rift's own cache
   -- directory, so the permission stays scoped to it.
@@ -193,7 +193,7 @@ end
 ---@return string container_dir
 function M.state_dir(server)
   local host = run.cache_dir() .. '/state/' .. server
-  vim.fn.mkdir(host, 'p')
+  run.mkdir(host)
   -- The container runs as the app's user, whose uid need not be the host
   -- user's, and the daemon must be able to write here or it never starts.
   -- rift's own cache directory, so the permission stays scoped to it.
@@ -272,31 +272,231 @@ function M.exec(argv, opts)
   return result.stdout or '', result.code, result.stderr or ''
 end
 
---- Download `url` to `dest`. Fails on HTTP errors (`-f`) and on an empty
---- file, which is what a redirect to an error page looks like.
+--- curl exit codes that mean no answer came back at all: the proxy or host
+--- name did not resolve (5, 6), the connection was refused (7), TLS failed
+--- to start (35), or it dropped before a reply (52, 55, 56). 28 is a
+--- timeout, or `download`'s stall limit.
+local NO_ANSWER =
+  { [5] = true, [6] = true, [7] = true, [35] = true, [52] = true, [55] = true, [56] = true }
+local TIMED_OUT = 28
+
+--- A sentence for a curl that got no answer from `url`'s host, or nil when
+--- the host answered -- an HTTP error keeps the caller's own message, and so
+--- does a curl that could not start (1, from `exec`).
+---
+--- An HTTP error is recognised by what curl says, not only by its code:
+--- `-f` exits 22 over HTTP/1.1 but 56 over HTTP/2 (curl 8, a real 404 from
+--- github.com), and 56 is otherwise a dropped connection.
+---
+--- For every network step rift takes, so an offline developer reads the
+--- same thing whichever server they installed, instead of `curl: (6)` in
+--- the middle of a URL.
 ---@param url string
----@param dest string
+---@param code integer curl's exit code
+---@param stderr string
+---@return string?
+function M.unreachable(url, code, stderr)
+  if stderr:find('returned error: %d%d%d') then
+    return nil
+  end
+  local host = url:match('^%a+://([^/]+)') or url
+  local said = vim.trim(stderr) ~= '' and vim.trim(stderr) or ('curl exited ' .. code)
+  local what
+  if NO_ANSWER[code] then
+    what = 'could not reach ' .. host
+  elseif code == TIMED_OUT then
+    what = 'the connection to ' .. host .. ' stalled or timed out'
+  else
+    return nil
+  end
+  return string.format(
+    '%s (%s); check the network connection, proxy or VPN, then run :RiftConnect',
+    what,
+    said
+  )
+end
+
+--- The body at `url`: the small text answers rift reads, such as a
+--- published checksum.
+---@param url string
+---@return string? body
+---@return string? err
+function M.fetch(url)
+  local stdout, code, stderr = M.exec({ 'curl', '-fsSL', '--retry', '2', url })
+  if code ~= 0 then
+    return nil,
+      string.format(
+        'fetching %s failed: %s',
+        url,
+        M.unreachable(url, code, stderr) or vim.trim(stderr)
+      )
+  end
+  return stdout, nil
+end
+
+--- The whole-download cap. Not what catches a dead link -- the stall limit
+--- below does that in half a minute -- but the bound on a slow one that is
+--- still moving: Node is ~30 MB and clangd's zip larger, and the 120 s every
+--- other host command gets killed both on a hotel connection.
+local DOWNLOAD_TIMEOUT_MS = 900000
+
+--- Give up when fewer than `STALL_BYTES` a second arrive for `STALL_SECONDS`.
+local STALL_SECONDS, STALL_BYTES = '30', '1024'
+
+--- Where this process downloads `name` under `downloads`.
+---
+--- The pid is in the name because the archive is deleted once it is
+--- unpacked: two Neovims on a cold cache sharing one name would write one
+--- download over the other, and the first to finish would delete the file
+--- the second is about to unpack. Prefixed, so the suffix `extract` goes by
+--- is untouched; beside a scoped package's own directory, so nothing is left
+--- behind once the file is gone.
+---@param downloads string
+---@param name string asset or tarball name, may contain `/`
+---@return string
+function M.download_path(downloads, name)
+  local path = downloads .. '/' .. name
+  return string.format('%s/%d-%s', vim.fs.dirname(path), vim.fn.getpid(), vim.fs.basename(path))
+end
+
+--- `shasum -a <bits>`, or coreutils' `sha<bits>sum` where perl's `shasum`
+--- is not installed. Either prints the hex digest first.
+local SHA_BITS = { sha1 = '1', sha256 = '256', sha512 = '512' }
+
+---@param bits string
+---@param path string
+---@return string[]?
+local function hash_argv(bits, path)
+  if vim.fn.executable('shasum') == 1 then
+    return { 'shasum', '-a', bits, path }
+  end
+  local coreutils = 'sha' .. bits .. 'sum'
+  if vim.fn.executable(coreutils) == 1 then
+    return { coreutils, path }
+  end
+  return nil
+end
+
+--- Check `path` against every digest in `sums`, all hex.
+---@param path string
+---@param sums { sha1: string?, sha256: string?, sha512: string? }?
 ---@return boolean ok
 ---@return string? err
-function M.download(url, dest)
-  vim.fn.mkdir(vim.fs.dirname(dest), 'p')
-  local _, code, stderr = M.exec({ 'curl', '-fsSL', '--retry', '2', '-o', dest, url })
+function M.verify(path, sums)
+  for algo, want in pairs(sums or {}) do
+    local bits = SHA_BITS[algo]
+    if not bits then
+      return false, 'unknown checksum algorithm ' .. tostring(algo)
+    end
+    local argv = hash_argv(bits, path)
+    if not argv then
+      return false, string.format('neither shasum nor sha%ssum is installed to check it', bits)
+    end
+    local stdout, code, stderr = M.exec(argv)
+    local got = code == 0 and stdout:match('^(%x+)') or nil
+    if not got then
+      return false, string.format('checking it failed: %s', vim.trim(stderr))
+    end
+    if got:lower() ~= want:lower() then
+      return false, string.format('%s mismatch: published %s, downloaded %s', algo, want, got)
+    end
+  end
+  return true, nil
+end
+
+--- Download `url` to `dest`. Fails on HTTP errors (`-f`), on a transfer that
+--- stalls, on an empty file, which is what a redirect to an error page looks
+--- like, and on a file that does not match `opts.checksum`. Whatever fails
+--- is deleted: nothing unverified is left for a caller to unpack.
+---@param url string
+---@param dest string a `download_path`, so no other process writes it
+---@param opts { checksum: table? }?
+---@return boolean ok
+---@return string? err
+function M.download(url, dest, opts)
+  opts = opts or {}
+  run.mkdir(vim.fs.dirname(dest))
+  local _, code, stderr = M.exec({
+    'curl',
+    '-fsSL',
+    '--retry',
+    '2',
+    '--speed-time',
+    STALL_SECONDS,
+    '--speed-limit',
+    STALL_BYTES,
+    '-o',
+    dest,
+    url,
+  }, { timeout = DOWNLOAD_TIMEOUT_MS })
   if code ~= 0 then
     vim.fn.delete(dest)
-    return false, string.format('download failed (%s): %s', url, vim.trim(stderr))
+    return false,
+      string.format(
+        'download failed (%s): %s',
+        url,
+        M.unreachable(url, code, stderr) or vim.trim(stderr)
+      )
   end
   local stat = vim.uv.fs_stat(dest)
   if not stat or stat.size == 0 then
     vim.fn.delete(dest)
     return false, 'download was empty: ' .. url
   end
+  if opts.checksum then
+    local ok, err = M.verify(dest, opts.checksum)
+    if not ok then
+      vim.fn.delete(dest)
+      return false, string.format('download rejected (%s): %s', url, err)
+    end
+  end
   return true, nil
+end
+
+--- The checksum a GitHub release publishes for `url`, as `download` takes
+--- it, or nil when the descriptor declares none.
+---
+--- `checksum = 'sha256_file'`: a `<asset>.sha256` beside each asset holding
+--- `<hex>  <asset>`, as cargo-dist writes them (ty, ruff). A descriptor that
+--- declares one and a file that cannot be fetched is a refusal, not an
+--- unverified install.
+---@param desc table the descriptor
+---@param url string the asset's download URL
+---@return table? sums
+---@return string? err
+function M.release_checksum(desc, url)
+  if desc.checksum == nil then
+    return nil, nil
+  end
+  if desc.checksum ~= 'sha256_file' then
+    return nil, string.format('unknown checksum `%s`', tostring(desc.checksum))
+  end
+
+  local body, err = M.fetch(url .. '.sha256')
+  if not body then
+    return nil, err
+  end
+  local hex = body:match('^%s*(%x+)')
+  if not hex or #hex ~= 64 then
+    return nil, 'no sha256 in ' .. url .. '.sha256'
+  end
+  return { sha256 = hex }, nil
 end
 
 local LATEST_TTL = 24 * 60 * 60
 
 --- The tag of `repo`'s latest GitHub release, cached for a day under
---- `downloads/<repo>.latest` so an unauthenticated API budget lasts.
+--- `downloads/<repo>.latest`.
+---
+--- Read from the redirect `github.com/<repo>/releases/latest` answers --
+--- `302` to `…/releases/tag/<tag>` -- rather than from the REST API, which
+--- allows 60 unauthenticated requests an hour per address. Everyone behind
+--- one address shares that budget: an office network, a CI runner, every
+--- other tool on the machine that asks GitHub anything. The web redirect has
+--- no such budget and needs no token.
+---
+--- A HEAD request that does not follow the redirect: the tag is in the
+--- `Location` it answers with, and the page it leads to is not needed.
 ---@param repo string `owner/name`
 ---@param downloads string dir
 ---@return string? tag
@@ -311,20 +511,51 @@ function M.github_latest(repo, downloads)
     end
   end
 
-  local url = string.format('https://api.github.com/repos/%s/releases/latest', repo)
-  local stdout, code, stderr =
-    M.exec({ 'curl', '-fsSL', '-H', 'Accept: application/vnd.github+json', url })
+  local url = string.format('https://github.com/%s/releases/latest', repo)
+  local stdout, code, stderr = M.exec({
+    'curl',
+    '-sS',
+    '-I',
+    '--retry',
+    '2',
+    '-o',
+    '/dev/null',
+    '-w',
+    '%{http_code} %{redirect_url}',
+    url,
+  })
+
+  -- Without `-f` an HTTP error is an answer, handled below; a non-zero exit
+  -- is curl's own failure, almost always no answer at all.
   if code ~= 0 then
-    return nil, string.format('release lookup failed (%s): %s', url, vim.trim(stderr))
+    return nil,
+      M.unreachable(url, code, stderr) or string.format(
+        'release lookup failed (%s): %s',
+        url,
+        vim.trim(stderr)
+      )
   end
 
-  local ok, decoded = pcall(vim.json.decode, stdout)
-  local tag = ok and type(decoded) == 'table' and decoded.tag_name or nil
-  if type(tag) ~= 'string' or tag == '' then
-    return nil, 'release lookup returned no tag_name: ' .. url
+  local status, location = vim.trim(stdout):match('^(%d+)%s*(.*)$')
+  if status == '404' then
+    return nil, string.format('github.com/%s not found', repo)
+  end
+  if status ~= '301' and status ~= '302' then
+    return nil, string.format('github.com answered %s for %s', tostring(status), url)
   end
 
-  vim.fn.mkdir(vim.fs.dirname(cache), 'p')
+  -- Everything after `/releases/tag/`: biome's tags contain slashes
+  -- (`@biomejs/biome@2.5.14`). A repository with no release is sent to
+  -- `/releases` instead.
+  local raw = (location or ''):match('/releases/tag/(.+)$')
+  if not raw then
+    return nil, string.format('github.com/%s has no published release', repo)
+  end
+  local tag = raw:gsub('%%(%x%x)', function(hex)
+    return string.char(tonumber(hex, 16))
+  end)
+
+  run.mkdir(vim.fs.dirname(cache))
   vim.fn.writefile({ tag }, cache)
   return tag, nil
 end
@@ -340,6 +571,87 @@ function M.is_archive(path)
     or path:match('%.zip$') ~= nil
 end
 
+--- Host tools `extract` or `gunzip` needs for an asset called `name`.
+---@param name string
+---@return string[]
+function M.archive_tools(name)
+  if name:match('%.tar%.xz$') then
+    return { 'tar', 'xz' }
+  elseif name:match('%.tar%.gz$') or name:match('%.tgz$') then
+    return { 'tar' }
+  elseif name:match('%.zip$') then
+    return { 'unzip' }
+  elseif name:match('%.gz$') then
+    return { 'gzip' }
+  end
+  return {}
+end
+
+--- The order `host_tools` reports in; a tool not listed goes last.
+local TOOL_ORDER = { 'curl', 'tar', 'xz', 'unzip', 'gzip', 'shasum' }
+
+--- Needed on Linux only: GNU tar hands a `.tar.xz` to an `xz` binary, the
+--- bsdtar macOS ships decompresses it itself.
+local LINUX_ONLY = { xz = true }
+
+--- What `verify` uses where `shasum` is missing.
+local ALTERNATIVES = { shasum = { 'sha256sum' } }
+
+---@class rift.provision.HostTool
+---@field bin string
+---@field servers string[] sorted adapter names that need it
+---@field linux_only boolean?
+---@field alternatives string[]? any of these will do instead
+
+--- Every host tool installing `adapters` needs, and which of them needs it.
+---
+--- Asked of each delivery kind (`kind.host_tools(desc)`), which answers from
+--- the descriptor -- its asset's suffix, whether it checks a checksum -- so a
+--- new adapter is reported without this list being edited. The caller
+--- supplies the adapters: this module knows nothing about the registry.
+---@param adapters rift.lsp.Adapter[]
+---@return rift.provision.HostTool[]
+function M.host_tools(adapters)
+  local needed = {}
+  for _, adapter in ipairs(adapters) do
+    local desc = adapter.provision
+    local ok, kind =
+      pcall(require, 'rift.provision.' .. tostring(type(desc) == 'table' and desc.kind))
+    if ok and type(kind) == 'table' and type(kind.host_tools) == 'function' then
+      for _, bin in ipairs(kind.host_tools(desc)) do
+        needed[bin] = needed[bin] or {}
+        needed[bin][adapter.name] = true
+      end
+    end
+  end
+
+  local rank = {}
+  for i, bin in ipairs(TOOL_ORDER) do
+    rank[bin] = i
+  end
+  local bins = vim.tbl_keys(needed)
+  table.sort(bins, function(a, b)
+    local ra, rb = rank[a] or math.huge, rank[b] or math.huge
+    if ra ~= rb then
+      return ra < rb
+    end
+    return a < b
+  end)
+
+  local out = {}
+  for _, bin in ipairs(bins) do
+    local servers = vim.tbl_keys(needed[bin])
+    table.sort(servers)
+    out[#out + 1] = {
+      bin = bin,
+      servers = servers,
+      linux_only = LINUX_ONLY[bin],
+      alternatives = ALTERNATIVES[bin],
+    }
+  end
+  return out
+end
+
 --- Unpack `archive` into `dir`. One `vim.system` per step, never `sh -c`.
 ---@param archive string
 ---@param dir string
@@ -347,7 +659,7 @@ end
 ---@return boolean ok
 ---@return string? err
 function M.extract(archive, dir, strip)
-  vim.fn.mkdir(dir, 'p')
+  run.mkdir(dir)
   local argv
   if archive:match('%.tar%.gz$') or archive:match('%.tgz$') then
     argv = { 'tar', '-xzf', archive, '-C', dir }
@@ -385,7 +697,7 @@ end
 ---@return boolean ok
 ---@return string? err
 function M.gunzip(archive, dest)
-  vim.fn.mkdir(vim.fs.dirname(dest), 'p')
+  run.mkdir(vim.fs.dirname(dest))
   local staged = dest .. '.gz'
   vim.fn.delete(dest)
   vim.fn.delete(staged)
@@ -440,7 +752,7 @@ end
 function M.link(link, target)
   -- A scoped npm package puts the link one directory deeper than an
   -- unscoped one (`lib/js/@scope/name`), so the parent may not exist yet.
-  vim.fn.mkdir(vim.fs.dirname(link), 'p')
+  run.mkdir(vim.fs.dirname(link))
   local tmp =
     string.format('%s/.%s.tmp.%d', vim.fs.dirname(link), vim.fs.basename(link), vim.fn.getpid())
   vim.fn.delete(tmp)
@@ -519,6 +831,59 @@ function M.version_dir(ctx, tag)
     return base .. '/' .. tag
   end
   return string.format('%s/%s/%s', base, M.libc(ctx.cfg, ctx.app, ctx.root), tag)
+end
+
+--- A directory of this process's own beside `dir`, to unpack a version into
+--- before `commit_version` moves it into place.
+---
+--- A version directory is only ever complete: it appears by one rename. A
+--- second Neovim installing the same version at the same time unpacks into
+--- its own, and neither deletes a directory the other may be filling.
+---@param dir string a `version_dir`
+---@return string
+function M.stage_version(dir)
+  local tmp = string.format('%s/.%s.%d', vim.fs.dirname(dir), vim.fs.basename(dir), vim.fn.getpid())
+  vim.fn.delete(tmp, 'rf')
+  run.mkdir(tmp)
+  return tmp
+end
+
+--- Move the staged `tmp` into place as `dir`, or keep what is already there.
+---
+--- A `dir` holding `marker` is another process's finished install of the
+--- same version, so it is kept and ours deleted. A `dir` without it is what
+--- an earlier failure left, from before versions were staged, and is set
+--- aside for ours: nothing can be running from a version missing its
+--- binary.
+---@param tmp string from `stage_version`
+---@param dir string
+---@param marker string path under `dir` a complete install has
+---@return boolean ok
+---@return string? err
+function M.commit_version(tmp, dir, marker)
+  local function complete()
+    return vim.uv.fs_stat(dir .. '/' .. marker) ~= nil
+  end
+
+  -- rename(2) replaces an empty directory and refuses a non-empty one.
+  if vim.uv.fs_rename(tmp, dir) then
+    return true, nil
+  end
+  if not complete() then
+    local stale = tmp .. '.stale'
+    if vim.uv.fs_rename(dir, stale) then
+      vim.fn.delete(stale, 'rf')
+    end
+    if vim.uv.fs_rename(tmp, dir) then
+      return true, nil
+    end
+  end
+
+  vim.fn.delete(tmp, 'rf')
+  if complete() then
+    return true, nil
+  end
+  return false, 'could not move ' .. tmp .. ' into place at ' .. dir
 end
 
 --- Whether what is linked at `link` was installed for a different C library

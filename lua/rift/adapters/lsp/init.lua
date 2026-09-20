@@ -126,28 +126,32 @@ function M.get(name)
   return mod, nil
 end
 
---- Every server rift has an adapter for that can serve `lang`.
+--- Every server rift has an adapter for.
 ---
 --- Globbed rather than listed: an adapter file is its own registration,
 --- which is what keeps the rest of the rollout to one small file each.
----@param lang string
 ---@return string[] sorted, deduplicated
-function M.candidates(lang)
+function M.names()
   local seen, found = {}, {}
-
   for _, file in ipairs(vim.api.nvim_get_runtime_file('lua/rift/adapters/lsp/*.lua', true)) do
     local name = vim.fn.fnamemodify(file, ':t:r')
     if name ~= 'init' and not seen[name] then
       seen[name] = true
-      local adapter = M.get(name)
-      if adapter and vim.tbl_contains(adapter.languages or {}, lang) then
-        found[#found + 1] = name
-      end
+      found[#found + 1] = name
     end
   end
-
   table.sort(found)
   return found
+end
+
+--- Every server rift has an adapter for that can serve `lang`.
+---@param lang string
+---@return string[] sorted, deduplicated
+function M.candidates(lang)
+  return vim.tbl_filter(function(name)
+    local adapter = M.get(name)
+    return adapter ~= nil and vim.tbl_contains(adapter.languages or {}, lang)
+  end, M.names())
 end
 
 --- The servers for `lang` this Neovim already has enabled, however they were

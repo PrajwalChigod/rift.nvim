@@ -153,6 +153,44 @@ describe('rift.provision.ensure(npm_binary)', function()
     assert.equals(1, vim.fn.filereadable(link .. '/lib.d.ts'))
   end)
 
+  it('extracts into a directory of its own, then moves it into place', function()
+    local finish = stub_fetch({ produce = true })
+
+    local server_bin = provision.ensure(cfg(), APP, ADAPTER)
+    local extracted = finish()
+
+    assert.equals('/opt/rift/ts/tsc', server_bin)
+    assert.equals(
+      string.format('%s/bin/linux-arm64/versions/tsc/.7.0.2.%d', cache, vim.fn.getpid()),
+      extracted
+    )
+    assert.same({ '7.0.2' }, vim.fn.readdir(cache .. '/bin/linux-arm64/versions/tsc'))
+  end)
+
+  it('checks the tarball against the sha1 the registry publishes', function()
+    provision.exec = function(argv)
+      return vim.json.encode({
+        version = '7.0.2',
+        dist = { tarball = argv[#argv] .. '/-/pkg.tgz', shasum = 'feed' },
+      }),
+        0,
+        ''
+    end
+    local sums
+    local original_download = provision.download
+    restore = stub_fetch({ produce = true })
+    local stubbed = provision.download
+    provision.download = function(url, dest, opts)
+      sums = opts and opts.checksum
+      return stubbed(url, dest, opts)
+    end
+
+    provision.ensure(cfg(), APP, ADAPTER)
+
+    provision.download = original_download
+    assert.same({ sha1 = 'feed' }, sums)
+  end)
+
   it('asks the wrapper package for `latest`, not the platform package', function()
     local asked = {}
     provision.exec = function(argv)

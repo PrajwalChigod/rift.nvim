@@ -1,5 +1,6 @@
---- `:checkhealth rift` -- the substrate: docker, the binding, the project's
---- reachability from the daemon, and containers left behind.
+--- `:checkhealth rift` -- the substrate: the host tools downloads need,
+--- docker, the binding, the project's reachability from the daemon, and
+--- containers left behind.
 ---
 --- Scoped, not aggregated: this never runs the LSP checks. `:checkhealth
 --- rift.lsp` is a separate report because "is docker there" and "is ty's
@@ -7,10 +8,12 @@
 ---
 --- Nothing here changes anything. Strays are counted, not removed; that is
 --- `:RiftConnect`'s job and it says so.
+local adapters = require('rift.adapters.lsp')
 local config = require('rift.config')
 local container = require('rift.container')
 local docker = require('rift.docker')
 local log = require('rift.log')
+local provision = require('rift.provision')
 local session = require('rift.session')
 
 local health = vim.health
@@ -128,6 +131,52 @@ local function bound_to(cfg)
   return c.compose_service or c.name or c.id
 end
 
+--- Whether `tool`, or something that stands in for it, is on `PATH`.
+---@param tool rift.provision.HostTool
+---@return boolean
+local function installed(tool)
+  for _, bin in ipairs(vim.list_extend({ tool.bin }, tool.alternatives or {})) do
+    if vim.fn.executable(bin) == 1 then
+      return true
+    end
+  end
+  return false
+end
+
+--- The host tools installing a server runs: `curl`, the unpackers, the
+--- checksum. A missing one otherwise surfaces as an extraction error on the
+--- first attach of whichever server needs it. Every adapter rift ships, not
+--- only this project's: a tool is a property of the machine.
+local function check_host_tools()
+  local all = {}
+  for _, name in ipairs(adapters.names()) do
+    all[#all + 1] = adapters.get(name)
+  end
+
+  local linux = vim.fn.has('linux') == 1
+  local present, missing = {}, false
+  for _, tool in ipairs(provision.host_tools(all)) do
+    if linux or not tool.linux_only then
+      if installed(tool) then
+        present[#present + 1] = tool.bin
+      else
+        missing = true
+        health.warn(
+          string.format(
+            '`%s` is not installed; rift needs it to install %s',
+            tool.bin,
+            table.concat(tool.servers, ', ')
+          ),
+          { 'install it with the system package manager' }
+        )
+      end
+    end
+  end
+  if not missing then
+    health.ok('host tools present: ' .. table.concat(present, ', '))
+  end
+end
+
 function M.check()
   health.start('rift')
 
@@ -142,6 +191,8 @@ function M.check()
     )
     return
   end
+
+  check_host_tools()
 
   local root = config.root()
   local cfg, status, read_err = read_config(root)

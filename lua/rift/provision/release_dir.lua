@@ -30,6 +30,9 @@ local static_binary = require('rift.provision.static_binary')
 
 local M = {}
 
+--- Host tools installing `desc` needs: the same fetch as `static_binary`.
+M.host_tools = static_binary.host_tools
+
 --- The binary's path **inside the container**.
 ---@param desc table
 ---@return string
@@ -110,40 +113,44 @@ function M.ensure(ctx)
   if not found then
     local asset, aerr = static_binary.asset_name(desc, provision.platform_for(ctx), tag)
     if not asset then
-      local msg = string.format('rift: cannot install %s: %s', name, aerr or 'no asset')
-      log.error(msg)
-      return nil, msg
+      return nil, string.format('rift: cannot install %s: %s', name, aerr or 'no asset')
     end
 
     local url =
       string.format('https://github.com/%s/releases/download/%s/%s', desc.repo, tag, asset)
     log.progress(string.format('rift: downloading %s %s for %s…', name, tag, ctx.platform.id))
 
-    local archive = ctx.downloads .. '/' .. asset
-    local ok, derr = provision.download(url, archive)
+    local sums, cerr = provision.release_checksum(desc, url)
+    if cerr then
+      return nil, 'rift: ' .. cerr
+    end
+
+    local archive = provision.download_path(ctx.downloads, asset)
+    local ok, derr = provision.download(url, archive, { checksum = sums })
     if not ok then
-      log.error('rift: ' .. derr)
       return nil, 'rift: ' .. derr
     end
 
-    -- A fresh version dir every time: a half-extracted one from an earlier
-    -- failure must not be mistaken for a complete install.
-    vim.fn.delete(dir, 'rf')
-    vim.fn.mkdir(dir, 'p')
-
-    local xok, xerr = provision.extract(archive, dir, desc.strip)
+    local tmp = provision.stage_version(dir)
+    local xok, xerr = provision.extract(archive, tmp, desc.strip)
     vim.fn.delete(archive)
     if not xok then
-      log.error('rift: ' .. xerr)
+      vim.fn.delete(tmp, 'rf')
       return nil, 'rift: ' .. xerr
     end
 
-    found = provision.find_file(dir, desc.bin, 4)
-    if not found then
-      local msg = string.format('rift: %s did not contain a `%s` binary', url, desc.bin)
-      log.error(msg)
-      return nil, msg
+    local staged = provision.find_file(tmp, desc.bin, 4)
+    if not staged then
+      vim.fn.delete(tmp, 'rf')
+      return nil, string.format('rift: %s did not contain a `%s` binary', url, desc.bin)
     end
+
+    local relative = staged:sub(#tmp + 2)
+    local mok, merr = provision.commit_version(tmp, dir, relative)
+    if not mok then
+      return nil, 'rift: ' .. merr
+    end
+    found = dir .. '/' .. relative
   end
 
   -- Release archives do not always carry the executable bit through, and the
@@ -154,7 +161,6 @@ function M.ensure(ctx)
   local target = root:sub(#ctx.bin_dir + 2)
   local ok, lerr = provision.link(link_dir, target)
   if not ok then
-    log.error('rift: ' .. lerr)
     return nil, 'rift: ' .. lerr
   end
 

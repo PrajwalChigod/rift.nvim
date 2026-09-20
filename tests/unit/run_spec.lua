@@ -69,6 +69,31 @@ describe('rift.run', function()
     vim.fn.delete(cache, 'rf')
   end)
 
+  describe('mkdir()', function()
+    it('succeeds when another process creates a component at the same moment', function()
+      -- Vim's `mkdir(…, 'p')` checks each component, then creates it, and
+      -- raises E739 when another Neovim created it in between -- what two
+      -- instances on a cold cache do.
+      local dir = cache .. '/bin/linux-arm64/versions/ty'
+      local original = vim.fn.mkdir
+      local raced = false
+      vim.fn.mkdir = function(path, ...)
+        if not raced then
+          raced = true
+          original(cache .. '/bin', 'p')
+          error('Vim:E739: Cannot create directory ' .. cache .. '/bin: file already exists')
+        end
+        return original(path, ...)
+      end
+
+      local ok = pcall(run.mkdir, dir)
+      vim.fn.mkdir = original
+
+      assert.is_true(ok)
+      assert.equals(1, vim.fn.isdirectory(dir))
+    end)
+  end)
+
   describe('argv()', function()
     it('produces the golden argv, in order', function()
       local argv = run.argv(base_cfg(), base_spec())

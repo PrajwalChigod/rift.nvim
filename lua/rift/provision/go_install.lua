@@ -59,7 +59,12 @@ function M.resolve(module, version)
   local url = string.format('https://proxy.golang.org/%s/@latest', M.escape(module))
   local stdout, code, stderr = provision.exec({ 'curl', '-fsSL', url })
   if code ~= 0 then
-    return nil, string.format('module lookup failed (%s): %s', url, vim.trim(stderr))
+    return nil,
+      string.format(
+        'module lookup failed (%s): %s',
+        url,
+        provision.unreachable(url, code, stderr) or vim.trim(stderr)
+      )
   end
 
   local ok, decoded = pcall(vim.json.decode, stdout)
@@ -95,6 +100,13 @@ local function build_env()
   }
 end
 
+--- Host tools installing `desc` needs: the build runs in a container, so
+--- only the module-proxy lookup runs on the host.
+---@return string[]
+function M.host_tools()
+  return { 'curl' }
+end
+
 ---@param ctx rift.provision.Ctx
 ---@return string? host_bin
 ---@return string? err
@@ -124,11 +136,8 @@ function M.ensure(ctx)
     return nil, 'rift: cannot resolve ' .. name .. ': ' .. rerr
   end
 
-  -- A fresh dir every time: a half-built one from an earlier failure must
-  -- not be mistaken for a complete install.
   local dir = versions .. '/' .. version
-  vim.fn.delete(dir, 'rf')
-  vim.fn.mkdir(dir, 'p')
+  local tmp = provision.stage_version(dir)
 
   log.progress(
     string.format(
@@ -151,34 +160,35 @@ function M.ensure(ctx)
     entrypoint = 'go',
     args = { 'install', desc.module .. '@' .. version },
     env = build_env(),
-    mounts = { { source = dir, destination = '/out' } },
+    mounts = { { source = tmp, destination = '/out' } },
   })
 
   local _, code, stderr = docker.exec(argv, { timeout = BUILD_TIMEOUT_MS })
   if code ~= 0 then
-    vim.fn.delete(dir, 'rf')
-    local msg = string.format(
-      'rift: building %s %s failed (%s): %s',
-      name,
-      version,
-      desc.builder_image,
-      vim.trim(stderr)
-    )
-    log.error(msg)
-    return nil, msg
+    vim.fn.delete(tmp, 'rf')
+    return nil,
+      string.format(
+        'rift: building %s %s failed (%s): %s',
+        name,
+        version,
+        desc.builder_image,
+        vim.trim(stderr)
+      )
   end
 
-  local found = dir .. '/' .. desc.bin
-  if not vim.uv.fs_stat(found) then
-    local msg =
+  if not vim.uv.fs_stat(tmp .. '/' .. desc.bin) then
+    vim.fn.delete(tmp, 'rf')
+    return nil,
       string.format('rift: `go install %s@%s` produced no `%s`', desc.module, version, desc.bin)
-    log.error(msg)
-    return nil, msg
   end
 
-  local installed, ierr = provision.install_bin(ctx, found)
+  local mok, merr = provision.commit_version(tmp, dir, desc.bin)
+  if not mok then
+    return nil, 'rift: ' .. merr
+  end
+
+  local installed, ierr = provision.install_bin(ctx, dir .. '/' .. desc.bin)
   if not installed then
-    log.error(ierr)
     return nil, ierr
   end
 

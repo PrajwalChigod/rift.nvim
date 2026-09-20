@@ -21,6 +21,8 @@ M.provision = {
   kind = 'static_binary',
   repo = 'astral-sh/ruff',
   asset = 'ruff-%s-unknown-linux-musl.tar.gz',
+  -- Every release asset has a `.sha256` beside it.
+  checksum = 'sha256_file',
   bin = 'ruff',
 }
 

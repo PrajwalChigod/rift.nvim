@@ -58,13 +58,20 @@ end
 ---@param pkg string
 ---@param version string
 ---@return string? version resolved
----@return string? tarball url
+---@return { tarball: string, shasum: string? }? dist where to fetch it, and
+---  the sha1 the registry publishes for it
 ---@return string? err
 function M.resolve(pkg, version)
   local url = string.format('https://registry.npmjs.org/%s/%s', pkg, version)
   local stdout, code, stderr = provision.exec({ 'curl', '-fsSL', url })
   if code ~= 0 then
-    return nil, nil, string.format('npm lookup failed (%s): %s', url, vim.trim(stderr))
+    return nil,
+      nil,
+      string.format(
+        'npm lookup failed (%s): %s',
+        url,
+        provision.unreachable(url, code, stderr) or vim.trim(stderr)
+      )
   end
 
   local ok, decoded = pcall(vim.json.decode, stdout)
@@ -77,7 +84,28 @@ function M.resolve(pkg, version)
     return nil, nil, 'npm lookup returned no version or tarball: ' .. url
   end
 
-  return decoded.version, tarball, nil
+  local shasum = vim.tbl_get(decoded, 'dist', 'shasum')
+  return decoded.version,
+    {
+      tarball = tarball,
+      shasum = type(shasum) == 'string' and shasum or nil,
+    },
+    nil
+end
+
+--- The checksum `provision.download` takes for a registry answer: the hex
+--- sha1 every npm tarball carries. `dist.integrity` is sha512 too, but
+--- base64, and one digest the registry vouches for is enough.
+---@param dist { shasum: string? }
+---@return table?
+function M.checksum(dist)
+  return dist.shasum and { sha1 = dist.shasum } or nil
+end
+
+--- Host tools installing `desc` needs, Node's included.
+---@return string[]
+function M.host_tools()
+  return vim.list_extend({ 'curl', 'tar', 'shasum' }, node.host_tools())
 end
 
 --- Point `lib/js/<pkg>` at an extracted version, relative to the mount root.
@@ -123,27 +151,27 @@ function M.ensure(ctx)
     return ok and node_bin or nil, err and ('rift: ' .. err) or nil
   end
 
-  local version, tarball, rerr = M.resolve(pkg, ctx.version)
+  local version, dist, rerr = M.resolve(pkg, ctx.version)
   if not version then
     return nil, 'rift: cannot resolve ' .. name .. ': ' .. rerr
   end
 
   log.progress(string.format('rift: downloading %s %s…', name, version))
 
-  local archive = ctx.downloads .. '/' .. pkg .. '-' .. version .. '.tgz'
-  local ok, derr = provision.download(tarball, archive)
+  local archive = provision.download_path(ctx.downloads, pkg .. '-' .. version .. '.tgz')
+  local ok, derr = provision.download(dist.tarball, archive, { checksum = M.checksum(dist) })
   if not ok then
     return nil, 'rift: ' .. derr
   end
 
   local dir = versions .. '/' .. version
-  vim.fn.delete(dir, 'rf')
-  vim.fn.mkdir(dir, 'p')
+  local tmp = provision.stage_version(dir)
 
   -- `strip = 1`: every npm tarball wraps its contents in `package/`.
-  local xok, xerr = provision.extract(archive, dir, 1)
+  local xok, xerr = provision.extract(archive, tmp, 1)
   vim.fn.delete(archive)
   if not xok then
+    vim.fn.delete(tmp, 'rf')
     return nil, 'rift: ' .. xerr
   end
 
@@ -152,8 +180,14 @@ function M.ensure(ctx)
   -- install` into a read-only mount -- but "declares dependencies" is not
   -- the signal for it: pyright declares `fsevents`, a macOS-only optional
   -- watcher, and is otherwise entirely self-contained.
-  if vim.fn.filereadable(dir .. '/' .. desc.entry) == 0 then
+  if vim.fn.filereadable(tmp .. '/' .. desc.entry) == 0 then
+    vim.fn.delete(tmp, 'rf')
     return nil, string.format('rift: %s %s does not contain %s', pkg, version, desc.entry)
+  end
+
+  local mok, merr = provision.commit_version(tmp, dir, desc.entry)
+  if not mok then
+    return nil, 'rift: ' .. merr
   end
 
   local lok, lerr = install(ctx, version)

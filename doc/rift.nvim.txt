@@ -620,6 +620,22 @@ The architecture is the image's, not the host's: a `linux/amd64` image
 on Apple Silicon gets amd64 binaries. rift reads it from
 `docker image inspect`.
 
+Downloads run on the host with `curl`. Where the project publishes a
+checksum -- npm's for every JS server and `tsc`, Node's `SHASUMS256.txt`,
+the `.sha256` beside each `ty` and `ruff` asset -- the download is checked
+against it and refused on a mismatch. A version appears in the cache only
+once it is complete, so two Neovims installing the same server at once
+do not trip over each other.
+
+The "latest" release of a GitHub-hosted server is read from the redirect
+`github.com/<owner>/<repo>/releases/latest` answers, and remembered for a
+day. It is not GitHub's API, so there is no hourly limit and no token to
+set.
+
+When a host cannot be reached -- github.com, the npm registry, the Go
+module proxy or nodejs.org -- the error says "could not reach <host>" and
+names what `curl` saw; fix the connection and run |:RiftConnect|.
+
 ==============================================================================
 7. Health                                                        *rift-health*
 
@@ -629,6 +645,11 @@ run". Later phases add `rift.dap` and `rift.neotest` beside them.
 
                                                            *:checkhealth-rift*
 :checkhealth rift~
+
+    host tools present
+            `curl`, `tar`, `unzip`, `gzip`, `shasum` (or `sha256sum`), and
+            `xz` on Linux: what installing a server runs on the host. A
+            missing one is named with the servers that need it.
 
     docker daemon reachable
             `docker version` succeeded. If it failed, start Docker

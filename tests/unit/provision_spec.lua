@@ -29,7 +29,7 @@ local cfg = H.cfg
 local scratch = H.scratch
 
 describe('rift.provision', function()
-  local cache, fixtures, original_cache_dir, original_system, calls
+  local cache, fixtures, original_cache_dir, original_system, calls, options, tools
 
   --- Build `<fixtures>/<name>` as a real tarball with `tar`, containing
   --- `<top>/<bin>` so the binary is one level down, as releases ship it.
@@ -48,34 +48,58 @@ describe('rift.provision', function()
   end
 
   --- Stub `vim.system` for network calls only: a release lookup answers
-  --- `tag`, a download copies `archive` into place. tar/unzip run for real.
-  ---@param opts { tag: string?, archive: string?, fail_download: boolean? }
+  --- GitHub's redirect to `tag`, or `lookup` verbatim; a `.sha256` fetch
+  --- answers `sha256`; a download copies `archive` into place and then runs
+  --- `during`, standing in for whatever another process does meanwhile.
+  --- tar/unzip run for real, and are recorded too.
+  ---@param opts { tag: string?, archive: string?, fail_download: boolean?,
+  ---  sha256: string?, during: fun()?,
+  ---  lookup: { code: integer?, stdout: string?, stderr: string? }? }
   local function stub_network(opts)
-    vim.system = function(argv, ...)
+    vim.system = function(argv, sopts, ...)
       if argv[1] ~= 'curl' then
-        return original_system(argv, ...)
+        tools[#tools + 1] = argv
+        return original_system(argv, sopts, ...)
       end
       calls[#calls + 1] = argv
-      local code, stdout = 0, ''
+      options[#options + 1] = sopts or {}
+      local code, stdout, stderr = 0, '', nil
       local dest
       for i, a in ipairs(argv) do
         if a == '-o' then
           dest = argv[i + 1]
         end
       end
-      if dest then
+      if vim.tbl_contains(argv, '-I') then
+        local lookup = opts.lookup or {}
+        code = lookup.code or 0
+        stdout = lookup.stdout
+          or ('302 ' .. argv[#argv]:gsub('/latest$', '/tag/' .. (opts.tag or 'v0.0.0')))
+        stderr = lookup.stderr
+      elseif dest then
         if opts.fail_download or not opts.archive then
           code = 22
         else
           vim.fn.mkdir(vim.fs.dirname(dest), 'p')
           vim.uv.fs_copyfile(opts.archive, dest)
+          if opts.during then
+            opts.during()
+          end
         end
-      else
-        stdout = vim.json.encode({ tag_name = opts.tag or 'v0.0.0' })
+      elseif argv[#argv]:match('%.sha256$') then
+        if opts.sha256 then
+          stdout = opts.sha256
+        else
+          code = 22
+        end
       end
       return {
         wait = function()
-          return { code = code, stdout = stdout, stderr = code == 0 and '' or 'curl: (22)' }
+          return {
+            code = code,
+            stdout = stdout,
+            stderr = stderr or (code == 0 and '' or 'curl: (22)'),
+          }
         end,
       }
     end
@@ -93,7 +117,7 @@ describe('rift.provision', function()
       return cache
     end
     original_system = vim.system
-    calls = {}
+    calls, options, tools = {}, {}, {}
   end)
 
   after_each(function()
@@ -153,6 +177,190 @@ describe('rift.provision', function()
       }
       assert.equals('gopls_v0.16_linux_arm64.zip', static_binary.asset_name(fn_desc, ARM, 'v0.16'))
       assert.equals('gopls_v0.16_linux_amd64.zip', static_binary.asset_name(fn_desc, AMD, 'v0.16'))
+    end)
+  end)
+
+  describe('when a host does not answer', function()
+    --- Every curl answers `code` with `stderr`; nothing else is stubbed.
+    local function stub_curl_exit(code, stderr)
+      vim.system = function(argv, sopts, ...)
+        if argv[1] ~= 'curl' then
+          return original_system(argv, sopts, ...)
+        end
+        calls[#calls + 1] = argv
+        return {
+          wait = function()
+            return { code = code, stdout = '', stderr = stderr }
+          end,
+        }
+      end
+    end
+
+    it('names the host, keeps what curl said, and says what to check', function()
+      local msg = provision.unreachable(
+        'https://registry.npmjs.org/pyright/latest',
+        6,
+        'curl: (6) Could not resolve host: registry.npmjs.org\n'
+      )
+
+      assert.equals(
+        'could not reach registry.npmjs.org (curl: (6) Could not resolve host: '
+          .. 'registry.npmjs.org); check the network connection, proxy or VPN, '
+          .. 'then run :RiftConnect',
+        msg
+      )
+    end)
+
+    it('covers the ways a connection fails before any answer', function()
+      for _, code in ipairs({ 5, 6, 7, 35, 52, 55, 56 }) do
+        local msg = provision.unreachable('https://h.example/x', code, 'curl: (' .. code .. ')')
+        assert.is_truthy(msg and msg:find('could not reach h.example', 1, true), tostring(code))
+      end
+    end)
+
+    it('calls a timeout or a stall what it is', function()
+      local msg = provision.unreachable(
+        'https://github.com/o/r/releases/download/v1/a.tar.gz',
+        28,
+        'curl: (28) Operation too slow.'
+      )
+
+      assert.is_truthy(msg:find('the connection to github.com stalled or timed out', 1, true))
+      assert.is_truthy(msg:find('Operation too slow', 1, true))
+      assert.is_truthy(msg:find('network', 1, true))
+    end)
+
+    it('leaves an answer that came back to the caller', function()
+      -- 22 is `-f` on an HTTP error: the host answered, just not with a file.
+      assert.is_nil(provision.unreachable('https://h.example/x', 22, 'curl: (22) 404'))
+      -- 1 is how `exec` reports a curl it could not start.
+      assert.is_nil(provision.unreachable('https://h.example/x', 1, 'ENOENT'))
+      -- curl 8 over HTTP/2 reports `-f`'s HTTP error as 56, not 22: seen
+      -- against a real 404 from github.com, 2026-09-19.
+      assert.is_nil(
+        provision.unreachable(
+          'https://github.com/o/r/releases/download/v1/a.sha256',
+          56,
+          'curl: (56) The requested URL returned error: 404'
+        )
+      )
+    end)
+
+    it('says so for a download', function()
+      stub_curl_exit(7, 'curl: (7) Failed to connect to github.com port 443')
+
+      local ok, err = provision.download(
+        'https://github.com/o/r/releases/download/v1/a.tar.gz',
+        cache .. '/downloads/1-a.tar.gz'
+      )
+
+      assert.is_false(ok)
+      assert.is_truthy(err:find('download failed (https://github.com/o/r/', 1, true), err)
+      assert.is_truthy(err:find('could not reach github.com', 1, true), err)
+      assert.is_truthy(err:find('Failed to connect', 1, true), err)
+    end)
+
+    it('says so for a checksum fetch', function()
+      stub_curl_exit(6, 'curl: (6) Could not resolve host: nodejs.org')
+
+      local body, err = provision.fetch('https://nodejs.org/dist/v24.21.0/SHASUMS256.txt')
+
+      assert.is_nil(body)
+      assert.is_truthy(err:find('SHASUMS256.txt', 1, true), err)
+      assert.is_truthy(err:find('could not reach nodejs.org', 1, true), err)
+    end)
+
+    it('keeps the HTTP error for a host that answered', function()
+      stub_curl_exit(22, 'curl: (22) The requested URL returned error: 404')
+
+      local _, err = provision.fetch('https://github.com/o/r/releases/download/v1/a.sha256')
+
+      assert.is_nil(err:find('could not reach', 1, true), err)
+      assert.is_truthy(err:find('404', 1, true), err)
+    end)
+  end)
+
+  describe('host_tools()', function()
+    --- `{ tool = { servers } }`, for asserting without caring about order.
+    local function by_tool(list)
+      local out = {}
+      for _, tool in ipairs(list) do
+        out[tool.bin] = tool.servers
+      end
+      return out
+    end
+
+    it('derives each tool from the kind and the asset it downloads', function()
+      local tools_needed = by_tool(provision.host_tools({
+        {
+          name = 'ty',
+          provision = vim.tbl_extend('force', ADAPTER.provision, { checksum = 'sha256_file' }),
+        },
+        {
+          name = 'clangd',
+          provision = {
+            kind = 'release_dir',
+            repo = 'clangd/clangd',
+            asset = function(p)
+              return 'clangd-linux-' .. p.tag .. '.zip'
+            end,
+            dir = 'clangd',
+            subdir = 'bin',
+            bin = 'clangd',
+          },
+        },
+        {
+          name = 'rust_analyzer',
+          provision = { kind = 'static_binary', repo = 'r/r', asset = 'ra-%s.gz', bin = 'ra' },
+        },
+        {
+          name = 'biome',
+          provision = { kind = 'static_binary', repo = 'b/b', asset = 'biome-%s', bin = 'biome' },
+        },
+        {
+          name = 'pyright',
+          provision = { kind = 'js_bundle', npm = 'pyright', entry = 'x.js', bin = 'node' },
+        },
+        {
+          name = 'gopls',
+          provision = { kind = 'go_install', module = 'm', bin = 'gopls', builder_image = 'g' },
+        },
+      }))
+
+      assert.same(
+        { 'biome', 'clangd', 'gopls', 'pyright', 'rust_analyzer', 'ty' },
+        tools_needed.curl
+      )
+      assert.same({ 'pyright', 'ty' }, tools_needed.tar)
+      -- Node is a `.tar.xz`: GNU tar hands that to `xz`.
+      assert.same({ 'pyright' }, tools_needed.xz)
+      assert.same({ 'clangd' }, tools_needed.unzip)
+      assert.same({ 'rust_analyzer' }, tools_needed.gzip)
+      assert.same({ 'pyright', 'ty' }, tools_needed.shasum)
+    end)
+
+    it('marks xz as needed on Linux only', function()
+      local list = provision.host_tools({
+        {
+          name = 'pyright',
+          provision = { kind = 'js_bundle', npm = 'pyright', entry = 'x.js', bin = 'node' },
+        },
+      })
+      for _, tool in ipairs(list) do
+        assert.equals(tool.bin == 'xz', tool.linux_only == true, tool.bin)
+      end
+    end)
+
+    it('covers every adapter rift ships without failing on one', function()
+      local all = {}
+      for _, name in ipairs(require('rift.adapters.lsp').names()) do
+        all[#all + 1] = require('rift.adapters.lsp').get(name)
+      end
+      local needed = by_tool(provision.host_tools(all))
+      assert.is_true(vim.tbl_contains(needed.unzip, 'clangd'))
+      assert.is_false(vim.tbl_contains(needed.unzip, 'biome'))
+      assert.is_true(vim.tbl_contains(needed.gzip, 'rust_analyzer'))
+      assert.is_false(vim.tbl_contains(needed.tar or {}, 'gopls'))
     end)
   end)
 
@@ -229,7 +437,7 @@ describe('rift.provision', function()
 
       assert.equals(2, #curls())
       local lookup = curls()[1][#curls()[1]]
-      assert.is_truthy(lookup:find('api.github.com/repos/astral-sh/ty/releases/latest', 1, true))
+      assert.equals('https://github.com/astral-sh/ty/releases/latest', lookup)
       assert.equals(
         'https://github.com/astral-sh/ty/releases/download/v0.0.79/'
           .. 'ty-aarch64-unknown-linux-musl.tar.gz',
@@ -315,7 +523,7 @@ describe('rift.provision', function()
       assert.same({ 'ty', 'versions' }, vim.fn.readdir(cache .. '/bin/linux-arm64'))
     end)
 
-    it('reports a failed download with the URL and leaves no link', function()
+    it('reports a failed download with the URL, leaves no link and logs nothing', function()
       stub_network({ tag = 'v0.0.79', fail_download = true })
       local notified = {}
       local original_notify = vim.notify
@@ -329,7 +537,226 @@ describe('rift.provision', function()
       assert.is_nil(bin)
       assert.is_truthy(err:find('releases/download/v0.0.79/', 1, true))
       assert.equals(0, vim.fn.filereadable(cache .. '/bin/linux-arm64/ty'))
-      assert.equals(vim.log.levels.ERROR, notified[#notified].level)
+      -- The error is returned, and the caller logs it: logging here too is
+      -- what showed every provisioning failure twice.
+      assert.same(
+        {},
+        vim.tbl_filter(function(n)
+          return n.level == vim.log.levels.ERROR
+        end, notified)
+      )
+    end)
+
+    it('downloads and extracts into paths of its own, with a stall timeout', function()
+      local archive = fixture_tarball('ty.tar.gz', 'ty-aarch64-unknown-linux-musl', 'ty')
+      stub_network({ tag = 'v0.0.79', archive = archive })
+      local pid = tostring(vim.fn.getpid())
+
+      assert.equals('/opt/rift/ty', provision.ensure(cfg(), APP, ADAPTER))
+
+      local download = calls[2]
+      local dest = download[H.index_of(download, '-o') + 1]
+      assert.is_truthy(vim.fs.basename(dest):find(pid, 1, true), dest)
+      assert.equals('30', download[H.index_of(download, '--speed-time') + 1])
+      assert.equals('1024', download[H.index_of(download, '--speed-limit') + 1])
+      assert.equals(900000, options[2].timeout)
+
+      local tar = tools[1]
+      assert.equals('tar', tar[1])
+      assert.equals(
+        cache .. '/bin/linux-arm64/versions/ty/.v0.0.79.' .. pid,
+        tar[H.index_of(tar, '-C') + 1]
+      )
+      assert.same({ 'v0.0.79' }, vim.fn.readdir(cache .. '/bin/linux-arm64/versions/ty'))
+    end)
+
+    it('keeps a version another process finished first, and removes its own', function()
+      local archive = fixture_tarball('ty.tar.gz', 'ty-aarch64-unknown-linux-musl', 'ty')
+      local theirs = cache .. '/bin/linux-arm64/versions/ty/v0.0.79/ty-aarch64-unknown-linux-musl'
+      stub_network({
+        tag = 'v0.0.79',
+        archive = archive,
+        during = function()
+          vim.fn.mkdir(theirs, 'p')
+          vim.fn.writefile({ 'theirs' }, theirs .. '/ty')
+        end,
+      })
+
+      local bin, err = provision.ensure(cfg(), APP, ADAPTER)
+
+      assert.is_nil(err)
+      assert.equals('/opt/rift/ty', bin)
+      local link = cache .. '/bin/linux-arm64/ty'
+      assert.equals(
+        'versions/ty/v0.0.79/ty-aarch64-unknown-linux-musl/ty',
+        vim.uv.fs_readlink(link)
+      )
+      assert.same({ 'theirs' }, vim.fn.readfile(link))
+      assert.same({ 'v0.0.79' }, vim.fn.readdir(cache .. '/bin/linux-arm64/versions/ty'))
+    end)
+
+    it('replaces a version directory an earlier failure left without the binary', function()
+      local archive = fixture_tarball('ty.tar.gz', 'ty-aarch64-unknown-linux-musl', 'ty')
+      local broken = cache .. '/bin/linux-arm64/versions/ty/v0.0.79'
+      vim.fn.mkdir(broken .. '/half', 'p')
+      stub_network({ tag = 'v0.0.79', archive = archive })
+
+      local bin, err = provision.ensure(cfg(), APP, ADAPTER)
+
+      assert.is_nil(err)
+      assert.equals('/opt/rift/ty', bin)
+      assert.same({ '#!/bin/sh', 'echo ty' }, vim.fn.readfile(cache .. '/bin/linux-arm64/ty'))
+      assert.equals(0, vim.fn.isdirectory(broken .. '/half'))
+      assert.same({ 'v0.0.79' }, vim.fn.readdir(cache .. '/bin/linux-arm64/versions/ty'))
+    end)
+
+    describe('with a published .sha256', function()
+      local checked = vim.tbl_extend('force', ADAPTER, {
+        provision = vim.tbl_extend('force', ADAPTER.provision, { checksum = 'sha256_file' }),
+      })
+
+      local function sha256(path)
+        return original_system({ 'shasum', '-a', '256', path }):wait().stdout:match('^(%x+)')
+      end
+
+      it('installs an asset whose checksum matches', function()
+        local archive = fixture_tarball('ty.tar.gz', 'ty-aarch64-unknown-linux-musl', 'ty')
+        stub_network({
+          tag = 'v0.0.79',
+          archive = archive,
+          sha256 = sha256(archive) .. '  ty-aarch64-unknown-linux-musl.tar.gz\n',
+        })
+
+        local bin, err = provision.ensure(cfg(), APP, checked)
+
+        assert.is_nil(err)
+        assert.equals('/opt/rift/ty', bin)
+        assert.equals(
+          'https://github.com/astral-sh/ty/releases/download/v0.0.79/'
+            .. 'ty-aarch64-unknown-linux-musl.tar.gz.sha256',
+          calls[2][#calls[2]]
+        )
+      end)
+
+      it('rejects an asset whose checksum does not match, and links nothing', function()
+        local archive = fixture_tarball('ty.tar.gz', 'ty-aarch64-unknown-linux-musl', 'ty')
+        stub_network({
+          tag = 'v0.0.79',
+          archive = archive,
+          sha256 = string.rep('0', 64) .. '  ty-aarch64-unknown-linux-musl.tar.gz\n',
+        })
+
+        local bin, err = provision.ensure(cfg(), APP, checked)
+
+        assert.is_nil(bin)
+        assert.is_truthy(err:find('sha256 mismatch', 1, true), err)
+        assert.equals(0, vim.fn.filereadable(cache .. '/bin/linux-arm64/ty'))
+        assert.same({}, vim.fn.glob(cache .. '/downloads/*.tar.gz', false, true))
+        assert.equals(0, vim.fn.isdirectory(cache .. '/bin/linux-arm64/versions/ty/v0.0.79'))
+      end)
+
+      it('refuses when the checksum cannot be fetched', function()
+        local archive = fixture_tarball('ty.tar.gz', 'ty-aarch64-unknown-linux-musl', 'ty')
+        stub_network({ tag = 'v0.0.79', archive = archive })
+
+        local bin, err = provision.ensure(cfg(), APP, checked)
+
+        assert.is_nil(bin)
+        assert.is_truthy(err:find('.sha256', 1, true), err)
+        assert.equals(0, vim.fn.filereadable(cache .. '/bin/linux-arm64/ty'))
+      end)
+    end)
+
+    describe('the latest release', function()
+      it('is read from the redirect github.com answers, not the rate-limited API', function()
+        stub_network({ tag = 'v0.0.79' })
+
+        provision.ensure(cfg(), APP, ADAPTER)
+
+        local lookup = calls[1]
+        assert.equals('https://github.com/astral-sh/ty/releases/latest', lookup[#lookup])
+        -- A HEAD request that does not follow the redirect: the tag is in it.
+        assert.is_true(vim.tbl_contains(lookup, '-I'))
+        assert.is_false(vim.tbl_contains(lookup, '-L'))
+        for _, argv in ipairs(calls) do
+          assert.is_nil(table.concat(argv, ' '):find('api.github.com', 1, true))
+        end
+        assert.is_truthy(calls[2][#calls[2]]:find('/releases/download/v0.0.79/', 1, true))
+      end)
+
+      it('keeps a tag that contains slashes whole', function()
+        -- biome tags its releases `@biomejs/biome@<version>`.
+        stub_network({
+          lookup = {
+            stdout = '302 https://github.com/biomejs/biome/releases/tag/@biomejs/biome@2.5.14',
+          },
+        })
+
+        assert.equals(
+          '@biomejs/biome@2.5.14',
+          provision.github_latest('biomejs/biome', cache .. '/downloads')
+        )
+      end)
+
+      it('decodes a percent-encoded tag', function()
+        stub_network({
+          lookup = {
+            stdout = '302 https://github.com/biomejs/biome/releases/tag/'
+              .. '%40biomejs%2Fbiome%402.5.14',
+          },
+        })
+
+        assert.equals(
+          '@biomejs/biome@2.5.14',
+          provision.github_latest('biomejs/biome', cache .. '/downloads')
+        )
+      end)
+
+      it('says when github.com cannot be reached, with what curl said', function()
+        stub_network({
+          lookup = {
+            code = 6,
+            stdout = '000 ',
+            stderr = 'curl: (6) Could not resolve host: github.com',
+          },
+        })
+
+        local bin, err = provision.ensure(cfg(), APP, ADAPTER)
+
+        assert.is_nil(bin)
+        assert.is_truthy(err:find('could not reach github.com', 1, true), err)
+        assert.is_truthy(err:find('Could not resolve host: github.com', 1, true), err)
+        assert.is_truthy(err:find('network', 1, true), err)
+        -- Nothing was downloaded, and a failed lookup is not cached.
+        assert.equals(1, #calls)
+        assert.equals(0, vim.fn.filereadable(cache .. '/downloads/astral-sh/ty.latest'))
+      end)
+
+      it('says when the repository does not exist', function()
+        stub_network({ lookup = { stdout = '404 ' } })
+
+        local _, err = provision.github_latest('astral-sh/nope', cache .. '/downloads')
+
+        assert.is_truthy(err:find('not found', 1, true), err)
+        assert.is_truthy(err:find('github.com/astral-sh/nope', 1, true), err)
+      end)
+
+      it('says when the repository has published no release', function()
+        -- GitHub sends `latest` to the releases page when there is none.
+        stub_network({ lookup = { stdout = '302 https://github.com/o/r/releases' } })
+
+        local _, err = provision.github_latest('o/r', cache .. '/downloads')
+
+        assert.is_truthy(err:find('no published release', 1, true), err)
+      end)
+
+      it('reports any other answer with its status', function()
+        stub_network({ lookup = { stdout = '429 ' } })
+
+        local _, err = provision.github_latest('o/r', cache .. '/downloads')
+
+        assert.is_truthy(err:find('429', 1, true), err)
+      end)
     end)
 
     it('reports an archive that lacks the binary', function()
