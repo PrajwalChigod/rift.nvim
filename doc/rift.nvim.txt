@@ -43,9 +43,14 @@ come later.
 
 - Neovim 0.12 or newer. rift uses |vim.lsp.config()|, |vim.lsp.enable()|,
   |vim.system()| and |vim.uv|, and calls nothing from nvim-lspconfig.
-- A `docker` CLI that can reach a daemon. Docker Desktop, colima, podman
-  and remote engines (`docker context`, `$DOCKER_HOST`) all work; point
-  rift at a different binary with `docker.bin` (see |rift-config|).
+- A `docker` CLI that can reach a daemon. Docker Desktop, colima and podman
+  work; point rift at a different binary with `docker.bin` (see
+  |rift-config|). The daemon must run on the machine Neovim runs on, or in a
+  VM that shares its filesystem, as Docker Desktop and colima do: rift
+  bind-mounts this machine's paths into every tooling container, which a
+  daemon behind `ssh://` or a non-local `tcp://` (`docker context`,
+  `$DOCKER_HOST`) cannot see. |:RiftConnect| refuses such an engine and says
+  so.
 - A container for this project. It does not have to bind-mount the
   project -- the tooling container mounts it either way -- and it does not
   have to be running: a stopped container still supplies its image,
@@ -339,7 +344,7 @@ docker.bin~
 
 docker.args~
         Arguments inserted before every subcommand, e.g.
-        `["--context", "remote"]`. Default `[]`.
+        `["--context", "colima"]`. Default `[]`.
 
 languages.enabled~
         Languages to attach servers for, e.g. `["python", "go"]`. When
@@ -680,8 +685,12 @@ run". Later phases add `rift.dap` and `rift.neotest` beside them.
 
     docker daemon reachable
             `docker version` succeeded. If it failed, start Docker
-            Desktop, or set `docker.bin` for podman, colima or a remote
-            engine.
+            Desktop, or set `docker.bin` for podman or colima.
+
+    docker engine is local
+            The daemon's endpoint (`$DOCKER_HOST`, else the current
+            context's) is a local socket or loopback. An `ssh://` or
+            non-local `tcp://` endpoint is an error: see |rift-requirements|.
 
     `--init` available
             The daemon reports an init binary. Without one, servers still

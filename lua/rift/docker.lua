@@ -221,12 +221,74 @@ function M.decode(stdout)
   return items, nil
 end
 
---- Whether the docker CLI can reach a daemon.
+--- Whether the docker CLI can reach a daemon, the version it reports and
+--- what it wrote to stderr, for a message when it cannot.
 ---@param cfg table
----@return boolean
+---@return boolean ok
+---@return string version
+---@return string stderr
 function M.available(cfg)
-  local _, code = M.run(cfg, { 'version', '--format', '{{.Server.Version}}' }, { timeout = 5000 })
-  return code == 0
+  local out, code, stderr = M.run(
+    cfg,
+    { 'version', '--format', '{{.Server.Version}}' },
+    { timeout = 5000 }
+  )
+  return code == 0, vim.trim(out), vim.trim(stderr)
+end
+
+local endpoints = {}
+
+--- Where the CLI's daemon is: `DOCKER_HOST` when set, else the current
+--- context's endpoint. `''` when neither says (a CLI without contexts, such
+--- as podman's, reaches its default socket).
+---
+--- Asked once per binary, args and `DOCKER_HOST`: `docker.args` may pick a
+--- context, and a session's servers all run against the answer it got first.
+---@param cfg table
+---@return string endpoint
+function M.endpoint(cfg)
+  local host = vim.env.DOCKER_HOST
+  local key = table.concat({ cfg.docker.bin, table.concat(cfg.docker.args, ' '), host or '' }, '\0')
+  if endpoints[key] then
+    return endpoints[key]
+  end
+
+  if not host or host == '' then
+    local out, code = M.run(
+      cfg,
+      { 'context', 'inspect', '--format', '{{.Endpoints.docker.Host}}' },
+      { timeout = 5000 }
+    )
+    host = code == 0 and vim.trim(out) or ''
+  end
+  endpoints[key] = host
+  return host
+end
+
+--- Why rift cannot use this engine, when its daemon is on another machine:
+--- every mount rift makes is a path on this one. nil when the daemon is
+--- local, which is what a unix socket, a named pipe and loopback tcp are.
+--- colima, Docker Desktop, rootless docker and podman machine all present
+--- one of those, even though their daemon runs in a VM that shares the
+--- filesystem.
+---@param cfg table
+---@return string?
+function M.remote(cfg)
+  local host = M.endpoint(cfg)
+  if not (host:match('^tcp://') or host:match('^ssh://')) then
+    return nil
+  end
+  -- `tcp://localhost:2375`, not `tcp://localhost.example.com`.
+  local name = host:match('^tcp://([^/:]+)') or host:match('^tcp://(%[::1%])')
+  if name == '127.0.0.1' or name == 'localhost' or name == '[::1]' then
+    return nil
+  end
+  return string.format(
+    "rift: the docker engine at %s is remote, and rift bind-mounts this machine's files into "
+      .. 'every tooling container, which a remote daemon cannot see. Use a local engine, or a '
+      .. 'checkout on that host with a Neovim running there.',
+    host
+  )
 end
 
 return M

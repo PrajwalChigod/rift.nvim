@@ -739,6 +739,12 @@ function M.connect(root, opts)
     return false
   end
 
+  local remote_engine = docker.remote(cfg)
+  if remote_engine then
+    log.error(remote_engine)
+    return false
+  end
+
   local app, err = container.resolve(cfg, root)
   if not app then
     -- Leave the clients alone: a server that can no longer reach its

@@ -204,15 +204,128 @@ describe('rift.docker', function()
     assert.is_truthy(docker.describe(function() end):find('^function'))
   end)
 
-  it('available() reflects the exit code of `docker version`', function()
-    local restore = stub_system(function()
-      return system_result({ code = 0, stdout = '27.0.0' })
+  describe('available()', function()
+    it('returns whether the daemon answered, its version and the stderr', function()
+      local restore = stub_system(function()
+        return system_result({ code = 0, stdout = '27.0.0\n' })
+      end)
+      local cfg = { docker = { bin = 'docker', args = {} } }
+
+      local ok, version, stderr = docker.available(cfg)
+      restore()
+
+      assert.is_true(ok)
+      assert.equals('27.0.0', version)
+      assert.equals('', stderr)
     end)
-    local cfg = { docker = { bin = 'docker', args = {} } }
 
-    local ok = docker.available(cfg)
-    restore()
+    it('keeps the stderr of a daemon that did not answer', function()
+      local restore = stub_system(function()
+        return system_result({ code = 1, stderr = 'Cannot connect to the Docker daemon\n' })
+      end)
+      local cfg = { docker = { bin = 'docker', args = {} } }
 
-    assert.is_true(ok)
+      local ok, version, stderr = docker.available(cfg)
+      restore()
+
+      assert.is_false(ok)
+      assert.equals('', version)
+      assert.equals('Cannot connect to the Docker daemon', stderr)
+    end)
+  end)
+
+  describe('remote()', function()
+    local original_run, original_host, calls, endpoint
+    local bins = 0
+
+    --- A config nobody has asked about yet: the answer is memoised per binary.
+    local function fresh_cfg()
+      bins = bins + 1
+      return { docker = { bin = 'docker-' .. bins, args = {} } }
+    end
+
+    before_each(function()
+      original_run, original_host = docker.run, vim.env.DOCKER_HOST
+      calls, endpoint = {}, ''
+      vim.env.DOCKER_HOST = nil
+      docker.run = function(_, args)
+        calls[#calls + 1] = args
+        return endpoint .. '\n', 0, ''
+      end
+    end)
+
+    after_each(function()
+      docker.run = original_run
+      vim.env.DOCKER_HOST = original_host
+    end)
+
+    it('is nil for an endpoint on this machine', function()
+      for _, local_endpoint in ipairs({
+        'unix:///var/run/docker.sock',
+        'npipe:////./pipe/docker_engine',
+        '',
+        'tcp://127.0.0.1:2375',
+        'tcp://localhost:2375',
+      }) do
+        endpoint = local_endpoint
+        assert.is_nil(docker.remote(fresh_cfg()), local_endpoint)
+      end
+    end)
+
+    it('names the endpoint when it is on another machine', function()
+      for _, remote_endpoint in ipairs({ 'ssh://box', 'tcp://10.0.0.5:2376' }) do
+        endpoint = remote_endpoint
+        local message = docker.remote(fresh_cfg())
+        assert.is_string(message, remote_endpoint)
+        assert.is_truthy(message:find(remote_endpoint, 1, true))
+      end
+    end)
+
+    it('does not take a host that only starts like localhost for a local one', function()
+      endpoint = 'tcp://localhost.example.com:2376'
+      assert.is_string(docker.remote(fresh_cfg()))
+      endpoint = 'tcp://127.0.0.10:2376'
+      assert.is_string(docker.remote(fresh_cfg()))
+    end)
+
+    it('prefers DOCKER_HOST over the context and skips asking the CLI', function()
+      vim.env.DOCKER_HOST = 'ssh://build-box'
+      endpoint = 'unix:///var/run/docker.sock'
+
+      local message = docker.remote(fresh_cfg())
+
+      assert.is_truthy(message:find('ssh://build-box', 1, true))
+      assert.same({}, calls)
+    end)
+
+    it('asks the CLI for the current context', function()
+      local cfg = { docker = { bin = 'docker-args', args = { '--context', 'colima' } } }
+      endpoint = 'unix:///Users/me/.colima/docker.sock'
+
+      assert.is_nil(docker.remote(cfg))
+
+      assert.equals(1, #calls)
+      assert.same({ 'context', 'inspect', '--format', '{{.Endpoints.docker.Host}}' }, calls[1])
+    end)
+
+    it('asks once per engine, and separately for another binary or context', function()
+      local cfg = fresh_cfg()
+      endpoint = 'ssh://box'
+      assert.is_string(docker.remote(cfg))
+      endpoint = 'unix:///var/run/docker.sock'
+      assert.is_string(docker.remote(cfg))
+      assert.equals(1, #calls)
+
+      local other = { docker = { bin = cfg.docker.bin, args = { '--context', 'local' } } }
+      assert.is_nil(docker.remote(other))
+      assert.equals(2, #calls)
+    end)
+
+    it('treats an unanswered `context inspect` as a local engine', function()
+      docker.run = function()
+        return '', 1, 'unknown command'
+      end
+      assert.is_nil(docker.remote(fresh_cfg()))
+    end)
   end)
 end)

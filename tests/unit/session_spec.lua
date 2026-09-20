@@ -90,6 +90,7 @@ describe('rift.session', function()
     originals = {
       foreign_clients = lsp.foreign_clients,
       docker_run = docker.run,
+      docker_remote = docker.remote,
       resolve = container.resolve,
       inspect = container.inspect,
       discover = container.discover,
@@ -118,6 +119,10 @@ describe('rift.session', function()
     end
 
     stub_docker()
+    -- A local engine unless a test says otherwise.
+    docker.remote = function()
+      return nil
+    end
 
     -- `:RiftInit` and completion resolve the root themselves; point them at
     -- the scratch project rather than at rift's own checkout.
@@ -194,6 +199,7 @@ describe('rift.session', function()
     session.disconnect(root)
 
     docker.run = originals.docker_run
+    docker.remote = originals.docker_remote
     container.resolve = originals.resolve
     container.inspect = originals.inspect
     container.discover = originals.discover
@@ -259,6 +265,26 @@ describe('rift.session', function()
       assert.equals(0, resolves)
       assert.same({}, docker_calls)
       assert.equals(1, #notified('not initialised; run :RiftInit'))
+    end)
+
+    it('refuses a remote engine before inspecting anything', function()
+      write_config(bound_config())
+      vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
+      docker.remote = function()
+        return 'rift: the docker engine at ssh://box is remote; nothing here can be mounted'
+      end
+      local resolves = 0
+      container.resolve = function()
+        resolves = resolves + 1
+        return resolved_app, nil
+      end
+
+      assert.is_false(session.connect(root))
+
+      assert.equals(1, #notified('the docker engine at ssh://box is remote'))
+      assert.equals(0, resolves)
+      assert.same({}, docker_calls)
+      assert.same({}, attached)
     end)
 
     it('attaches the inferred language servers on the first connect', function()

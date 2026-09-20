@@ -34,6 +34,8 @@ end
 
 describe('rift.health', function()
   local root, cache, report, docker_calls, docker_responses, resolved_app, resolve_err
+  --- What `docker.endpoint` and `docker.remote` answer.
+  local endpoint, remote_message
   --- Host tools `vim.fn.executable` reports missing: none unless a test says,
   --- so no test depends on what this machine has installed.
   local missing
@@ -84,6 +86,7 @@ describe('rift.health', function()
   before_each(function()
     root, cache = scratch(), scratch()
     report, docker_calls = {}, {}
+    remote_message = nil
     resolved_app, resolve_err = app_table(), nil
     docker_responses = {
       version = { '27.3.1', 0 },
@@ -100,6 +103,9 @@ describe('rift.health', function()
         error = vim.health.error,
       },
       docker_run = docker.run,
+      docker_available = docker.available,
+      docker_endpoint = docker.endpoint,
+      docker_remote = docker.remote,
       resolve = container.resolve,
       probe = run.probe,
       cache_dir = run.cache_dir,
@@ -122,6 +128,15 @@ describe('rift.health', function()
       docker_calls[#docker_calls + 1] = args
       local response = docker_responses[args[1]] or { '', 0 }
       return response[1] or '', response[2] or 0, response[3] or ''
+    end
+
+    -- A local engine unless a test says otherwise.
+    endpoint = 'unix:///var/run/docker.sock'
+    docker.endpoint = function()
+      return endpoint
+    end
+    docker.remote = function()
+      return remote_message
     end
 
     container.resolve = function()
@@ -149,6 +164,9 @@ describe('rift.health', function()
       vim.health[name] = fn
     end
     docker.run = originals.docker_run
+    docker.available = originals.docker_available
+    docker.endpoint = originals.docker_endpoint
+    docker.remote = originals.docker_remote
     container.resolve = originals.resolve
     run.probe = originals.probe
     run.cache_dir = originals.cache_dir
@@ -224,10 +242,69 @@ describe('rift.health', function()
       )
     end)
 
+    it('asks docker.available whether the daemon answers, and shows its version', function()
+      local asked = 0
+      docker.available = function()
+        asked = asked + 1
+        return true, '99.1.2', ''
+      end
+
+      health.check()
+
+      assert.equals(1, asked)
+      assert.equals(1, #matching('docker daemon reachable %(server 99%.1%.2%)'))
+      assert.same(
+        {},
+        vim.tbl_filter(function(call)
+          return call[1] == 'version'
+        end, docker_calls)
+      )
+    end)
+
+    it("puts docker.available's stderr in the message when the daemon does not answer", function()
+      docker.available = function()
+        return false, '', 'permission denied on /var/run/docker.sock'
+      end
+
+      health.check()
+
+      assert.equals(1, #lines('error'))
+      assert.equals(
+        1,
+        #matching('`docker version` failed: permission denied on /var/run/docker%.sock')
+      )
+    end)
+
+    it('says a local engine is local, with its endpoint', function()
+      endpoint = 'unix:///Users/me/.colima/docker.sock'
+
+      health.check()
+
+      assert.same({}, lines('error'))
+      assert.equals(
+        1,
+        #matching('docker engine is local %(unix:///Users/me/%.colima/docker%.sock%)')
+      )
+    end)
+
+    it('shows an error for a remote engine and carries on', function()
+      endpoint = 'ssh://build-box'
+      remote_message = 'rift: the docker engine at ssh://build-box is remote'
+
+      health.check()
+
+      local errors = lines('error')
+      assert.equals(1, #errors)
+      assert.equals(remote_message, errors[1].msg)
+      assert.equals(0, #matching('docker engine is local'))
+      -- The rest of the report still runs.
+      assert.equals(1, #matching('`%-%-init` available'))
+    end)
+
     it('reports an unbound project in a handful of lines, none red', function()
       health.check()
 
-      assert.is_true(#lines() >= 5 and #lines() <= 6)
+      assert.is_true(#lines() >= 6 and #lines() <= 7)
       assert.same({}, lines('error'))
       assert.same({}, lines('warn'))
       assert.equals(1, #matching('not bound; run :RiftInit'))

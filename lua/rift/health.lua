@@ -197,27 +197,35 @@ function M.check()
   local root = config.root()
   local cfg, status, read_err = read_config(root)
 
-  local version, code, stderr = docker.run(
-    cfg,
-    { 'version', '--format', '{{.Server.Version}}' },
-    { timeout = 5000 }
-  )
-  if code ~= 0 then
-    stderr = vim.trim(stderr)
+  local reachable, version, stderr = docker.available(cfg)
+  if not reachable then
     health.error(
       string.format(
         '`%s version` failed: %s',
         cfg.docker.bin,
-        stderr ~= '' and stderr or ('exited ' .. code)
+        stderr ~= '' and stderr or 'no answer'
       ),
       {
         'is Docker Desktop running?',
-        'for podman, colima or a remote engine, set `docker.bin` in .rift.json',
+        'for podman or colima, set `docker.bin` in .rift.json',
       }
     )
     return
   end
-  health.ok(string.format('docker daemon reachable (server %s)', vim.trim(version)))
+  health.ok(string.format('docker daemon reachable (server %s)', version))
+
+  local remote_engine = docker.remote(cfg)
+  if remote_engine then
+    health.error(remote_engine, {
+      'use a local engine: `docker context use default`, or unset DOCKER_HOST',
+    })
+  else
+    local endpoint = docker.endpoint(cfg)
+    health.ok(
+      endpoint ~= '' and string.format('docker engine is local (%s)', endpoint)
+        or 'docker engine is local'
+    )
+  end
 
   local init_binary, init_code = docker.run(cfg, { 'info', '--format', '{{.InitBinary}}' }, {
     timeout = 5000,
