@@ -7,8 +7,8 @@
 ---
 --- `bin` is `node` for every js_bundle, because the entrypoint the container
 --- runs is the runtime: `provision.ensure` hands the adapter
---- `/opt/rift/node`, and the adapter passes `entry_path()` as its first
---- argument. Nothing is installed into the app image.
+--- `/opt/rift/node` and the bundle's path in `ctx.entry`, which the adapter
+--- passes as node's first argument. Nothing is installed into the app image.
 ---
 --- Layout inside the mount:
 ---   lib/js/<npm>            -> versions/<npm>/<version>
@@ -19,36 +19,15 @@ local provision = require('rift.provision')
 
 local M = {}
 
---- The entry script's path **inside the container**, which is what the
---- adapter passes to node. The layout lives here rather than in each
---- adapter, so a change to it is one edit.
----@param desc table the descriptor
----@return string
-function M.entry_path(desc)
-  return string.format('%s/lib/js/%s/%s', provision.RIFT_BIN, desc.npm, desc.entry)
-end
-
---- The same file on the **host**, under the directory mounted at
---- `/opt/rift`. Both sides of one mount, so the layout has one home.
+--- The entry script on the **host**, under the directory mounted at
+--- `/opt/rift`. The layout lives here rather than in each adapter, so a
+--- change to it is one edit; `ensure` maps it to the container's side,
+--- because a pinned version runs a script the shared link does not name.
 ---@param bin_dir string host dir mounted at `/opt/rift`
 ---@param desc table the descriptor
 ---@return string
 function M.host_entry(bin_dir, desc)
   return string.format('%s/lib/js/%s/%s', bin_dir, desc.npm, desc.entry)
-end
-
---- What must be in the cache for this kind to run, for `:checkhealth`.
----
---- Both halves: `bin` is only the runtime, so a cache with `node` in it and
---- no bundle would otherwise pass and then fail at attach.
----@param bin_dir string
----@param desc table
----@return { path: string, what: string }[]
-function M.host_artifacts(bin_dir, desc)
-  return {
-    { path = bin_dir .. '/' .. desc.bin, what = desc.bin },
-    { path = M.host_entry(bin_dir, desc), what = desc.npm .. ' bundle' },
-  }
 end
 
 --- Resolve a package version through the npm registry.
@@ -113,48 +92,40 @@ end
 ---@param version string
 ---@return boolean ok
 ---@return string? err
-local function install(ctx, version)
+local function link(ctx, version)
   local pkg = ctx.descriptor.npm
-  local link = ctx.bin_dir .. '/lib/js/' .. pkg
+  local path = ctx.bin_dir .. '/lib/js/' .. pkg
   -- Not a constant `../../`: a scoped package (`@vtsls/language-server`)
   -- sits one directory deeper than an unscoped one, and the target has to
   -- climb back exactly as far as the link actually is.
   return provision.link(
-    link,
-    provision.climb(ctx.bin_dir, link) .. 'versions/' .. pkg .. '/' .. version
+    path,
+    provision.climb(ctx.bin_dir, path) .. 'versions/' .. pkg .. '/' .. version
   )
 end
 
+--- Where a version is unpacked, and the entry script inside it.
 ---@param ctx rift.provision.Ctx
----@return string? host_bin
+---@param version string
+---@return string dir
+---@return string entry
+local function version_paths(ctx, version)
+  local dir = ctx.bin_dir .. '/versions/' .. ctx.descriptor.npm .. '/' .. version
+  return dir, dir .. '/' .. ctx.descriptor.entry
+end
+
+--- Download `version` and unpack it into its own directory. Returns the
+--- entry script the adapter passes to node: the shared link for `latest`,
+--- the versioned file for a pin, which must not move a link every other
+--- project reads.
+---@param ctx rift.provision.Ctx
+---@param version string
+---@param dist { tarball: string, shasum: string? }
+---@return string? host_entry
 ---@return string? err
-function M.ensure(ctx)
+local function install(ctx, version, dist)
   local desc, name = ctx.descriptor, ctx.adapter.name
   local pkg = desc.npm
-  local versions = ctx.bin_dir .. '/versions/' .. pkg
-  local entry = M.host_entry(ctx.bin_dir, desc)
-
-  -- The runtime first: it has its own hot path, and a bundle without it is
-  -- not runnable anyway.
-  local node_bin, nerr = node.ensure(ctx)
-  if not node_bin then
-    return nil, nerr
-  end
-
-  -- Hot path. A single stat, no network.
-  if ctx.version == 'latest' then
-    if vim.fn.filereadable(entry) == 1 then
-      return node_bin, nil
-    end
-  elseif vim.fn.filereadable(versions .. '/' .. ctx.version .. '/' .. desc.entry) == 1 then
-    local ok, err = install(ctx, ctx.version)
-    return ok and node_bin or nil, err and ('rift: ' .. err) or nil
-  end
-
-  local version, dist, rerr = M.resolve(pkg, ctx.version)
-  if not version then
-    return nil, 'rift: cannot resolve ' .. name .. ': ' .. rerr
-  end
 
   log.progress(string.format('rift: downloading %s %s…', name, version))
 
@@ -164,7 +135,7 @@ function M.ensure(ctx)
     return nil, 'rift: ' .. derr
   end
 
-  local dir = versions .. '/' .. version
+  local dir, entry = version_paths(ctx, version)
   local tmp = provision.stage_version(dir)
 
   -- `strip = 1`: every npm tarball wraps its contents in `package/`.
@@ -190,13 +161,96 @@ function M.ensure(ctx)
     return nil, 'rift: ' .. merr
   end
 
-  local lok, lerr = install(ctx, version)
+  log.debug(string.format('rift: installed %s %s', name, version))
+
+  if ctx.version ~= 'latest' then
+    return entry, nil
+  end
+
+  local lok, lerr = link(ctx, version)
   if not lok then
     return nil, 'rift: ' .. lerr
   end
+  return M.host_entry(ctx.bin_dir, desc), nil
+end
 
-  log.debug(string.format('rift: installed %s %s', name, version))
-  return node_bin, nil
+--- The runtime, and the bundle it runs.
+---
+--- `host_bin` is Node, which is what `provision.ensure` turns into the
+--- container's entrypoint; the bundle travels beside it in `extra.entry`,
+--- because a pin runs a versioned script that the shared `lib/js/<pkg>`
+--- link does not point at.
+---@param ctx rift.provision.Ctx
+---@return string? host_bin
+---@return string? err
+---@return { entry: string }? extra the bundle's in-container path
+function M.ensure(ctx)
+  local desc, name = ctx.descriptor, ctx.adapter.name
+  local pkg = desc.npm
+
+  -- The runtime first: it has its own hot path, and a bundle without it is
+  -- not runnable anyway.
+  local node_bin, nerr = node.ensure(ctx)
+  if not node_bin then
+    return nil, nerr
+  end
+
+  --- What `ensure` answers for the entry script at `host_entry`.
+  local function answer(host_entry)
+    return node_bin, nil, { entry = provision.container_path(ctx, host_entry) }
+  end
+
+  -- Hot path. A single stat, no network. A pin runs its own version's
+  -- script rather than relinking the one every project shares.
+  if ctx.version == 'latest' then
+    local entry = M.host_entry(ctx.bin_dir, desc)
+    if vim.fn.filereadable(entry) == 1 then
+      return answer(entry)
+    end
+  else
+    local _, pinned = version_paths(ctx, ctx.version)
+    if vim.fn.filereadable(pinned) == 1 then
+      return answer(pinned)
+    end
+  end
+
+  if ctx.dry_run then
+    return nil, provision.not_installed(pkg .. ' bundle')
+  end
+
+  local version, dist, rerr = M.resolve(pkg, ctx.version)
+  if not version then
+    return nil, 'rift: cannot resolve ' .. name .. ': ' .. rerr
+  end
+
+  local entry, ierr = install(ctx, version, dist)
+  if not entry then
+    return nil, ierr
+  end
+  return answer(entry)
+end
+
+--- Move the shared `lib/js/<pkg>` link to the newest published version, for
+--- `:RiftUpdate`.
+---
+--- The registry caches nothing on this side, so the lookup needs no `force`.
+--- Node is not touched: its version is rift's decision, bumped in
+--- `provision/node.lua` rather than by whatever npm published today.
+---@param ctx rift.provision.Ctx
+---@return rift.provision.Update?
+---@return string? err
+function M.update(ctx)
+  local pkg = ctx.descriptor.npm
+
+  local version, dist, rerr = M.resolve(pkg, 'latest')
+  if not version then
+    return nil, 'rift: cannot resolve ' .. ctx.adapter.name .. ': ' .. rerr
+  end
+
+  local dir = version_paths(ctx, version)
+  return provision.updated(ctx.bin_dir .. '/lib/js/' .. pkg, dir, version, function()
+    return install(ctx, version, dist)
+  end)
 end
 
 return M

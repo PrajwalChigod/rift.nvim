@@ -98,6 +98,9 @@ local detected = {}
 ---@field bin_mount string host dir mounted at `/opt/rift`
 ---@field extra_mounts table[] language's mounts plus this adapter's state
 ---@field state_dir string? in-container scratch dir, when `state` is set
+---@field entry string? in-container path of the script a `js_bundle` server
+---  runs -- versioned when the version is pinned, so an adapter passes this
+---  rather than working the path out for itself
 
 --- Load the adapter module for `name`.
 ---@param name string
@@ -416,6 +419,30 @@ end
 function M.overrides(cfg, name)
   local o = vim.tbl_get(cfg, 'adapters', 'lsp', 'overrides', name)
   return type(o) == 'table' and o or {}
+end
+
+--- Which version of `adapter`'s server to install, in precedence order:
+--- what the developer pinned in `.rift.json`, then what the adapter derives
+--- from the project (`tsc` *is* the TypeScript compiler, so the version the
+--- project depends on is the only correct one), then nil for the latest
+--- release. An explicit pin is a decision and always wins.
+---
+--- Here rather than in `provision`, which knows nothing about the LSP
+--- registry and must not start to; and shared, because `lsp.attach` and
+--- `:checkhealth rift.lsp` must ask for the same artifact.
+---@param cfg table
+---@param adapter rift.lsp.Adapter
+---@param resolved rift.Resolved?
+---@return string? version
+function M.version(cfg, adapter, resolved)
+  local pinned = M.overrides(cfg, adapter.name).version
+  if pinned then
+    return pinned
+  end
+  if resolved and type(adapter.version) == 'function' then
+    return adapter.version(resolved)
+  end
+  return nil
 end
 
 return M

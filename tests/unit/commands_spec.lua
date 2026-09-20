@@ -16,21 +16,85 @@ describe('rift commands', function()
     vim.cmd('runtime plugin/rift.lua')
   end)
 
-  it('registers the four verbs without any module being loaded first', function()
+  it('registers the five verbs without any module being loaded first', function()
     local commands = vim.api.nvim_get_commands({})
     assert.is_truthy(commands.RiftInit)
     assert.is_truthy(commands.RiftConnect)
     assert.is_truthy(commands.RiftDisconnect)
+    assert.is_truthy(commands.RiftUpdate)
     assert.is_truthy(commands.RiftCleanup)
   end)
 
-  it('takes an optional container name on :RiftInit only', function()
+  it('takes an optional argument on :RiftInit and :RiftUpdate only', function()
     local commands = vim.api.nvim_get_commands({})
     assert.equals('?', commands.RiftInit.nargs)
+    assert.equals('?', commands.RiftUpdate.nargs)
     assert.is_false(commands.RiftInit.bang)
+    assert.is_false(commands.RiftUpdate.bang)
     -- Cleanup is its own verb, not a bang on disconnect that is easy to miss.
     assert.is_false(commands.RiftDisconnect.bang)
     assert.is_false(commands.RiftCleanup.bang)
+  end)
+
+  describe(':RiftUpdate', function()
+    local originals = {}
+
+    before_each(function()
+      originals = {
+        enqueue = session.enqueue,
+        update = session.update,
+        manageable_servers = session.manageable_servers,
+        config_root = config.root,
+        config_load = config.load,
+      }
+    end)
+
+    after_each(function()
+      session.enqueue = originals.enqueue
+      session.update = originals.update
+      session.manageable_servers = originals.manageable_servers
+      config.root = originals.config_root
+      config.load = originals.config_load
+    end)
+
+    it('goes through the queue, with the server it was given', function()
+      local queued, called = 0, nil
+      session.enqueue = function(_, fn)
+        queued = queued + 1
+        fn()
+      end
+      session.update = function(name, root)
+        called = { name = name, root = root }
+      end
+      config.root = function()
+        return '/p'
+      end
+
+      vim.cmd('RiftUpdate ty')
+
+      assert.equals(1, queued)
+      assert.same({ name = 'ty', root = '/p' }, called)
+
+      vim.cmd('RiftUpdate')
+      assert.same({ name = nil, root = '/p' }, called)
+    end)
+
+    it('completes the servers the project would attach', function()
+      config.root = function()
+        return '/p'
+      end
+      config.load = function()
+        return H.cfg()
+      end
+      session.manageable_servers = function()
+        return { 'ruff', 'ty' }
+      end
+
+      -- The command's `complete` is a one-line forward to this.
+      assert.is_function(vim.api.nvim_get_commands({}).RiftUpdate.complete)
+      assert.same({ 'ruff', 'ty' }, session.complete_servers(''))
+      assert.same({ 'ruff' }, session.complete_servers('r'))
+    end)
   end)
 
   it('runs nothing on quit: closing stdin is what stops the containers', function()

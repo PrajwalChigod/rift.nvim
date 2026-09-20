@@ -107,36 +107,23 @@ function M.host_tools()
   return { 'curl' }
 end
 
+--- The shared link `latest` runs from.
 ---@param ctx rift.provision.Ctx
+---@return string
+local function link_of(ctx)
+  return ctx.bin_dir .. '/' .. ctx.descriptor.bin
+end
+
+--- Build `version` in a throwaway container and return the binary to run:
+--- the shared link for `latest`, the versioned file for a pin, which must
+--- not move a link every other project reads.
+---@param ctx rift.provision.Ctx
+---@param version string
 ---@return string? host_bin
 ---@return string? err
-function M.ensure(ctx)
+local function install(ctx, version)
   local desc, name = ctx.descriptor, ctx.adapter.name
-  local link = ctx.bin_dir .. '/' .. desc.bin
-  local versions = ctx.bin_dir .. '/versions/' .. name
-
-  if type(desc.module) ~= 'string' or type(desc.builder_image) ~= 'string' then
-    return nil, string.format('rift: adapter `%s` declares an incomplete go_install', name)
-  end
-
-  -- Hot path: a single stat, no network and no container.
-  if ctx.version == 'latest' then
-    if vim.fn.filereadable(link) == 1 then
-      return link, nil
-    end
-  else
-    local pinned = versions .. '/' .. ctx.version .. '/' .. desc.bin
-    if vim.fn.filereadable(pinned) == 1 then
-      return provision.install_bin(ctx, pinned)
-    end
-  end
-
-  local version, rerr = M.resolve(desc.module, ctx.version)
-  if not version then
-    return nil, 'rift: cannot resolve ' .. name .. ': ' .. rerr
-  end
-
-  local dir = versions .. '/' .. version
+  local dir = ctx.bin_dir .. '/versions/' .. name .. '/' .. version
   local tmp = provision.stage_version(dir)
 
   log.progress(
@@ -187,13 +174,78 @@ function M.ensure(ctx)
     return nil, 'rift: ' .. merr
   end
 
-  local installed, ierr = provision.install_bin(ctx, dir .. '/' .. desc.bin)
+  local built = dir .. '/' .. desc.bin
+  if ctx.version ~= 'latest' then
+    vim.uv.fs_chmod(built, 493) -- 0755
+    log.debug(string.format('rift: installed %s %s at %s', name, version, built))
+    return built, nil
+  end
+
+  local installed, ierr = provision.install_bin(ctx, built)
   if not installed then
     return nil, ierr
   end
 
   log.debug(string.format('rift: installed %s %s at %s', name, version, installed))
   return installed, nil
+end
+
+---@param ctx rift.provision.Ctx
+---@return string? host_bin
+---@return string? err
+function M.ensure(ctx)
+  local desc, name = ctx.descriptor, ctx.adapter.name
+  local versions = ctx.bin_dir .. '/versions/' .. name
+
+  if type(desc.module) ~= 'string' or type(desc.builder_image) ~= 'string' then
+    return nil, string.format('rift: adapter `%s` declares an incomplete go_install', name)
+  end
+
+  -- Hot path: a single stat, no network and no container. A pin runs from
+  -- its own directory rather than relinking the one every project shares.
+  if ctx.version == 'latest' then
+    if vim.fn.filereadable(link_of(ctx)) == 1 then
+      return link_of(ctx), nil
+    end
+  else
+    local pinned = versions .. '/' .. ctx.version .. '/' .. desc.bin
+    if vim.fn.filereadable(pinned) == 1 then
+      vim.uv.fs_chmod(pinned, 493) -- 0755
+      return pinned, nil
+    end
+  end
+
+  if ctx.dry_run then
+    return nil, provision.not_installed(desc.bin)
+  end
+
+  local version, rerr = M.resolve(desc.module, ctx.version)
+  if not version then
+    return nil, 'rift: cannot resolve ' .. name .. ': ' .. rerr
+  end
+
+  return install(ctx, version)
+end
+
+--- Move the shared link to the newest module version, for `:RiftUpdate`.
+---
+--- The module proxy caches nothing on this side, so `resolve` needs no
+--- `force`: it is one GET that always answers afresh.
+---@param ctx rift.provision.Ctx
+---@return rift.provision.Update?
+---@return string? err
+function M.update(ctx)
+  local desc, name = ctx.descriptor, ctx.adapter.name
+
+  local version, rerr = M.resolve(desc.module, 'latest')
+  if not version then
+    return nil, 'rift: cannot resolve ' .. name .. ': ' .. rerr
+  end
+
+  local dir = ctx.bin_dir .. '/versions/' .. name .. '/' .. version
+  return provision.updated(link_of(ctx), dir, version, function()
+    return install(ctx, version)
+  end)
 end
 
 return M

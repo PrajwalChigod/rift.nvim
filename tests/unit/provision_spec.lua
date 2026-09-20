@@ -472,7 +472,7 @@ describe('rift.provision', function()
       assert.equals('/opt/rift/ty', provision.ensure(cfg(), APP, ADAPTER))
     end)
 
-    it('relinks a pinned version that is already extracted, without network', function()
+    it('runs a pinned version already extracted from its own directory, without network', function()
       vim.fn.mkdir(cache .. '/bin/linux-arm64/versions/ty/v0.0.70', 'p')
       vim.fn.writefile({ 'old' }, cache .. '/bin/linux-arm64/versions/ty/v0.0.70/ty')
       vim.fn.mkdir(cache .. '/bin/linux-arm64/versions/ty/v0.0.79', 'p')
@@ -482,18 +482,35 @@ describe('rift.provision', function()
         error('unexpected vim.system call: ' .. table.concat(argv, ' '))
       end
 
-      assert.equals('/opt/rift/ty', provision.ensure(cfg(), APP, ADAPTER, { version = 'v0.0.70' }))
-      assert.equals('versions/ty/v0.0.70/ty', vim.uv.fs_readlink(cache .. '/bin/linux-arm64/ty'))
+      assert.equals(
+        '/opt/rift/versions/ty/v0.0.70/ty',
+        provision.ensure(cfg(), APP, ADAPTER, { version = 'v0.0.70' })
+      )
+      -- The link is what every other project on this machine runs.
+      assert.equals('versions/ty/v0.0.79/ty', vim.uv.fs_readlink(cache .. '/bin/linux-arm64/ty'))
     end)
 
-    it('uses a pinned tag verbatim and skips the release lookup', function()
+    it('uses a pinned tag verbatim, skips the release lookup and leaves the link alone', function()
       local archive = fixture_tarball('ty.tar.gz', 'ty-aarch64-unknown-linux-musl', 'ty')
+      vim.fn.mkdir(cache .. '/bin/linux-arm64/versions/ty/v0.0.79', 'p')
+      vim.fn.writefile({ 'new' }, cache .. '/bin/linux-arm64/versions/ty/v0.0.79/ty')
+      assert(provision.link(cache .. '/bin/linux-arm64/ty', 'versions/ty/v0.0.79/ty'))
       stub_network({ archive = archive })
 
-      assert.equals('/opt/rift/ty', provision.ensure(cfg(), APP, ADAPTER, { version = 'v0.0.70' }))
+      assert.equals(
+        '/opt/rift/versions/ty/v0.0.70/ty-aarch64-unknown-linux-musl/ty',
+        provision.ensure(cfg(), APP, ADAPTER, { version = 'v0.0.70' })
+      )
 
       assert.equals(1, #curls())
       assert.is_truthy(curls()[1][#curls()[1]]:find('/download/v0.0.70/', 1, true))
+      assert.equals('versions/ty/v0.0.79/ty', vim.uv.fs_readlink(cache .. '/bin/linux-arm64/ty'))
+      assert.equals(
+        1,
+        vim.fn.executable(
+          cache .. '/bin/linux-arm64/versions/ty/v0.0.70/ty-aarch64-unknown-linux-musl/ty'
+        )
+      )
     end)
 
     it('reuses the cached latest tag within a day', function()
@@ -813,6 +830,115 @@ describe('rift.provision', function()
       bin, err = provision.ensure(cfg(), APP, { name = 'y' })
       assert.is_nil(bin)
       assert.is_truthy(err:find('no provision', 1, true))
+    end)
+
+    describe('dry_run', function()
+      it('answers from the cache and never reaches the network', function()
+        vim.fn.mkdir(cache .. '/bin/linux-arm64/versions/ty/v1', 'p')
+        vim.fn.writefile({ 'bin' }, cache .. '/bin/linux-arm64/versions/ty/v1/ty')
+        assert(provision.link(cache .. '/bin/linux-arm64/ty', 'versions/ty/v1/ty'))
+        vim.system = function(argv)
+          error('unexpected vim.system call: ' .. table.concat(argv, ' '))
+        end
+
+        local bin, err = provision.ensure(cfg(), APP, ADAPTER, { dry_run = true })
+
+        assert.is_nil(err)
+        assert.equals('/opt/rift/ty', bin)
+      end)
+
+      it("answers a pin with the version's own path", function()
+        vim.fn.mkdir(cache .. '/bin/linux-arm64/versions/ty/v0.0.70', 'p')
+        vim.fn.writefile({ 'old' }, cache .. '/bin/linux-arm64/versions/ty/v0.0.70/ty')
+        vim.system = function(argv)
+          error('unexpected vim.system call: ' .. table.concat(argv, ' '))
+        end
+
+        assert.equals(
+          '/opt/rift/versions/ty/v0.0.70/ty',
+          provision.ensure(cfg(), APP, ADAPTER, { version = 'v0.0.70', dry_run = true })
+        )
+      end)
+
+      it('reports what is missing instead of downloading it', function()
+        stub_network({ tag = 'v0.0.79' })
+
+        local bin, err = provision.ensure(cfg(), APP, ADAPTER, { dry_run = true })
+
+        assert.is_nil(bin)
+        assert.is_truthy(err:find('no ty in the cache', 1, true), err)
+        assert.equals(0, #curls())
+      end)
+    end)
+  end)
+
+  describe('update()', function()
+    --- A cache holding `tag`, linked, as a first install leaves it.
+    ---@param tag string
+    local function installed(tag)
+      local dir = cache .. '/bin/linux-arm64/versions/ty/' .. tag
+      vim.fn.mkdir(dir, 'p')
+      vim.fn.writefile({ tag }, dir .. '/ty')
+      assert(provision.link(cache .. '/bin/linux-arm64/ty', 'versions/ty/' .. tag .. '/ty'))
+    end
+
+    it('downloads and relinks when github has a newer tag', function()
+      installed('v0.0.70')
+      local archive = fixture_tarball('ty.tar.gz', 'ty-aarch64-unknown-linux-musl', 'ty')
+      stub_network({ tag = 'v0.0.79', archive = archive })
+
+      local result, err = provision.update(cfg(), APP, ADAPTER)
+
+      assert.is_nil(err)
+      assert.is_true(result.changed)
+      assert.equals('v0.0.79', result.tag)
+      assert.equals(
+        'versions/ty/v0.0.79/ty-aarch64-unknown-linux-musl/ty',
+        vim.uv.fs_readlink(cache .. '/bin/linux-arm64/ty')
+      )
+    end)
+
+    it('ignores the day-old cached answer', function()
+      installed('v0.0.70')
+      vim.fn.mkdir(cache .. '/downloads/astral-sh', 'p')
+      vim.fn.writefile({ 'v0.0.70' }, cache .. '/downloads/astral-sh/ty.latest')
+      local archive = fixture_tarball('ty.tar.gz', 'ty-aarch64-unknown-linux-musl', 'ty')
+      stub_network({ tag = 'v0.0.79', archive = archive })
+
+      local result, err = provision.update(cfg(), APP, ADAPTER)
+
+      assert.is_nil(err)
+      assert.is_true(result.changed)
+      assert.equals('v0.0.79', result.tag)
+      -- and the fresh answer replaces the stale one
+      assert.same({ 'v0.0.79' }, vim.fn.readfile(cache .. '/downloads/astral-sh/ty.latest'))
+    end)
+
+    it('downloads nothing when the link already resolves into the latest tag', function()
+      installed('v0.0.79')
+      stub_network({ tag = 'v0.0.79' })
+
+      local result, err = provision.update(cfg(), APP, ADAPTER)
+
+      assert.is_nil(err)
+      assert.is_false(result.changed)
+      assert.equals('v0.0.79', result.tag)
+      assert.equals(1, #curls(), 'only the release lookup')
+      assert.equals('versions/ty/v0.0.79/ty', vim.uv.fs_readlink(cache .. '/bin/linux-arm64/ty'))
+    end)
+
+    it('skips a server the caller named a version for', function()
+      installed('v0.0.70')
+      vim.system = function(argv)
+        error('unexpected vim.system call: ' .. table.concat(argv, ' '))
+      end
+
+      local result, err = provision.update(cfg(), APP, ADAPTER, { version = 'v0.0.70' })
+
+      assert.is_nil(err)
+      assert.is_false(result.changed)
+      assert.is_true(result.pinned)
+      assert.equals('v0.0.70', result.tag)
     end)
   end)
 end)

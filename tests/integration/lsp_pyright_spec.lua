@@ -177,9 +177,14 @@ describe('rift integration (python, pyright + ruff)', function()
 
     local cmd = client('pyright').config.cmd
     assert.is_true(vim.tbl_contains(cmd, '/opt/rift/node'), 'pyright is not entered through node')
+    -- The fixture pins pyright, so the bundle is the pinned version's own,
+    -- not the `lib/js/pyright` link every project on this machine reads.
     assert.is_true(
-      vim.tbl_contains(cmd, '/opt/rift/lib/js/pyright/langserver.index.js'),
-      'pyright is not run from the bundle mount'
+      vim.tbl_contains(
+        cmd,
+        '/opt/rift/versions/pyright/' .. PYRIGHT_VERSION .. '/langserver.index.js'
+      ),
+      'pyright is not run from its version directory: ' .. vim.inspect(cmd)
     )
     assert.is_true(vim.tbl_contains(cmd, '--stdio'))
   end)

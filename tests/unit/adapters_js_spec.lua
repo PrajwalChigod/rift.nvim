@@ -37,7 +37,7 @@ end
 ---@param server_bin string
 ---@param info table?
 ---@return table conf
-local function inject(name, server_bin, info)
+local function inject(name, server_bin, info, entry)
   local adapter = assert(adapters.get(name))
   local res = resolved(info)
   -- Through the real seam, not a hand-built list: `lsp.mounts` is what
@@ -55,6 +55,7 @@ local function inject(name, server_bin, info)
     bin_mount = '/cache/bin/linux-arm64',
     extra_mounts = mounts,
     state_dir = state,
+    entry = entry,
   })
 end
 
@@ -147,17 +148,45 @@ describe('rift.adapters.lsp javascript', function()
       assert.equals('7.0.2', adapter.version(resolved({ typescript = '7.0.2' })))
       assert.is_nil(adapter.version(resolved({})))
     end)
+
+    it('runs whatever entrypoint provisioning handed it, pin included', function()
+      -- The project's own version is not `latest`, so it runs from its own
+      -- directory rather than from the link every project shares.
+      local conf = inject('tsc', '/opt/rift/versions/tsc/7.0.2/lib/tsc')
+
+      assert.equals(
+        '/opt/rift/versions/tsc/7.0.2/lib/tsc',
+        conf.cmd[vim.fn.index(conf.cmd, '--entrypoint') + 2]
+      )
+    end)
   end)
 
   describe('vtsls', function()
     it('enters through node with the bundle as its first argument', function()
-      local conf = inject('vtsls', '/opt/rift/node')
+      local conf = inject(
+        'vtsls',
+        '/opt/rift/node',
+        nil,
+        '/opt/rift/lib/js/@vtsls/language-server/bin/vtsls.js'
+      )
 
       assert.is_true(vim.tbl_contains(conf.cmd, '/opt/rift/node'))
       assert.is_true(
         vim.tbl_contains(conf.cmd, '/opt/rift/lib/js/@vtsls/language-server/bin/vtsls.js')
       )
       assert.is_true(vim.tbl_contains(conf.cmd, '--stdio'))
+    end)
+
+    it('runs the bundle provisioning handed it, which a pin makes versioned', function()
+      -- A pinned version runs from its own directory; the shared
+      -- `lib/js/<pkg>` link still points at whatever `latest` installed.
+      local pinned = '/opt/rift/versions/@vtsls/language-server/0.2.9/bin/vtsls.js'
+      local conf = inject('vtsls', '/opt/rift/node', nil, pinned)
+
+      assert.is_true(vim.tbl_contains(conf.cmd, pinned))
+      assert.is_false(
+        vim.tbl_contains(conf.cmd, '/opt/rift/lib/js/@vtsls/language-server/bin/vtsls.js')
+      )
     end)
 
     it('nulls processId: it is built on vscode-languageserver', function()

@@ -458,19 +458,11 @@ function M.attach(cfg, app, root, server_name)
     return false
   end
 
-  -- Which version to install, in precedence order: what the developer pinned
-  -- in `.rift.json`, then what the adapter derives from the project (`tsc`
-  -- *is* the TypeScript compiler, so the version the project depends on is
-  -- the only correct one), then the latest release. An explicit pin is a
-  -- decision and always wins. Decided here rather than in `provision`, which
-  -- knows nothing about the LSP registry and must not start to.
-  local version = adapters.overrides(cfg, server_name).version
-  if not version and type(adapter.version) == 'function' then
-    version = adapter.version(resolved)
-  end
+  local version = adapters.version(cfg, adapter, resolved)
 
   -- Cache hit on every attach but the first; a download otherwise.
-  local server_bin, perr = provision.ensure(cfg, app, adapter, { root = root, version = version })
+  local server_bin, perr, extra =
+    provision.ensure(cfg, app, adapter, { root = root, version = version })
   if not server_bin then
     log.error(perr)
     return false
@@ -496,6 +488,7 @@ function M.attach(cfg, app, root, server_name)
     bin_mount = bin_mount,
     extra_mounts = mounts,
     state_dir = state,
+    entry = (extra or {}).entry,
   })
 
   -- rift never sets `cmd_env`: it would apply to the host-side `docker run`

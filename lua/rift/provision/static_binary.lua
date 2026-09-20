@@ -66,35 +66,22 @@ function M.host_tools(desc)
   return tools
 end
 
+--- The shared link `latest` runs from.
 ---@param ctx rift.provision.Ctx
+---@return string
+local function link_of(ctx)
+  return ctx.bin_dir .. '/' .. ctx.descriptor.bin
+end
+
+--- Download `tag`, unpack it into its own version directory and return the
+--- binary to run: the shared link for `latest`, the versioned file for a
+--- pin, which must not move a link every other project reads.
+---@param ctx rift.provision.Ctx
+---@param tag string
 ---@return string? host_bin
 ---@return string? err
-function M.ensure(ctx)
+local function install(ctx, tag)
   local desc, name = ctx.descriptor, ctx.adapter.name
-  local link = ctx.bin_dir .. '/' .. desc.bin
-
-  -- Hot path. Whatever is at the link -- our symlink or a binary the
-  -- developer placed by hand -- is what the container will run, unless it
-  -- was installed for a C library this image does not have.
-  if ctx.version == 'latest' then
-    if vim.fn.filereadable(link) == 1 and not provision.wrong_libc(ctx, link) then
-      return link, nil
-    end
-  else
-    local pinned = provision.find_file(provision.version_dir(ctx, ctx.version), desc.bin, 2)
-    if pinned then
-      return provision.install_bin(ctx, pinned)
-    end
-  end
-
-  local tag = ctx.version
-  if tag == 'latest' then
-    local terr
-    tag, terr = provision.github_latest(desc.repo, ctx.downloads)
-    if not tag then
-      return nil, 'rift: cannot resolve the latest ' .. name .. ' release: ' .. terr
-    end
-  end
 
   local asset, aerr = M.asset_name(desc, provision.platform_for(ctx), tag)
   if not asset then
@@ -150,19 +137,82 @@ function M.ensure(ctx)
     return nil, string.format('rift: %s did not contain a `%s` binary', url, desc.bin)
   end
 
+  -- `found` is under the staged directory, which is gone after the commit;
+  -- the same relative path under `dir` is what survives it.
   local relative = found:sub(#tmp + 2)
   local mok, merr = provision.commit_version(tmp, dir, relative)
   if not mok then
     return nil, 'rift: ' .. merr
   end
 
-  local installed, ierr = provision.install_bin(ctx, dir .. '/' .. relative)
-  if not installed then
+  local installed = dir .. '/' .. relative
+  if ctx.version ~= 'latest' then
+    vim.uv.fs_chmod(installed, 493) -- 0755
+    log.debug(string.format('rift: installed %s %s at %s', name, tag, installed))
+    return installed, nil
+  end
+
+  local linked, ierr = provision.install_bin(ctx, installed)
+  if not linked then
     return nil, ierr
   end
 
-  log.debug(string.format('rift: installed %s %s at %s', name, tag, installed))
-  return installed, nil
+  log.debug(string.format('rift: installed %s %s at %s', name, tag, linked))
+  return linked, nil
+end
+
+---@param ctx rift.provision.Ctx
+---@return string? host_bin
+---@return string? err
+function M.ensure(ctx)
+  local desc, name = ctx.descriptor, ctx.adapter.name
+
+  -- Hot path. Whatever is at the link -- our symlink or a binary the
+  -- developer placed by hand -- is what the container will run, unless it
+  -- was installed for a C library this image does not have. A pin runs the
+  -- version it names, wherever that version already is.
+  if ctx.version == 'latest' then
+    local link = link_of(ctx)
+    if vim.fn.filereadable(link) == 1 and not provision.wrong_libc(ctx, link) then
+      return link, nil
+    end
+  else
+    local pinned = provision.find_file(provision.version_dir(ctx, ctx.version), desc.bin, 2)
+    if pinned then
+      vim.uv.fs_chmod(pinned, 493) -- 0755
+      return pinned, nil
+    end
+  end
+
+  if ctx.dry_run then
+    return nil, provision.not_installed(desc.bin)
+  end
+
+  local tag = ctx.version
+  if tag == 'latest' then
+    local terr
+    tag, terr = provision.github_latest(desc.repo, ctx.downloads)
+    if not tag then
+      return nil, 'rift: cannot resolve the latest ' .. name .. ' release: ' .. terr
+    end
+  end
+
+  return install(ctx, tag)
+end
+
+--- Move the shared link to the newest release, for `:RiftUpdate`.
+---@param ctx rift.provision.Ctx
+---@return rift.provision.Update?
+---@return string? err
+function M.update(ctx)
+  local tag, terr = provision.github_latest(ctx.descriptor.repo, ctx.downloads, { force = true })
+  if not tag then
+    return nil, 'rift: cannot resolve the latest ' .. ctx.adapter.name .. ' release: ' .. terr
+  end
+
+  return provision.updated(link_of(ctx), provision.version_dir(ctx, tag), tag, function()
+    return install(ctx, tag)
+  end)
 end
 
 return M

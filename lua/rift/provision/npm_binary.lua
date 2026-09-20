@@ -62,14 +62,6 @@ function M.host_bin(bin_dir, desc)
   return string.format('%s/%s/%s', bin_dir, desc.dir, desc.bin)
 end
 
---- What must be in the cache for this kind to run, for `:checkhealth`.
----@param bin_dir string
----@param desc table
----@return { path: string, what: string }[]
-function M.host_artifacts(bin_dir, desc)
-  return { { path = M.host_bin(bin_dir, desc), what = desc.bin } }
-end
-
 --- Point `<bin_dir>/<dir>` at the extracted package's `<subdir>`, relative to
 --- the mount root. The link is read inside the container, where the host
 --- cache path does not exist, so the target must stay relative.
@@ -77,7 +69,7 @@ end
 ---@param version string
 ---@return boolean ok
 ---@return string? err
-local function install(ctx, version)
+local function link(ctx, version)
   local desc = ctx.descriptor
   local target = string.format('versions/%s/%s/%s', ctx.adapter.name, version, desc.subdir)
   return provision.link(ctx.bin_dir .. '/' .. desc.dir, target)
@@ -106,37 +98,25 @@ local function resolve_version(ctx)
   return version, nil
 end
 
+--- Where a version is unpacked, and the binary inside it.
 ---@param ctx rift.provision.Ctx
+---@param version string
+---@return string dir
+---@return string bin
+local function version_paths(ctx, version)
+  local dir = ctx.bin_dir .. '/versions/' .. ctx.adapter.name .. '/' .. version
+  return dir, string.format('%s/%s/%s', dir, ctx.descriptor.subdir, ctx.descriptor.bin)
+end
+
+--- Download `version`, unpack it into its own directory and return the
+--- binary to run: the shared link for `latest`, the versioned file for a
+--- pin, which must not move a link every other project reads.
+---@param ctx rift.provision.Ctx
+---@param version string
 ---@return string? host_bin
 ---@return string? err
-function M.ensure(ctx)
+local function install(ctx, version)
   local desc, name = ctx.descriptor, ctx.adapter.name
-  local versions = ctx.bin_dir .. '/versions/' .. name
-  local link_bin = M.host_bin(ctx.bin_dir, desc)
-
-  for _, field in ipairs({ 'npm', 'dir', 'subdir', 'bin' }) do
-    if type(desc[field]) ~= 'string' then
-      return nil, string.format('rift: adapter `%s` declares an incomplete npm_binary', name)
-    end
-  end
-
-  -- Hot path: a single stat, no network.
-  if ctx.version == 'latest' then
-    if vim.fn.filereadable(link_bin) == 1 then
-      return link_bin, nil
-    end
-  else
-    local pinned = string.format('%s/%s/%s/%s', versions, ctx.version, desc.subdir, desc.bin)
-    if vim.fn.filereadable(pinned) == 1 then
-      local ok, err = install(ctx, ctx.version)
-      return ok and link_bin or nil, err and ('rift: ' .. err) or nil
-    end
-  end
-
-  local version, verr = resolve_version(ctx)
-  if not version then
-    return nil, 'rift: cannot resolve ' .. name .. ': ' .. verr
-  end
 
   local pkg = M.package_name(desc, ctx.platform)
   local _, dist, rerr = js_bundle.resolve(pkg, version)
@@ -153,7 +133,7 @@ function M.ensure(ctx)
     return nil, 'rift: ' .. derr
   end
 
-  local dir = versions .. '/' .. version
+  local dir, bin = version_paths(ctx, version)
   local tmp = provision.stage_version(dir)
 
   -- `strip = 1`: every npm tarball wraps its contents in `package/`.
@@ -176,15 +156,78 @@ function M.ensure(ctx)
   end
 
   -- The container may run as a different user than the host.
-  vim.uv.fs_chmod(dir .. '/' .. relative, 493) -- 0755
+  vim.uv.fs_chmod(bin, 493) -- 0755
 
-  local lok, lerr = install(ctx, version)
+  if ctx.version ~= 'latest' then
+    log.debug(string.format('rift: installed %s %s at %s', name, version, bin))
+    return bin, nil
+  end
+
+  local lok, lerr = link(ctx, version)
   if not lok then
     return nil, 'rift: ' .. lerr
   end
 
+  local link_bin = M.host_bin(ctx.bin_dir, desc)
   log.debug(string.format('rift: installed %s %s at %s', name, version, link_bin))
   return link_bin, nil
+end
+
+---@param ctx rift.provision.Ctx
+---@return string? host_bin
+---@return string? err
+function M.ensure(ctx)
+  local desc, name = ctx.descriptor, ctx.adapter.name
+  local link_bin = M.host_bin(ctx.bin_dir, desc)
+
+  for _, field in ipairs({ 'npm', 'dir', 'subdir', 'bin' }) do
+    if type(desc[field]) ~= 'string' then
+      return nil, string.format('rift: adapter `%s` declares an incomplete npm_binary', name)
+    end
+  end
+
+  -- Hot path: a single stat, no network. A pin runs from its own package
+  -- directory rather than relinking the one every project shares.
+  if ctx.version == 'latest' then
+    if vim.fn.filereadable(link_bin) == 1 then
+      return link_bin, nil
+    end
+  else
+    local _, pinned = version_paths(ctx, ctx.version)
+    if vim.fn.filereadable(pinned) == 1 then
+      vim.uv.fs_chmod(pinned, 493) -- 0755
+      return pinned, nil
+    end
+  end
+
+  if ctx.dry_run then
+    return nil, provision.not_installed(desc.bin)
+  end
+
+  local version, verr = resolve_version(ctx)
+  if not version then
+    return nil, 'rift: cannot resolve ' .. name .. ': ' .. verr
+  end
+
+  return install(ctx, version)
+end
+
+--- Move the shared link to the newest published version, for `:RiftUpdate`.
+---
+--- The registry caches nothing on this side, so the lookup needs no `force`.
+---@param ctx rift.provision.Ctx
+---@return rift.provision.Update?
+---@return string? err
+function M.update(ctx)
+  local version, verr = resolve_version(ctx)
+  if not version then
+    return nil, 'rift: cannot resolve ' .. ctx.adapter.name .. ': ' .. verr
+  end
+
+  local dir = version_paths(ctx, version)
+  return provision.updated(ctx.bin_dir .. '/' .. ctx.descriptor.dir, dir, version, function()
+    return install(ctx, version)
+  end)
 end
 
 return M

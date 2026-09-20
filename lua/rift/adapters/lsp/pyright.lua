@@ -5,7 +5,6 @@
 --- `vscode-languageserver`, which watches the client pid and exits when it
 --- cannot see it -- and the host pid is not in the container's namespace.
 local adapters = require('rift.adapters.lsp')
-local js_bundle = require('rift.provision.js_bundle')
 
 local M = {}
 
@@ -41,7 +40,7 @@ M.watches_client_pid = true
 ---@param ctx rift.lsp.Ctx
 ---@return table config for `vim.lsp.config()`
 function M.inject(ctx)
-  return adapters.config(ctx, M, { args = { js_bundle.entry_path(M.provision), '--stdio' } })
+  return adapters.config(ctx, M, { args = { ctx.entry, '--stdio' } })
 end
 
 return M

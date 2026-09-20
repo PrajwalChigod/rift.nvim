@@ -10,59 +10,57 @@ local config = require('rift.config')
 local container = require('rift.container')
 local docker = require('rift.docker')
 local guard = require('rift.lsp.guard')
+local languages = require('rift.languages')
 local lsp = require('rift.lsp')
 local provision = require('rift.provision')
-local run = require('rift.run')
 local session = require('rift.session')
 
 local health = vim.health
 
 local M = {}
 
---- Report the server artifact in the host cache for the image's platform.
+--- Report the artifact the server would actually run.
+---
+--- Through `provision.ensure` in `dry_run` mode rather than by rebuilding
+--- the cache layout here: where an artifact lives is the delivery kind's
+--- business, and it depends on the **version** -- a pinned server runs from
+--- its own versioned directory, not from the link every project shares, and
+--- a check that looked at the link would pass while the pin was missing.
+--- A dry run answers from the cache and never downloads anything.
+---@param cfg table
 ---@param app table
+---@param root string
 ---@param adapter rift.lsp.Adapter
-local function check_artifact(app, adapter)
+---@param resolved rift.Resolved? for a version the adapter derives
+local function check_artifact(cfg, app, root, adapter, resolved)
   local platform, err = provision.platform(app)
   if not platform then
     health.error(err)
     return
   end
 
-  local bin = (adapter.provision or {}).bin
-  if not bin then
-    health.error(string.format('adapter `%s` declares no provision', adapter.name))
-    return
-  end
+  local version = adapters.version(cfg, adapter, resolved)
+  local server_bin, perr = provision.ensure(cfg, app, adapter, {
+    root = root,
+    version = version,
+    dry_run = true,
+  })
 
-  local bin_dir = run.bin_mount(app)
-
-  -- Where the artifact lives is the delivery kind's business, not this
-  -- module's: `js_bundle` has two halves and `npm_binary` puts its binary
-  -- inside a directory. A kind that says nothing gets the common layout.
-  local artifacts
-  local ok, kind = pcall(require, 'rift.provision.' .. tostring(adapter.provision.kind))
-  if ok and type(kind) == 'table' and type(kind.host_artifacts) == 'function' then
-    artifacts = kind.host_artifacts(bin_dir, adapter.provision)
-  else
-    artifacts = { { path = bin_dir .. '/' .. bin, what = bin } }
-  end
-
-  for _, artifact in ipairs(artifacts) do
-    if vim.fn.filereadable(artifact.path) == 1 then
-      health.ok(string.format('%s: %s present for %s', adapter.name, artifact.path, platform.id))
-    else
-      health.error(
-        string.format(
-          '%s: no %s artifact for %s (%s)',
-          adapter.name,
-          artifact.what,
-          platform.id,
-          artifact.path
-        ),
-        { 'run :RiftConnect -- rift downloads it on the next attach' }
+  if server_bin then
+    health.ok(
+      string.format(
+        '%s: %s present for %s (%s)',
+        adapter.name,
+        server_bin,
+        platform.id,
+        version or 'latest'
       )
-    end
+    )
+  else
+    health.error(
+      string.format('%s: %s for %s', adapter.name, perr, platform.id),
+      { 'run :RiftConnect -- rift downloads it on the next attach' }
+    )
   end
 end
 
@@ -334,6 +332,10 @@ function M.check()
     -- short-lived container, which an explicit `:checkhealth` can afford.
     local decision = adapters.select(cfg, lang, { app = app, root = root })
     local servers = decision.servers
+    -- Memoised, and `select` above has already paid for it where a language
+    -- has a rule of its own; `check_artifact` needs it for a version an
+    -- adapter derives from the project, as `tsc` does.
+    local resolved = languages.resolve(cfg, app, root, lang)
     if #servers == 0 then
       health.info(string.format('%s: no LSP adapter yet', lang))
     end
@@ -346,7 +348,7 @@ function M.check()
       if not adapter then
         health.error(aerr)
       else
-        check_artifact(app, adapter)
+        check_artifact(cfg, app, root, adapter, resolved)
         check_requires(cfg, app, root, adapter)
         check_registration(cfg, adapter)
       end

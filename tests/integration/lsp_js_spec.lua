@@ -167,36 +167,58 @@ describe('rift integration (javascript, tsc)', function()
     assert.is_true(vim.tbl_contains(c.config.cmd, '--stdio'))
   end)
 
+  --- The `--entrypoint` of the client's `docker run` argv.
+  ---@return string
+  local function entrypoint()
+    local cmd = tsc().config.cmd
+    for i, a in ipairs(cmd) do
+      if a == '--entrypoint' then
+        return cmd[i + 1]
+      end
+    end
+    error('no --entrypoint in the argv: ' .. vim.inspect(cmd))
+  end
+
+  --- The host directory mounted at `/opt/rift`.
+  ---@return string
+  local function bin_mount()
+    for _, a in ipairs(tsc().config.cmd) do
+      local dir = a:match('^(.*):/opt/rift:ro$')
+      if dir then
+        return dir
+      end
+    end
+    error('no /opt/rift mount in the argv')
+  end
+
   it('runs the binary from its package directory, with no node', function()
     ensure_attached()
 
-    local cmd = tsc().config.cmd
-    assert.is_true(
-      vim.tbl_contains(cmd, '/opt/rift/ts/tsc'),
-      'tsc is not entered from its package directory: ' .. vim.inspect(cmd)
+    assert.is_truthy(
+      entrypoint():match('/tsc$'),
+      'tsc is not entered from its package directory: ' .. entrypoint()
     )
     -- The binary is a static Go executable. If this ever starts going
     -- through node, the delivery kind has regressed to a js_bundle.
-    assert.is_false(vim.tbl_contains(cmd, '/opt/rift/node'), 'tsc went through node')
+    assert.is_false(vim.tbl_contains(tsc().config.cmd, '/opt/rift/node'), 'tsc went through node')
   end)
 
-  it('installs the version the project pins, not the latest release', function()
+  it('runs the version the project pins from its own directory, not the shared link', function()
     ensure_attached()
 
-    local bin_mount
-    for _, a in ipairs(tsc().config.cmd) do
-      bin_mount = a:match('^(.*):/opt/rift:ro$') or bin_mount
-    end
-    assert.is_truthy(bin_mount, 'no /opt/rift mount in the argv')
-
-    local link = vim.uv.fs_readlink(bin_mount .. '/ts')
-    assert.is_truthy(link, 'nothing linked at the mount root')
-    assert.is_truthy(link:find(TS_VERSION, 1, true), 'expected ' .. TS_VERSION .. ', got ' .. link)
+    -- The project's TypeScript is not `latest`, so it must not move
+    -- `bin/<platform>/ts`, which every project on this machine reads.
+    assert.equals(
+      '/opt/rift/versions/tsc/' .. TS_VERSION .. '/lib/tsc',
+      entrypoint(),
+      'tsc is not running from its own version directory'
+    )
 
     -- The data files the binary refuses to start without have to be its
-    -- siblings through that link.
-    assert.equals(1, vim.fn.filereadable(bin_mount .. '/ts/tsc'))
-    assert.equals(1, vim.fn.filereadable(bin_mount .. '/ts/lib.d.ts'))
+    -- siblings in that directory.
+    local dir = bin_mount() .. '/versions/tsc/' .. TS_VERSION .. '/lib'
+    assert.equals(1, vim.fn.filereadable(dir .. '/tsc'))
+    assert.equals(1, vim.fn.filereadable(dir .. '/lib.d.ts'))
   end)
 
   it('mounts the node_modules volume at the host path', function()

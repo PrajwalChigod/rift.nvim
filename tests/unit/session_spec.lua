@@ -1072,6 +1072,133 @@ describe('rift.session', function()
     end)
   end)
 
+  describe('update()', function()
+    local provision = require('rift.provision')
+    local languages = require('rift.languages')
+    local original_update, original_resolve
+    --- What `provision.update` answers, per server, and what it was asked.
+    local answers, asked
+
+    before_each(function()
+      answers, asked = {}, {}
+      original_update, original_resolve = provision.update, languages.resolve
+      provision.update = function(_, _, adapter, opts)
+        asked[#asked + 1] = { name = adapter.name, version = opts.version }
+        local answer = answers[adapter.name]
+        if not answer then
+          return nil, 'rift: ' .. adapter.name .. ' blew up'
+        end
+        return answer, nil
+      end
+      -- The real one would probe the container for the toolchain.
+      languages.resolve = function(_, _, _, name)
+        return { language = name, env = {}, workdir = root, info = {} }, nil
+      end
+      write_config(bound_config({
+        adapters = { lsp = { servers = { python = { 'ty', 'ruff' } } } },
+        languages = { enabled = { 'python' } },
+      }))
+    end)
+
+    after_each(function()
+      provision.update = original_update
+      languages.resolve = original_resolve
+    end)
+
+    --- Everything added to `list` since `from`: `attached_servers` is derived
+    --- from these lists, so they cannot be cleared between the connect and
+    --- the update.
+    ---@param list string[]
+    ---@param from integer
+    ---@return string[]
+    local function since(list, from)
+      return vim.list_slice(list, from + 1)
+    end
+
+    it('updates every desired server and restarts only the ones that moved', function()
+      assert.is_true(session.connect(root))
+      local a, d = #attached, #detached
+      answers.ty = { changed = true, tag = 'v0.0.79' }
+      answers.ruff = { changed = false, tag = '0.14.2' }
+
+      assert.is_true(session.update(nil, root))
+
+      assert.same(
+        { 'ty', 'ruff' },
+        vim.tbl_map(function(x)
+          return x.name
+        end, asked)
+      )
+      assert.same({ 'ty' }, since(detached, d))
+      assert.same({ 'ty' }, since(attached, a))
+      assert.equals(1, #notified('rift: updated ty to v0.0.79'))
+      assert.equals(1, #notified('rift: ruff is already 0.14.2'))
+    end)
+
+    it('updates only the server it was named', function()
+      assert.is_true(session.connect(root))
+      local a = #attached
+      answers.ty = { changed = false, tag = 'v0.0.79' }
+
+      assert.is_true(session.update('ty', root))
+
+      assert.same(
+        { 'ty' },
+        vim.tbl_map(function(x)
+          return x.name
+        end, asked)
+      )
+      assert.same({}, since(attached, a))
+    end)
+
+    it('passes the pin on, and says a pinned server was left alone', function()
+      write_config(bound_config({
+        adapters = {
+          lsp = {
+            servers = { python = { 'ty' } },
+            overrides = { ty = { version = 'v0.0.70' } },
+          },
+        },
+        languages = { enabled = { 'python' } },
+      }))
+      answers.ty = { changed = false, pinned = true, tag = 'v0.0.70' }
+
+      assert.is_true(session.update('ty', root))
+
+      assert.same({ { name = 'ty', version = 'v0.0.70' } }, asked)
+      assert.equals(1, #notified('rift: ty is pinned to v0.0.70 in .rift.json'))
+    end)
+
+    it('reports a server that failed and still updates the rest', function()
+      answers.ruff = { changed = false, tag = '0.14.2' }
+
+      assert.is_true(session.update(nil, root))
+
+      assert.equals(1, #notified('rift: ty blew up'))
+      assert.equals(1, #notified('rift: ruff is already 0.14.2'))
+    end)
+
+    it('refuses without a binding and never reaches docker', function()
+      write_config({ version = 1 })
+      docker_calls = {}
+
+      assert.is_false(session.update(nil, root))
+
+      assert.same({}, docker_calls)
+      assert.equals(1, #notified('not initialised'))
+    end)
+
+    it('leaves a server that is not attached alone, having installed the new one', function()
+      answers.ty = { changed = true, tag = 'v0.0.79' }
+      answers.ruff = { changed = true, tag = '0.14.2' }
+
+      assert.is_true(session.update(nil, root))
+
+      assert.same({}, attached)
+      assert.same({}, detached)
+    end)
+  end)
+
   describe('disconnect()', function()
     it('releases servers still held from startup', function()
       local guard = require('rift.lsp.guard')

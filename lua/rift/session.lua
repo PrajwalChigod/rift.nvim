@@ -15,6 +15,7 @@ local config = require('rift.config')
 local container = require('rift.container')
 local docker = require('rift.docker')
 local guard = require('rift.lsp.guard')
+local languages = require('rift.languages')
 local log = require('rift.log')
 local lsp = require('rift.lsp')
 local provision = require('rift.provision')
@@ -1249,6 +1250,112 @@ function M.init(name, root)
   end
 
   log.error((err and err.message) or 'rift: no container found for this project')
+end
+
+--- Move every server the project runs on `latest` to the newest release.
+---
+--- What `:RiftUpdate` runs. `latest` is resolved at install time and never
+--- again -- the attach path is one stat and must never reach the network --
+--- so this is the one moment a machine's shared `bin/<platform>/<server>`
+--- link moves, and it moves because the user asked.
+---
+--- A server whose version is pinned in `.rift.json` is said to be pinned and
+--- left alone: the pin *is* the version, and it runs from its own directory
+--- where nothing else can move it.
+---
+--- A server that changed is restarted, so the buffer is answered by the
+--- version that was just installed rather than by the one still running.
+---@param name string? one server, or every desired one
+---@param root string? defaults to the current buffer's project root
+---@return boolean ok
+function M.update(name, root)
+  root = root or config.root()
+
+  local cfg = config.load(root)
+  if not cfg then
+    return false
+  end
+
+  local stored = cfg.container or {}
+  if not (stored.compose_service or stored.name or stored.id) then
+    log.error('rift: not initialised; run :RiftInit')
+    return false
+  end
+
+  local app, err = container.resolve(cfg, root)
+  if not app then
+    log.error((err and err.message) or 'rift: could not resolve the bound container')
+    return false
+  end
+
+  local names = name and { name } or M.desired_servers(cfg, app, root)
+  if #names == 0 then
+    log.info('rift: no servers to update for this project')
+    return true
+  end
+
+  local changed = {}
+  for _, server in ipairs(names) do
+    local adapter, aerr = adapters.get(server)
+    if not adapter then
+      log.error(aerr)
+    else
+      -- The same precedence `lsp.attach` uses, so "pinned" here means
+      -- exactly what runs from a versioned directory there.
+      local resolved = languages.resolve(cfg, app, root, (adapter.languages or {})[1])
+      local result, uerr = provision.update(cfg, app, adapter, {
+        root = root,
+        version = adapters.version(cfg, adapter, resolved),
+      })
+      if not result then
+        log.error(uerr)
+      elseif result.pinned then
+        -- Which of the two sources it was matters: one is a line the
+        -- developer can delete, the other is the project's own dependency.
+        local why = adapters.overrides(cfg, server).version
+            and string.format('pinned to %s in .rift.json', result.tag)
+          or string.format('on %s, the version this project depends on', result.tag)
+        log.info(string.format('rift: %s is %s', server, why))
+      elseif result.changed then
+        log.info(string.format('rift: updated %s to %s', server, result.tag))
+        changed[#changed + 1] = server
+      else
+        log.info(string.format('rift: %s is already %s', server, result.tag))
+      end
+    end
+  end
+
+  -- Only what moved, and only where a client is up: an update with nothing
+  -- attached leaves the new version for the next attach to find.
+  for _, server in ipairs(changed) do
+    if lsp.is_running(server) then
+      stop_client(server)
+      lsp.attach(cfg, app, root, server)
+    end
+  end
+
+  return true
+end
+
+--- Completion for `:RiftUpdate`: the servers this project would attach.
+---
+--- `manageable_servers` rather than `desired_servers`: completion runs while
+--- the user is typing and must not start a probe container, and naming one
+--- server too many is harmless -- `update` refuses what has no adapter.
+---@param arg_lead string
+---@return string[]
+function M.complete_servers(arg_lead)
+  local cfg = config.load(config.root())
+  if not cfg then
+    return {}
+  end
+
+  local names = vim.tbl_filter(function(name)
+    return arg_lead == '' or vim.startswith(name, arg_lead)
+  end, M.manageable_servers(cfg, config.root()))
+
+  table.sort(names)
+  return names
 end
 
 --- Completion for `:RiftInit`: running containers, minus rift's own tooling

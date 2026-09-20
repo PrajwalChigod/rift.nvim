@@ -590,14 +590,43 @@ describe('rift.lsp.health', function()
 
       lsp_health.check()
 
-      assert.equals(1, #matching('ty: .*/bin/linux%-arm64/ty present for linux/arm64'))
+      assert.equals(1, #matching('ty: /opt/rift/ty present for linux/arm64 %(latest%)'))
+      assert.same({}, lines('error'))
+    end)
+
+    it('checks the versioned path a pinned server runs, not the shared link', function()
+      -- The link is `latest`'s, and every project on the machine shares it:
+      -- a check that looked at it would pass while the pin was missing.
+      install_artifact()
+      assert.is_true(config.save(
+        root,
+        bound_config({
+          adapters = { lsp = { overrides = { ty = { version = 'v0.0.70' } } } },
+        })
+      ))
+
+      lsp_health.check()
+
+      assert.equals(1, #matching('ty: no ty in the cache for linux/arm64'))
+
+      local dir = cache .. '/bin/linux-arm64/versions/ty/v0.0.70'
+      vim.fn.mkdir(dir, 'p')
+      vim.fn.writefile({ '' }, dir .. '/ty')
+      report = {}
+
+      lsp_health.check()
+
+      assert.equals(
+        1,
+        #matching('ty: /opt/rift/versions/ty/v0.0.70/ty present for linux/arm64 %(v0.0.70%)')
+      )
       assert.same({}, lines('error'))
     end)
 
     it('is red when the artifact is not in the cache', function()
       lsp_health.check()
 
-      assert.equals(1, #matching('no ty artifact for linux/arm64'))
+      assert.equals(1, #matching('ty: no ty in the cache for linux/arm64'))
       assert.equals(1, #lines('error'))
     end)
 
@@ -618,7 +647,7 @@ describe('rift.lsp.health', function()
 
       -- The runtime is present, so only the bundle is reported missing --
       -- and the message names which half it was.
-      assert.equals(1, #matching('pyright: no pyright bundle artifact'))
+      assert.equals(1, #matching('pyright: no pyright bundle in the cache'))
       assert.equals(1, #lines('error'))
     end)
 
@@ -636,7 +665,8 @@ describe('rift.lsp.health', function()
 
       lsp_health.check()
 
-      assert.equals(1, #matching('langserver%.index%.js present for'))
+      -- The runtime is the entrypoint; the bundle travels beside it.
+      assert.equals(1, #matching('pyright: /opt/rift/node present for'))
       assert.same({}, lines('error'))
     end)
 

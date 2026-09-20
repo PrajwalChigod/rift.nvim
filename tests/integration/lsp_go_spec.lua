@@ -186,9 +186,13 @@ describe('rift integration (go, gopls)', function()
     assert.is_truthy(c, 'gopls did not attach')
     assert.is_true(vim.lsp.buf_is_attached(main_buf, c.id), 'gopls is not on the buffer')
     assert.equals('docker', c.config.cmd[1], 'gopls is not running through docker')
+    -- The fixture pins gopls, so it runs from its own version directory and
+    -- leaves `bin/<platform>/gopls` -- which every project on this machine
+    -- reads -- wherever it was.
+    local versioned = '/opt/rift/versions/gopls/' .. GOPLS_VERSION .. '/gopls'
     assert.is_true(
-      vim.tbl_contains(c.config.cmd, '/opt/rift/gopls'),
-      'gopls is not entered from the read-only mount'
+      vim.tbl_contains(c.config.cmd, versioned),
+      'gopls is not entered from its version directory: ' .. vim.inspect(c.config.cmd)
     )
 
     -- `go_install` put a real binary in the cache. Read the mount out of the
@@ -201,7 +205,7 @@ describe('rift integration (go, gopls)', function()
     assert.is_truthy(bin_mount, 'no /opt/rift mount in the argv')
     assert.equals(
       1,
-      vim.fn.filereadable(bin_mount .. '/gopls'),
+      vim.fn.filereadable(bin_mount .. '/versions/gopls/' .. GOPLS_VERSION .. '/gopls'),
       'gopls is not in the host cache at ' .. tostring(bin_mount)
     )
   end)

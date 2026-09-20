@@ -106,6 +106,10 @@ function M.ensure(ctx)
     return link, nil
   end
 
+  if ctx.dry_run then
+    return nil, provision.not_installed('node')
+  end
+
   local libc = provision.libc(ctx.cfg, ctx.app, ctx.root)
   local musl = libc == 'musl'
   local url = M.url(ctx.platform, musl)

@@ -499,11 +499,13 @@ local LATEST_TTL = 24 * 60 * 60
 --- `Location` it answers with, and the page it leads to is not needed.
 ---@param repo string `owner/name`
 ---@param downloads string dir
+---@param opts { force: boolean? }? `force` skips the cache file, for
+---  `:RiftUpdate`, whose whole point is to ask again
 ---@return string? tag
 ---@return string? err
-function M.github_latest(repo, downloads)
+function M.github_latest(repo, downloads, opts)
   local cache = downloads .. '/' .. repo .. '.latest'
-  local stat = vim.uv.fs_stat(cache)
+  local stat = not (opts and opts.force) and vim.uv.fs_stat(cache) or nil
   if stat and os.time() - stat.mtime.sec < LATEST_TTL then
     local tag = vim.trim(table.concat(vim.fn.readfile(cache), ''))
     if tag ~= '' then
@@ -787,6 +789,59 @@ function M.install_bin(ctx, found)
   return link, nil
 end
 
+--- The in-container path of `host_path`, which must be under `ctx.bin_dir`.
+---
+--- The host cache directory is mounted at `/opt/rift`, so the two sides of
+--- the mount differ only in their prefix. Used for the artifacts a pin runs
+--- from their own versioned directory instead of from the shared link.
+---@param ctx rift.provision.Ctx
+---@param host_path string
+---@return string
+function M.container_path(ctx, host_path)
+  return M.RIFT_BIN .. host_path:sub(#ctx.bin_dir + 1)
+end
+
+--- Whether the symlink `link` resolves to `dir` or to something inside it.
+---
+--- How every kind answers "is the shared link already on this version": the
+--- target is relative and its shape differs per kind -- `versions/ty/<tag>/…`
+--- for one binary, `versions/clangd/<libc>/<tag>/<pkg>` for a package
+--- directory -- so it is resolved rather than parsed.
+---@param link string
+---@param dir string
+---@return boolean
+function M.links_into(link, dir)
+  local target = vim.uv.fs_readlink(link)
+  if not target then
+    return false
+  end
+  local resolved = vim.fs.normalize(vim.fs.dirname(link) .. '/' .. target)
+  dir = vim.fs.normalize(dir)
+  return resolved == dir or resolved:sub(1, #dir + 1) == dir .. '/'
+end
+
+--- The second half of every kind's `update`: nothing to do when the shared
+--- link already resolves into `dir`, otherwise `install` it and say so.
+---
+--- The comparison is the link rather than a stored version, because the link
+--- is the only record of what `latest` currently means on this machine.
+---@param link string the shared link for this kind
+---@param dir string where `tag` is unpacked
+---@param tag string
+---@param install fun(): string?, string?
+---@return rift.provision.Update?
+---@return string? err
+function M.updated(link, dir, tag, install)
+  if M.links_into(link, dir) then
+    return { changed = false, tag = tag }, nil
+  end
+  local ok, err = install()
+  if not ok then
+    return nil, err
+  end
+  return { changed = true, tag = tag }, nil
+end
+
 --- `../` repeated once per directory between `base` and `link`'s parent.
 ---
 --- The prefix a relative symlink target needs to climb back to `base`. It
@@ -930,20 +985,34 @@ end
 ---@field root string host project path, for labelling a builder container
 ---@field version string `"latest"` or a pinned tag
 ---@field downloads string transient dir
+---@field dry_run boolean? answer from the cache and never install
 
---- Make sure `adapter`'s artifact is in the cache for `app`'s platform and
---- return its **in-container** path, `/opt/rift/<bin>`.
----
---- Called on every attach, so the hit path is a single `stat` and no
---- network. Dispatches on `adapter.provision.kind` to `provision/<kind>.lua`.
+---@class rift.provision.Update
+---@field changed boolean whether anything was downloaded and relinked
+---@field tag string the version now installed, or the one asked for
+---@field pinned boolean? the caller named a version, so nothing was looked
+---  up; where that version came from is the caller's to say
+
+--- What a kind's `ensure` returns for a `dry_run` miss. Never an error the
+--- developer sees raw: `:checkhealth rift.lsp` turns it into a report with
+--- the advice attached.
+---@param what string the artifact's name
+---@return string
+function M.not_installed(what)
+  return string.format('no %s in the cache', what)
+end
+
+--- Everything a kind's `ensure` and `update` need, from an adapter and the
+--- bound container. Shared by both so a pin and an update read the same
+--- descriptor, platform and cache layout.
 ---@param cfg table
 ---@param app table
 ---@param adapter rift.lsp.Adapter
----@param opts { version: string?, root: string? }?
----@return string? server_bin
+---@param opts { version: string?, root: string?, dry_run: boolean? }
+---@return rift.provision.Ctx? ctx
 ---@return string? err
-function M.ensure(cfg, app, adapter, opts)
-  opts = opts or {}
+---@return table? kind the delivery kind's module
+local function build_ctx(cfg, app, adapter, opts)
   local desc = adapter.provision
   if type(desc) ~= 'table' or not desc.kind or not desc.bin then
     return nil, string.format('rift: adapter `%s` declares no provision', adapter.name)
@@ -959,12 +1028,7 @@ function M.ensure(cfg, app, adapter, opts)
     return nil, string.format('rift: unknown provision kind `%s` for `%s`', desc.kind, adapter.name)
   end
 
-  -- The caller has already settled the precedence (a `.rift.json` pin, then
-  -- what the adapter derives from the project); this module only knows
-  -- "this version or the latest".
-  local version = opts.version or 'latest'
-
-  local ctx = {
+  return {
     cfg = cfg,
     app = app,
     adapter = adapter,
@@ -975,13 +1039,66 @@ function M.ensure(cfg, app, adapter, opts)
     -- project that asked for the build. Falls back to the cache dir so a
     -- kind that needs it is never handed nil.
     root = opts.root or run.cache_dir(),
-    version = version,
+    -- The caller has already settled the precedence (a `.rift.json` pin,
+    -- then what the adapter derives from the project); this module only
+    -- knows "this version or the latest".
+    version = opts.version or 'latest',
     downloads = run.cache_dir() .. '/downloads',
-  }
+    dry_run = opts.dry_run,
+  },
+    nil,
+    kind
+end
 
-  local host_bin, err = kind.ensure(ctx)
+--- The shared link `bin/<platform>/…` this kind installs `latest` at.
+---
+--- Every project on the machine runs whatever it points at, which is why
+--- only `latest` may move it. A kind whose entrypoint is not at the mount
+--- root says where it is (`npm_binary`, `release_dir`); the rest put it
+--- there under the descriptor's `bin`.
+---@param ctx rift.provision.Ctx
+---@param kind table
+---@return string
+local function link_for(ctx, kind)
+  if type(kind.host_bin) == 'function' then
+    return kind.host_bin(ctx.bin_dir, ctx.descriptor)
+  end
+  return ctx.bin_dir .. '/' .. ctx.descriptor.bin
+end
+
+--- Make sure `adapter`'s artifact is in the cache for `app`'s platform and
+--- return its **in-container** path.
+---
+--- `/opt/rift/<bin>` for `latest`, which runs from the link every project
+--- shares; `/opt/rift/versions/…` for a pinned or project-derived version,
+--- which runs from its own directory and never moves that link. Two
+--- projects on different versions of one server therefore do not swap each
+--- other's server out from under them.
+---
+--- Called on every attach, so the hit path is a single `stat` and no
+--- network. Dispatches on `adapter.provision.kind` to `provision/<kind>.lua`.
+---@param cfg table
+---@param app table
+---@param adapter rift.lsp.Adapter
+---@param opts { version: string?, root: string?, dry_run: boolean? }?
+---@return string? server_bin
+---@return string? err
+---@return table? extra what the adapter needs beyond the entrypoint --
+---  `entry`, the versioned bundle a `js_bundle` runs
+function M.ensure(cfg, app, adapter, opts)
+  local ctx, cerr, kind = build_ctx(cfg, app, adapter, opts or {})
+  if not ctx then
+    return nil, cerr
+  end
+
+  local host_bin, err, extra = kind.ensure(ctx)
   if not host_bin then
     return nil, err
+  end
+
+  -- Not the shared link: a pin, running from its own versioned directory.
+  if vim.fs.normalize(host_bin) ~= vim.fs.normalize(link_for(ctx, kind)) then
+    return M.container_path(ctx, host_bin), nil, extra
   end
 
   -- Most kinds put the entrypoint at the mount root. A kind whose layout
@@ -989,10 +1106,47 @@ function M.ensure(cfg, app, adapter, opts)
   -- because it reads data files from beside itself -- says so itself rather
   -- than having the exception encoded here.
   if type(kind.server_bin) == 'function' then
-    return kind.server_bin(desc), nil
+    return kind.server_bin(ctx.descriptor), nil, extra
   end
 
-  return M.RIFT_BIN .. '/' .. desc.bin, nil
+  return M.RIFT_BIN .. '/' .. ctx.descriptor.bin, nil, extra
+end
+
+--- Move `latest` on: resolve the newest version, ignoring the cached answer,
+--- and install it if the shared link is not already on it.
+---
+--- What `:RiftUpdate` runs. Deliberately not a time-to-live on `ensure`: the
+--- attach path stays a single stat, and no attach ever reaches the network
+--- because a day has passed.
+---
+--- Only `github_latest` caches an answer, so only it is asked to `force`;
+--- the npm registry and the Go module proxy are asked afresh every time.
+---
+--- A server whose version the caller named is left alone -- the same rule as
+--- `ensure`'s, seen from the other side: that version *is* what it runs, and
+--- there is nothing to move.
+---@param cfg table
+---@param app table
+---@param adapter rift.lsp.Adapter
+---@param opts { version: string?, root: string? }? `version` is the pin or
+---  the project-derived version, if the caller found one
+---@return rift.provision.Update?
+---@return string? err
+function M.update(cfg, app, adapter, opts)
+  local ctx, cerr, kind = build_ctx(cfg, app, adapter, opts or {})
+  if not ctx then
+    return nil, cerr
+  end
+
+  if ctx.version ~= 'latest' then
+    return { changed = false, pinned = true, tag = ctx.version }, nil
+  end
+
+  if type(kind.update) ~= 'function' then
+    return nil, string.format('rift: %s cannot be updated in place', adapter.name)
+  end
+
+  return kind.update(ctx)
 end
 
 return M

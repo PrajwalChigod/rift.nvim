@@ -1,6 +1,7 @@
 --- The Python adapters beyond `ty`: two JS bundles and one static binary.
 local basedpyright = require('rift.adapters.lsp.basedpyright')
 local js_bundle = require('rift.provision.js_bundle')
+local provision = require('rift.provision')
 local pyright = require('rift.adapters.lsp.pyright')
 local ruff = require('rift.adapters.lsp.ruff')
 local run = require('rift.run')
@@ -65,7 +66,7 @@ describe('rift python adapters', function()
   ---@param adapter table
   ---@param conf table?
   ---@return table
-  local function ctx(adapter, conf)
+  local function ctx(adapter, conf, entry)
     return {
       cfg = conf or cfg(),
       app = APP,
@@ -73,6 +74,7 @@ describe('rift python adapters', function()
       resolved = { language = 'python', env = {}, workdir = ROOT, info = {} },
       -- what `provision.ensure` hands back for this adapter's kind
       server_bin = '/opt/rift/' .. adapter.provision.bin,
+      entry = entry or js_bundle.host_entry(provision.RIFT_BIN, adapter.provision),
       name = 'rift-proj-' .. adapter.name .. '-1',
       bin_mount = cache .. '/bin/linux-arm64',
     }
@@ -181,12 +183,15 @@ describe('rift python adapters', function()
     end)
   end)
 
-  it('every python adapter agrees with js_bundle on where a bundle lands', function()
+  it('every python adapter runs the bundle provisioning handed it', function()
     for _, adapter in ipairs({ pyright, basedpyright }) do
-      local conf = adapter.inject(ctx(adapter))
+      -- A pinned version runs from its own directory, so the adapter must
+      -- pass `ctx.entry` on rather than work the path out for itself.
+      local pinned = '/opt/rift/versions/' .. adapter.provision.npm .. '/1.1.400/x.js'
+      local conf = adapter.inject(ctx(adapter, nil, pinned))
       assert.is_true(
-        vim.tbl_contains(conf.cmd, js_bundle.entry_path(adapter.provision)),
-        adapter.name .. ' does not pass the path js_bundle installs to'
+        vim.tbl_contains(conf.cmd, pinned),
+        adapter.name .. ' does not pass the path provisioning handed it'
       )
     end
   end)

@@ -71,6 +71,7 @@ keep running on the host.
 | `:RiftInit [container]` | Bind this project to a container. Run once; it discovers via compose or bind mounts, and asks rather than guessing. |
 | `:RiftConnect` | The everyday verb. Idempotent, runs itself at startup, makes the running servers match what the project asks for, follows your container across restarts and rebuilds, cleans up strays. |
 | `:RiftDisconnect` | Stop rift's servers. The binding stays, so the next Neovim connects again. |
+| `:RiftUpdate [server]` | Install the newest release of the servers running on `latest` and restart the ones that moved. A pinned version is left alone. |
 | `:RiftCleanup` | Stop rift's servers and remove `.rift.json`, its exclude entry and this project's cached env file and fetched files. Server binaries stay. |
 
 `:checkhealth rift` and `:checkhealth rift.lsp` explain anything that is not

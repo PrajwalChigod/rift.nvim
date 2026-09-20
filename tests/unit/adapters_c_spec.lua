@@ -186,10 +186,6 @@ describe('rift.adapters.lsp.clangd', function()
     it('reports the in-container and host paths from the layout', function()
       assert.equals('/opt/rift/clangd/bin/clangd', release_dir.server_bin(DESC))
       assert.equals('/c/bin/clangd/bin/clangd', release_dir.host_bin('/c/bin', DESC))
-      assert.same(
-        { { path = '/c/bin/clangd/bin/clangd', what = 'clangd' } },
-        release_dir.host_artifacts('/c/bin', DESC)
-      )
     end)
 
     --- A real zip shaped like clangd's: everything under `clangd_<ver>/`,

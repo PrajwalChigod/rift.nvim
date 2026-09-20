@@ -343,12 +343,6 @@ describe('rift.provision js_bundle', function()
     end)
   end)
 
-  describe('entry_path()', function()
-    it('is the in-container path, not a host one', function()
-      assert.equals('/opt/rift/lib/js/pyright/langserver.index.js', js_bundle.entry_path(PKG))
-    end)
-  end)
-
   describe('resolve()', function()
     it('says when the registry cannot be reached', function()
       vim.system = function(argv, ...)
@@ -448,7 +442,12 @@ describe('rift.provision js_bundle', function()
         elseif url:match('/SHASUMS256%.txt$') then
           stdout = node_sums(node_archive)
         else
-          stdout = vim.json.encode(registry)
+          -- The registry answers with the version that was asked for; only
+          -- `latest` is resolved to something else.
+          local asked = url:match('/([^/]+)$')
+          stdout = vim.json.encode(
+            vim.tbl_extend('force', registry, asked ~= 'latest' and { version = asked } or {})
+          )
         end
 
         return {
@@ -549,24 +548,102 @@ describe('rift.provision js_bundle', function()
       assert.equals(before, #curls)
     end)
 
-    it('relinks a pinned version already extracted, without the registry', function()
+    it('runs a pinned version already extracted, without the registry', function()
       stub_both(npm_tarball('langserver.index.js'))
       js_bundle.ensure(ctx())
 
-      -- drop the link but keep the extracted version, as a cache would look
-      -- after switching between pins
-      vim.fn.delete(cache .. '/bin/linux-arm64/lib/js/pyright')
+      -- A second version in the cache, as switching between pins leaves it.
+      local pinned = cache .. '/bin/linux-arm64/versions/pyright/1.1.400'
+      vim.fn.mkdir(pinned, 'p')
+      vim.fn.writefile({ 'bundle' }, pinned .. '/langserver.index.js')
       local before = #curls
 
-      local bin, err = js_bundle.ensure(ctx({ version = '1.1.414' }))
+      local bin, err, extra = js_bundle.ensure(ctx({ version = '1.1.400' }))
+
+      assert.is_nil(err)
+      assert.equals(cache .. '/bin/linux-arm64/node', bin)
+      assert.equals('/opt/rift/versions/pyright/1.1.400/langserver.index.js', extra.entry)
+      assert.equals(before, #curls)
+      -- What every other project on this machine runs.
+      assert.equals(
+        '../../versions/pyright/1.1.414',
+        vim.uv.fs_readlink(cache .. '/bin/linux-arm64/lib/js/pyright')
+      )
+    end)
+
+    it('hands back the shared link for `latest`', function()
+      stub_both(npm_tarball('langserver.index.js'))
+
+      local bin, err, extra = js_bundle.ensure(ctx())
+
+      assert.is_nil(err)
+      assert.equals(cache .. '/bin/linux-arm64/node', bin)
+      assert.equals('/opt/rift/lib/js/pyright/langserver.index.js', extra.entry)
+    end)
+
+    it('downloads a pinned version into its own directory, leaving the link alone', function()
+      stub_both(npm_tarball('langserver.index.js'))
+      js_bundle.ensure(ctx())
+
+      local bin, err, extra = js_bundle.ensure(ctx({ version = '1.1.400' }))
 
       assert.is_nil(err)
       assert.is_truthy(bin)
-      assert.equals(before, #curls)
+      assert.equals('/opt/rift/versions/pyright/1.1.400/langserver.index.js', extra.entry)
       assert.equals(
-        1,
-        vim.fn.filereadable(cache .. '/bin/linux-arm64/lib/js/pyright/langserver.index.js')
+        '../../versions/pyright/1.1.414',
+        vim.uv.fs_readlink(cache .. '/bin/linux-arm64/lib/js/pyright')
       )
+    end)
+
+    it('reports what is missing in a dry run, without reaching the registry', function()
+      stub_both(npm_tarball('langserver.index.js'))
+      local before = #curls
+
+      local bin, err = js_bundle.ensure(ctx({ dry_run = true }))
+
+      assert.is_nil(bin)
+      assert.is_truthy(err:find('no node in the cache', 1, true), err)
+      assert.equals(before, #curls)
+    end)
+
+    describe('update()', function()
+      it('downloads and relinks when the registry has a newer version', function()
+        stub_both(npm_tarball('langserver.index.js'))
+        -- An older version in the cache, linked as a first install left it.
+        local old = cache .. '/bin/linux-arm64/versions/pyright/1.1.400'
+        vim.fn.mkdir(old, 'p')
+        vim.fn.writefile({ 'bundle' }, old .. '/langserver.index.js')
+        assert(
+          provision.link(
+            cache .. '/bin/linux-arm64/lib/js/pyright',
+            '../../versions/pyright/1.1.400'
+          )
+        )
+
+        local result, err = js_bundle.update(ctx())
+
+        assert.is_nil(err)
+        assert.is_true(result.changed)
+        assert.equals('1.1.414', result.tag)
+        assert.equals(
+          '../../versions/pyright/1.1.414',
+          vim.uv.fs_readlink(cache .. '/bin/linux-arm64/lib/js/pyright')
+        )
+      end)
+
+      it('downloads nothing when the link is already on the newest version', function()
+        stub_both(npm_tarball('langserver.index.js'))
+        js_bundle.ensure(ctx())
+        local before = #curls
+
+        local result, err = js_bundle.update(ctx())
+
+        assert.is_nil(err)
+        assert.is_false(result.changed)
+        assert.equals('1.1.414', result.tag)
+        assert.equals(before + 1, #curls, 'only the registry lookup')
+      end)
     end)
   end)
 end)

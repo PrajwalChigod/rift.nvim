@@ -58,7 +58,7 @@ come later.
 3. Setup                                                          *rift-setup*
 
 rift works without any setup call: |:RiftInit|, |:RiftConnect|,
-|:RiftDisconnect| and |:RiftCleanup| are always defined. Calling `setup()`
+|:RiftDisconnect|, |:RiftUpdate| and |:RiftCleanup| are always defined. Calling `setup()`
 adds connecting automatically at startup, and is where the two options live.
 
 >lua
@@ -116,7 +116,7 @@ hold_timeout                                               *rift-hold_timeout*
 ==============================================================================
 4. Commands                                                    *rift-commands*
 
-All four run in the background: Neovim stays usable while rift talks to
+All five run in the background: Neovim stays usable while rift talks to
 Docker, downloads a server or builds one. A command typed while another is
 still running waits for it to finish, and says so.
 
@@ -195,6 +195,27 @@ still running waits for it to finish, and says so.
 
         Not needed on a normal quit: closing Neovim closes each server's
         stdin, which is what kills its container.
+
+                                                                 *:RiftUpdate*
+:RiftUpdate [server]
+        Install the newest release of the servers this project runs on
+        `latest`, and restart the ones that moved. Without an argument,
+        every server the project would attach; with one, that server.
+        Completes server names.
+
+        This is the only thing that moves `latest`. rift resolves it once,
+        when it first installs a server, and then runs whatever the shared
+        link `bin/<os>-<arch>/<server>` points at, for ever -- so an attach
+        is a single stat and never reaches the network because a day has
+        passed. When you want a newer server, ask for one.
+
+        A server whose version is pinned (see
+        |rift-rift.json| `adapters.lsp.overrides`) is left alone and
+        rift says so: the pin is the version, and it runs from its own
+        directory where nothing else can move it.
+
+        The link is shared by every project on this machine, so updating
+        `ty` here updates it everywhere -- which is what `latest` means.
 
                                                                 *:RiftCleanup*
 :RiftCleanup
@@ -394,8 +415,13 @@ adapters.lsp.overrides.<server>.settings~
 
 adapters.lsp.overrides.<server>.version~
         Pin the server version rift installs, e.g. `"0.0.79"` for `ty` or
-        `"v0.23.0"` for `gopls`. Without it rift takes the latest release
-        and caches that answer for a day.
+        `"v0.23.0"` for `gopls`. A pinned server runs from its own
+        versioned directory under the mount, so it never changes what
+        other projects on this machine run, and |:RiftUpdate| skips it.
+
+        Without it rift installs the latest release the first time it
+        needs the server and keeps running that one; |:RiftUpdate| is what
+        moves it on.
 
         Spell it the way the server's own source does: a GitHub release
         tag for `ty` and `ruff`, a dated one (`"2026-09-07"`) for
@@ -628,9 +654,10 @@ once it is complete, so two Neovims installing the same server at once
 do not trip over each other.
 
 The "latest" release of a GitHub-hosted server is read from the redirect
-`github.com/<owner>/<repo>/releases/latest` answers, and remembered for a
-day. It is not GitHub's API, so there is no hourly limit and no token to
-set.
+`github.com/<owner>/<repo>/releases/latest` answers. It is not GitHub's
+API, so there is no hourly limit and no token to set. The answer is
+remembered for a day, and what a server actually runs is fixed at install
+time either way: |:RiftUpdate| asks again and moves it.
 
 When a host cannot be reached -- github.com, the npm registry, the Go
 module proxy or nodejs.org -- the error says "could not reach <host>" and

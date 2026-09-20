@@ -212,12 +212,16 @@ describe('rift.provision.ensure(npm_binary)', function()
     assert.is_truthy(asked[2]:match('typescript%-linux%-arm64/7%.0%.2$'), asked[2])
   end)
 
-  it('installs a pinned version without asking the registry for latest', function()
+  it('installs a pinned version into its own directory, leaving the link alone', function()
     restore = stub_fetch({ produce = true })
+    provision.ensure(cfg(), APP, ADAPTER)
 
-    provision.ensure(cfg(), APP, ADAPTER, { version = '7.0.1' })
+    local server_bin, err = provision.ensure(cfg(), APP, ADAPTER, { version = '7.0.1' })
 
-    assert.equals('versions/tsc/7.0.1/lib', vim.uv.fs_readlink(cache .. '/bin/linux-arm64/ts'))
+    assert.is_nil(err)
+    assert.equals('/opt/rift/versions/tsc/7.0.1/lib/tsc', server_bin)
+    -- What every other project on this machine runs.
+    assert.equals('versions/tsc/7.0.2/lib', vim.uv.fs_readlink(cache .. '/bin/linux-arm64/ts'))
   end)
 
   it('does not fetch again once the binary is cached', function()
@@ -234,8 +238,9 @@ describe('rift.provision.ensure(npm_binary)', function()
     assert.equals(0, downloads, 'the hot path hit the network')
   end)
 
-  it('relinks a pinned version already extracted, without the registry', function()
+  it('runs a pinned version already extracted, without the registry', function()
     restore = stub_fetch({ produce = true })
+    provision.ensure(cfg(), APP, ADAPTER)
     local dir = cache .. '/bin/linux-arm64/versions/tsc/7.0.1/lib'
     vim.fn.mkdir(dir, 'p')
     vim.fn.writefile({ 'binary' }, dir .. '/tsc')
@@ -246,9 +251,47 @@ describe('rift.provision.ensure(npm_binary)', function()
       return true, nil
     end
 
-    assert.equals('/opt/rift/ts/tsc', provision.ensure(cfg(), APP, ADAPTER, { version = '7.0.1' }))
+    assert.equals(
+      '/opt/rift/versions/tsc/7.0.1/lib/tsc',
+      provision.ensure(cfg(), APP, ADAPTER, { version = '7.0.1' })
+    )
     assert.equals(0, downloads)
-    assert.equals('versions/tsc/7.0.1/lib', vim.uv.fs_readlink(cache .. '/bin/linux-arm64/ts'))
+    assert.equals('versions/tsc/7.0.2/lib', vim.uv.fs_readlink(cache .. '/bin/linux-arm64/ts'))
+  end)
+
+  describe('update()', function()
+    it('downloads and relinks when the registry has a newer version', function()
+      restore = stub_fetch({ produce = true })
+      local dir = cache .. '/bin/linux-arm64/versions/tsc/7.0.1/lib'
+      vim.fn.mkdir(dir, 'p')
+      vim.fn.writefile({ 'binary' }, dir .. '/tsc')
+      assert(provision.link(cache .. '/bin/linux-arm64/ts', 'versions/tsc/7.0.1/lib'))
+
+      local result, err = provision.update(cfg(), APP, ADAPTER)
+
+      assert.is_nil(err)
+      assert.is_true(result.changed)
+      assert.equals('7.0.2', result.tag)
+      assert.equals('versions/tsc/7.0.2/lib', vim.uv.fs_readlink(cache .. '/bin/linux-arm64/ts'))
+    end)
+
+    it('downloads nothing when the link is already on the newest version', function()
+      restore = stub_fetch({ produce = true })
+      provision.ensure(cfg(), APP, ADAPTER)
+
+      local downloads = 0
+      provision.download = function()
+        downloads = downloads + 1
+        return true, nil
+      end
+
+      local result, err = provision.update(cfg(), APP, ADAPTER)
+
+      assert.is_nil(err)
+      assert.is_false(result.changed)
+      assert.equals('7.0.2', result.tag)
+      assert.equals(0, downloads)
+    end)
   end)
 
   it('refuses a package that does not contain the binary it declares', function()

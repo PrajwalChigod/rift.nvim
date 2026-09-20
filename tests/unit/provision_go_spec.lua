@@ -375,22 +375,83 @@ describe('rift.provision.ensure(go_install)', function()
     assert.equals(after_first, #argvs, 'the hot path started a container')
   end)
 
-  it('reuses a pinned version already in the cache', function()
+  it('runs a pinned version already in the cache from its own directory', function()
     local argvs
     argvs, restore = stub_build({ produce = true })
 
     local dir = cache .. '/bin/linux-amd64/versions/gopls/v0.22.0'
     vim.fn.mkdir(dir, 'p')
     vim.fn.writefile({ '#!/fake/gopls' }, dir .. '/gopls')
+    -- What every other project on this machine runs.
+    vim.fn.mkdir(cache .. '/bin/linux-amd64/versions/gopls/v0.23.0', 'p')
+    vim.fn.writefile({ '#!/fake' }, cache .. '/bin/linux-amd64/versions/gopls/v0.23.0/gopls')
+    assert(provision.link(cache .. '/bin/linux-amd64/gopls', 'versions/gopls/v0.23.0/gopls'))
 
     local server_bin = provision.ensure(cfg(), APP, ADAPTER, { version = 'v0.22.0' })
 
-    assert.equals('/opt/rift/gopls', server_bin)
+    assert.equals('/opt/rift/versions/gopls/v0.22.0/gopls', server_bin)
     assert.equals(0, #argvs, 'a cached pin still built')
     assert.equals(
-      'versions/gopls/v0.22.0/gopls',
+      'versions/gopls/v0.23.0/gopls',
       vim.uv.fs_readlink(cache .. '/bin/linux-amd64/gopls')
     )
+  end)
+
+  it('builds a pinned version into its own directory, leaving the link alone', function()
+    local argvs
+    argvs, restore = stub_build({ produce = true })
+
+    vim.fn.mkdir(cache .. '/bin/linux-amd64/versions/gopls/v0.23.0', 'p')
+    vim.fn.writefile({ '#!/fake' }, cache .. '/bin/linux-amd64/versions/gopls/v0.23.0/gopls')
+    assert(provision.link(cache .. '/bin/linux-amd64/gopls', 'versions/gopls/v0.23.0/gopls'))
+
+    local server_bin, err = provision.ensure(cfg(), APP, ADAPTER, { version = 'v0.22.0' })
+
+    assert.is_nil(err)
+    assert.equals('/opt/rift/versions/gopls/v0.22.0/gopls', server_bin)
+    assert.equals(1, #argvs, 'a missing pin was not built')
+    assert.equals(
+      'versions/gopls/v0.23.0/gopls',
+      vim.uv.fs_readlink(cache .. '/bin/linux-amd64/gopls')
+    )
+  end)
+
+  describe('update()', function()
+    it('builds and relinks when the proxy has a newer version', function()
+      local argvs
+      argvs, restore = stub_build({ produce = true })
+
+      vim.fn.mkdir(cache .. '/bin/linux-amd64/versions/gopls/v0.22.0', 'p')
+      vim.fn.writefile({ '#!/fake' }, cache .. '/bin/linux-amd64/versions/gopls/v0.22.0/gopls')
+      assert(provision.link(cache .. '/bin/linux-amd64/gopls', 'versions/gopls/v0.22.0/gopls'))
+
+      local result, err = provision.update(cfg(), APP, ADAPTER)
+
+      assert.is_nil(err)
+      assert.is_true(result.changed)
+      assert.equals('v0.23.0', result.tag)
+      assert.equals(1, #argvs)
+      assert.equals(
+        'versions/gopls/v0.23.0/gopls',
+        vim.uv.fs_readlink(cache .. '/bin/linux-amd64/gopls')
+      )
+    end)
+
+    it('builds nothing when the link is already on the newest version', function()
+      local argvs
+      argvs, restore = stub_build({ produce = true })
+
+      vim.fn.mkdir(cache .. '/bin/linux-amd64/versions/gopls/v0.23.0', 'p')
+      vim.fn.writefile({ '#!/fake' }, cache .. '/bin/linux-amd64/versions/gopls/v0.23.0/gopls')
+      assert(provision.link(cache .. '/bin/linux-amd64/gopls', 'versions/gopls/v0.23.0/gopls'))
+
+      local result, err = provision.update(cfg(), APP, ADAPTER)
+
+      assert.is_nil(err)
+      assert.is_false(result.changed)
+      assert.equals('v0.23.0', result.tag)
+      assert.equals(0, #argvs, 'an up-to-date server was built again')
+    end)
   end)
 
   it('reports a failed build and leaves no half-built version behind', function()
