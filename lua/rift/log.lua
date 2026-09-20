@@ -14,7 +14,27 @@ function M.path()
   return vim.fn.stdpath('log') .. '/rift.log'
 end
 
+--- Size above which `rotate` moves the logfile aside.
+M.MAX_BYTES = 5 * 1024 * 1024
+
+local rotated = false
+
+--- Keep `rift.log` from growing without bound: over `MAX_BYTES`, move it to
+--- `rift.log.1`, replacing an older one. One generation is enough; the file
+--- is for yesterday's bug report, not history. `setup()` calls this, and
+--- `write` does once per session for a Neovim that never calls `setup`.
+function M.rotate()
+  rotated = true
+  local stat = vim.uv.fs_stat(M.path())
+  if stat and stat.size > M.MAX_BYTES then
+    vim.uv.fs_rename(M.path(), M.path() .. '.1')
+  end
+end
+
 local function write(level, msg)
+  if not rotated then
+    M.rotate()
+  end
   local line = string.format('%s [%s] %s\n', os.date('!%Y-%m-%dT%H:%M:%SZ'), level, msg)
   local fd = io.open(M.path(), 'a')
   if not fd then
@@ -46,24 +66,24 @@ function M.level()
   return level
 end
 
---- Messages held back while a session operation runs, or nil when nothing
---- is holding them. One `:RiftConnect` can have several things to say, and
+--- Messages batched while a session operation runs, or nil when nothing is
+--- batching them. One `:RiftConnect` can have several things to say, and
 --- a notifier that pops each `vim.notify` separately (noice, nvim-notify)
 --- turns that into a stack of popups.
 ---@type { level: integer, msg: string }[]?
-local held = nil
+local batched = nil
 
---- Start holding notifications until `release`. Nesting is not supported:
+--- Start batching notifications until `flush`. Nesting is not supported:
 --- session operations run one at a time, and that is the only caller.
-function M.hold()
-  held = held or {}
+function M.batch()
+  batched = batched or {}
 end
 
---- Stop holding and show everything held as a single notification, at the
---- most severe level among them.
-function M.release()
-  local messages = held
-  held = nil
+--- Stop batching and show everything batched as a single notification, at
+--- the most severe level among them.
+function M.flush()
+  local messages = batched
+  batched = nil
   if not messages or #messages == 0 then
     return
   end
@@ -83,8 +103,8 @@ function M.release()
 end
 
 local function notify(msg, lvl)
-  if held then
-    held[#held + 1] = { level = lvl, msg = msg }
+  if batched then
+    batched[#batched + 1] = { level = lvl, msg = msg }
   else
     vim.notify(msg, lvl)
   end
@@ -114,7 +134,7 @@ function M.info(msg)
 end
 
 --- Log progress before a long wait (a download, a build): like `info`, but
---- shown at once even while held, or the editor says nothing for minutes.
+--- shown at once even while batching, or the editor says nothing for minutes.
 ---@param msg string
 function M.progress(msg)
   write('INFO', msg)

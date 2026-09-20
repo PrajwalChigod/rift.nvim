@@ -4,6 +4,7 @@
 local config = require('rift.config')
 local docker = require('rift.docker')
 local log = require('rift.log')
+local path = require('rift.path')
 
 local M = {}
 
@@ -524,13 +525,9 @@ end
 ---@param root string
 ---@return table? mount
 function M.project_mount(app, root)
-  local normalized_root = vim.fs.normalize(root)
   for _, m in ipairs(app.mounts) do
-    if m.type == 'bind' and m.source then
-      local source = vim.fs.normalize(m.source)
-      if normalized_root == source or vim.startswith(normalized_root, source .. '/') then
-        return m
-      end
+    if m.type == 'bind' and m.source and path.under(root, m.source) then
+      return m
     end
   end
   return nil
@@ -546,9 +543,8 @@ function M.shareable(root)
     return nil
   end
 
-  local normalized = vim.fs.normalize(root)
   for _, prefix in ipairs(SHARED_PREFIXES) do
-    if normalized == prefix or vim.startswith(normalized, prefix .. '/') then
+    if path.under(root, prefix) then
       return nil
     end
   end

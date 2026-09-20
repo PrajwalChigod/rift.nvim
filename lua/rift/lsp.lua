@@ -671,7 +671,7 @@ function M.foreign_clients(cfg, root, filter)
         if
           served[ft]
           and (filter.bufnr == nil or buf == filter.bufnr)
-          and vim.startswith(file, root .. '/')
+          and path.under(file, root)
         then
           local entry = by_name[client.name]
           if not entry then

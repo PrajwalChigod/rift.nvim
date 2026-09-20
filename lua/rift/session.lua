@@ -73,12 +73,12 @@ local function run_next()
 
   running = true
   -- Everything one operation has to say arrives as one notification.
-  log.hold()
+  log.batch()
   async.run(item.fn, function(ok, err)
     if not ok and #item.dones == 0 then
       log.error('rift: ' .. tostring(err))
     end
-    log.release()
+    log.flush()
     for _, done in ipairs(item.dones) do
       done(ok, err)
     end

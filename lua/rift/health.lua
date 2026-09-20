@@ -13,6 +13,7 @@ local config = require('rift.config')
 local container = require('rift.container')
 local docker = require('rift.docker')
 local log = require('rift.log')
+local path = require('rift.path')
 local provision = require('rift.provision')
 local session = require('rift.session')
 
@@ -76,9 +77,8 @@ end
 ---@param root string
 ---@return string?
 function M.covering(dirs, root)
-  local normalized = vim.fs.normalize(root)
   for _, dir in ipairs(dirs) do
-    if normalized == dir or vim.startswith(normalized, dir .. '/') then
+    if path.under(root, dir) then
       return dir
     end
   end

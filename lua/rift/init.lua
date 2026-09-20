@@ -141,6 +141,7 @@ function M.setup(opts)
 
   M.options = vim.tbl_deep_extend('force', vim.deepcopy(defaults), opts or {})
   log.set_level(M.options.log_level)
+  log.rotate()
 
   if not M.options.auto_connect then
     return
