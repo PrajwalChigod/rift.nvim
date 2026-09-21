@@ -2168,6 +2168,10 @@ describe('rift.session', function()
       end
 
       session.init()
+      -- the binding runs in the queue and waits on git for the exclude file
+      vim.wait(3000, function()
+        return not session.busy()
+      end)
 
       assert.same({ 'myapp-app-1 (app, myapp:latest)', 'myapp-db-1 (db, postgres:16)' }, items)
       assert.equals('ddd444ddd444', config.load(root).container.id)

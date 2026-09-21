@@ -20,8 +20,8 @@ Then open a file. The server attaches, resolving imports from the image, and
 <h2 align="center" id="requirements">Requirements</h2>
 
 - Neovim 0.12+ (rift uses `vim.lsp.config`/`vim.lsp.enable`)
-- A `docker` CLI that can reach a daemon on this machine — Docker Desktop,
-  colima or podman. A remote engine (`ssh://`, a non-local `tcp://`) cannot see
+- A `docker` CLI that can reach a daemon on this machine — Docker Desktop
+  or colima. A remote engine (`ssh://`, a non-local `tcp://`) cannot see
   the files rift mounts, and is refused
 - A container for the project. It need not bind-mount the project, and need
   not be running.
@@ -31,9 +31,11 @@ Then open a file. The server attaches, resolving imports from the image, and
 With [lazy.nvim](https://github.com/folke/lazy.nvim):
 
 ```lua
-{ 'PrajwalChigod/rift.nvim', opts = {} }
+{ 'PrajwalChigod/rift.nvim', lazy = false, opts = {} }
 ```
 
+`lazy = false` is deliberate: with `defaults = { lazy = true }` in lazy.nvim's
+setup, a spec that says nothing about when to load would never load rift.
 `setup()` is optional — the commands exist either way. It enables connecting
 automatically at startup for projects that are already bound. Load rift at
 startup, as this spec does, rather than on `VeryLazy`: until it has connected
@@ -82,7 +84,7 @@ working.
 <h2 align="center" id="footprint">Footprint</h2>
 
 - **Host** — a cache under `stdpath('cache')/rift/`
-- **Project** — one `.rift.json`, which rift offers to add to
+- **Project** — one `.rift.json`, which rift adds to
   `.git/info/exclude` rather than the shared `.gitignore`. A server that
   insists on writing beside your source gets a directory from rift's cache
   mounted over the path it wants, so only the empty mountpoint is left behind

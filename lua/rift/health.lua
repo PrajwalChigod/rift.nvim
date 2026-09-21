@@ -207,7 +207,7 @@ function M.check()
       ),
       {
         'is Docker Desktop running?',
-        'for podman or colima, set `docker.bin` in .rift.json',
+        'if the docker binary is not on your $PATH, set `docker.bin` in .rift.json',
       }
     )
     return

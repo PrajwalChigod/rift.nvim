@@ -491,11 +491,28 @@ function M.update(root, fn)
   return tbl
 end
 
---- If `.rift.json` isn't already git-ignored, append it to
---- `.git/info/exclude` (never `.gitignore`, which is shared).
+--- The exclude file git reads for `root`. Ask git: in a worktree or a
+--- submodule `.git` is a file, and the file lives in the common directory.
+--- Without git, the plain checkout's path.
+---@param root string
+---@return string
+local function exclude_path(root)
+  local result = async.system({ 'git', '-C', root, 'rev-parse', '--git-path', 'info/exclude' })
+  if result and result.code == 0 then
+    local path = vim.trim(result.stdout)
+    -- relative to the cwd, which is `root` (`-C`)
+    if path ~= '' then
+      return vim.startswith(path, '/') and path or (root .. '/' .. path)
+    end
+  end
+  return root .. '/.git/info/exclude'
+end
+
+--- If `.rift.json` isn't already git-ignored, append it to git's exclude
+--- file (never `.gitignore`, which is shared).
 ---@param root string
 function M.ensure_excluded(root)
-  local exclude_file = root .. '/.git/info/exclude'
+  local exclude_file = exclude_path(root)
   if vim.fn.filereadable(exclude_file) == 0 then
     return
   end
@@ -512,7 +529,7 @@ function M.ensure_excluded(root)
   end
   fd:write(FILENAME .. '\n')
   fd:close()
-  log.info('rift: added ' .. FILENAME .. ' to .git/info/exclude')
+  log.info('rift: added ' .. FILENAME .. ' to ' .. exclude_file)
 end
 
 --- Delete `root`'s `.rift.json`.
@@ -522,12 +539,12 @@ function M.remove(root)
   return os.remove(M.path(root)) ~= nil
 end
 
---- Take the `.rift.json` line back out of `.git/info/exclude`: the one
+--- Take the `.rift.json` line back out of git's exclude file: the one
 --- `ensure_excluded` adds. Every other line stays as it is.
 ---@param root string
 ---@return boolean removed
 function M.unexclude(root)
-  local exclude_file = root .. '/.git/info/exclude'
+  local exclude_file = exclude_path(root)
   if vim.fn.filereadable(exclude_file) == 0 then
     return false
   end

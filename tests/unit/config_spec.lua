@@ -381,6 +381,62 @@ describe('rift.config', function()
     end)
   end)
 
+  describe('git exclude', function()
+    local function git(cwd, ...)
+      local result = vim.system({ 'git', '-C', cwd, ... }, { text = true }):wait()
+      assert.equals(0, result.code, result.stderr)
+      return result.stdout
+    end
+
+    local function ignored(cwd)
+      return vim.system({ 'git', '-C', cwd, 'check-ignore', '-q', '.rift.json' }):wait().code == 0
+    end
+
+    --- A repo with one commit, and a worktree of it beside.
+    local function repo_and_worktree()
+      local repo = dir .. '/repo'
+      local wt = dir .. '/wt'
+      vim.fn.mkdir(repo, 'p')
+      git(repo, 'init', '-q')
+      git(
+        repo,
+        '-c',
+        'user.name=t',
+        '-c',
+        'user.email=t@t',
+        'commit',
+        '-q',
+        '--allow-empty',
+        '-m',
+        'x'
+      )
+      git(repo, 'worktree', 'add', '-q', wt)
+      return repo, wt
+    end
+
+    it('excludes in a plain checkout', function()
+      vim.fn.mkdir(dir, 'p')
+      git(dir, 'init', '-q')
+      config.ensure_excluded(dir)
+      assert.is_true(ignored(dir))
+      assert.is_true(config.unexclude(dir))
+      assert.is_false(ignored(dir))
+    end)
+
+    it('excludes in a worktree, where .git is a file', function()
+      local repo, wt = repo_and_worktree()
+      assert.equals(1, vim.fn.filereadable(wt .. '/.git'))
+
+      config.ensure_excluded(wt)
+      assert.is_true(ignored(wt))
+      -- the exclude file is the common directory's, shared with the main checkout
+      assert.is_true(vim.tbl_contains(vim.fn.readfile(repo .. '/.git/info/exclude'), '.rift.json'))
+
+      assert.is_true(config.unexclude(wt))
+      assert.is_false(ignored(wt))
+    end)
+  end)
+
   describe('root()', function()
     --- `config.root()` from a buffer on `rel` under `dir`.
     local function root_from(rel)

@@ -43,8 +43,8 @@ come later.
 
 - Neovim 0.12 or newer. rift uses |vim.lsp.config()|, |vim.lsp.enable()|,
   |vim.system()| and |vim.uv|, and calls nothing from nvim-lspconfig.
-- A `docker` CLI that can reach a daemon. Docker Desktop, colima and podman
-  work; point rift at a different binary with `docker.bin` (see
+- A `docker` CLI that can reach a daemon. Docker Desktop and colima work;
+  point rift at a different binary with `docker.bin` (see
   |rift-config|). The daemon must run on the machine Neovim runs on, or in a
   VM that shares its filesystem, as Docker Desktop and colima do: rift
   bind-mounts this machine's paths into every tooling container, which a
@@ -63,19 +63,23 @@ come later.
 3. Setup                                                          *rift-setup*
 
 rift works without any setup call: |:RiftInit|, |:RiftConnect|,
-|:RiftDisconnect|, |:RiftUpdate|, |:RiftSnapshot| and |:RiftCleanup| are always defined. Calling `setup()`
-adds connecting automatically at startup, and is where the two options live.
+|:RiftDisconnect|, |:RiftUpdate|, |:RiftSnapshot| and |:RiftCleanup| are
+always defined. Calling `setup()` adds connecting automatically at startup,
+and is where the three options live.
 
 >lua
     require('rift').setup({
       log_level = 'info',
       auto_connect = true,
+      hold_timeout = 30000,
     })
 <
 With lazy.nvim: >lua
 
-    { 'PrajwalChigod/rift.nvim', opts = {} }
+    { 'PrajwalChigod/rift.nvim', lazy = false, opts = {} }
 <
+`lazy = false` matters: with `defaults = { lazy = true }` in lazy.nvim's
+setup, a spec that says nothing about when to load would never load rift.
 Set rift up at startup, as that spec does. From `setup()` until it has
 connected, rift holds back every server it may run for the project, so a
 server your config enables for the file you opened does not start from the
@@ -154,8 +158,8 @@ still running waits for it to finish, and says so.
 
         Several candidates open a |vim.ui.select()| picker; rift never
         guesses. The binding is written to `.rift.json` (see
-        |rift-rift.json|), which rift offers to add to
-        `.git/info/exclude`, and then |:RiftConnect| runs.
+        |rift-rift.json|), which rift adds to git's exclude file
+        (`.git/info/exclude`) and says so, and then |:RiftConnect| runs.
 
         It also settles which language servers this project uses. If you
         already have one of rift's servers enabled -- `vim.lsp.enable()`,
@@ -180,9 +184,9 @@ still running waits for it to finish, and says so.
         Detaching happens before attaching, so a server being replaced by
         another for the same filetype never overlaps with it.
 
-        It also re-resolves the bound container, refreshes the environment
-        file, restarts clients when the container id or image has changed,
-        drops the cache of fetched dependency files after a rebuild, and
+        It also re-resolves the bound container, removes the environment
+        files of any other container, restarts clients when the container
+        id or image has changed, drops the cache of fetched dependency files after a rebuild, and
         removes tooling containers left behind by a Neovim that is gone.
 
         It runs itself at startup when `auto_connect` is on. Run it by
@@ -278,7 +282,7 @@ says so and |:RiftConnect| does the same by hand.
 ==============================================================================
 5. Configuration                                                 *rift-config*
 
-Two options go to `setup()` (|rift-options|). Everything else lives in
+Three options go to `setup()` (|rift-options|). Everything else lives in
 `.rift.json` in the project root, because it is per-project and
 per-developer rather than per-Neovim.
 
@@ -286,9 +290,10 @@ per-developer rather than per-Neovim.
 .rift.json
 
 Written by |:RiftInit| and rarely edited by hand. It is not meant to be
-committed: it names one developer's container on one machine. rift offers
-to add it to `.git/info/exclude` -- not `.gitignore`, which is itself a
-tracked, shared file. Edits are preserved: |:RiftInit| reads the file,
+committed: it names one developer's container on one machine. rift adds
+it to git's exclude file, `.git/info/exclude`. In a worktree or a
+submodule, where `.git` is a file, that is the exclude file git reports
+for the checkout. Edits are preserved: |:RiftInit| reads the file,
 changes the `container` block and writes it back. rift never writes its
 own defaults into it: a key is in the file only because you, or the
 binding, put it there.
@@ -365,9 +370,8 @@ container.image~
         `docker compose ps`, then `name`, then `id`.
 
 docker.bin~
-        The engine binary. Default `"docker"`. Set it to `"podman"`, or to
-        an absolute path, to use another engine; podman supports the
-        `--pid container:` and `--network container:` flags rift needs.
+        The engine binary. Default `"docker"`. Set it to an absolute path
+        when the docker binary you want is not the first on `$PATH`.
 
 docker.args~
         Arguments inserted before every subcommand, e.g.
@@ -418,6 +422,10 @@ adapters.lsp.servers.<language>~
         |:RiftInit| records a detection when it finds one. If your LSP
         config loads lazily and rift looked too early, `:RiftDisconnect`
         followed by |:RiftConnect| makes it look again.
+
+        The adapters behind these names -- the `lua/rift/adapters/lsp/`
+        modules -- are internal. Their shape may change in any release, and
+        nothing outside rift should `require` them or add one of its own.
 
                                                       *rift-one-primary*
 One checker per language~
@@ -586,9 +594,10 @@ runtime clone of your app container, assembled from `docker inspect`:
     Same volumes         `--volumes-from`, which brings in named volumes,
                          `node_modules` volumes, everything compose
                          attached
-    Same environment     `--env-file`, regenerated on each connect with
-                         mode 600 -- never on the command line, where
-                         `ps` would show your secrets
+    Same environment     `--env-file`, one per server, written with
+                         mode 600 each time its command is built --
+                         never on the command line, where `ps` would
+                         show your secrets
     Same network         `--network container:`, so service-name DNS and
                          the app's netns are shared (skipped when the app
                          container is stopped)
@@ -668,10 +677,21 @@ THE HOST CACHE
 
 Everything rift downloads or caches lives under `stdpath('cache')/rift/`:
 
-    bin/<os>-<arch>/     server binaries, mounted read-only at /opt/rift
+    bin/<os>-<arch>/     server binaries, mounted read-only at /opt/rift:
+                         `<server>` links to
+                         `versions/<server>/<version>/`, and
+                         `lib/js/` holds the JavaScript servers' packages
     files/<image-id>/    dependency files fetched out of the image
-    env/<project>/       environment files, mode 600: one per server, under
+    env/<project>/       environment files, mode 600:
+                         `<container-id>/<server>`, one per server, under
                          the id of the container it was cloned from
+    target/<platform>/<project>/
+                         cargo's build output (see |rift-rust|)
+    index/<project>/     clangd's index (see |rift-c|)
+    state/<server>/      scratch space a server writes to, mounted at
+                         `/opt/rift-state/<server>`; a debug or test
+                         adapter keeps a project's state in
+                         `state/<adapter>/<project>/`
     downloads/           release archives and the cached "latest" answer
 
 The architecture is the image's, not the host's: a `linux/amd64` image
@@ -683,7 +703,10 @@ checksum -- npm's for every JS server and `tsc`, Node's `SHASUMS256.txt`,
 the `.sha256` beside each `ty` and `ruff` asset -- the download is checked
 against it and refused on a mismatch. A version appears in the cache only
 once it is complete, so two Neovims installing the same server at once
-do not trip over each other.
+do not trip over each other. What a crash can leave behind is a
+`downloads/<pid>-<asset>` while a download lasts, or a
+`bin/<os>-<arch>/versions/<server>/.<version>.<pid>` directory that was
+being unpacked before it is renamed into place.
 
 The "latest" release of a GitHub-hosted server is read from the redirect
 `github.com/<owner>/<repo>/releases/latest` answers. It is not GitHub's
@@ -712,7 +735,8 @@ run". Later phases add `rift.dap` and `rift.neotest` beside them.
 
     docker daemon reachable
             `docker version` succeeded. If it failed, start Docker
-            Desktop, or set `docker.bin` for podman or colima.
+            Desktop, or set `docker.bin` if the docker binary is not on
+            your `$PATH`.
 
     docker engine is local
             The daemon's endpoint (`$DOCKER_HOST`, else the current
