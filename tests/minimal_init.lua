@@ -16,6 +16,12 @@ vim.opt.runtimepath:append(plenary_dir)
 vim.opt.runtimepath:append(repo_root)
 vim.opt.packpath = vim.env.VIMRUNTIME
 
+-- Plenary runs spec files as parallel Neovims sharing one HOME. On a fresh
+-- machine (every CI runner) the swap directory does not exist yet, and two
+-- specs that `:edit` a file at the same moment race to create it: the loser
+-- gets E303 and its `:edit` throws.
+vim.opt.swapfile = false
+
 -- `require('tests.helpers')` from any spec, whatever the cwd.
 package.path = repo_root .. '/?.lua;' .. package.path
 
