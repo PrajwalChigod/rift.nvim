@@ -5,7 +5,7 @@ local M = {}
 
 --- The plugin version, for `:checkhealth rift` and bug reports. Bumped by
 --- the release; `-dev` between tags.
-M.version = '0.1.0-dev'
+M.version = '0.1.0'
 
 local defaults = {
   log_level = 'info',

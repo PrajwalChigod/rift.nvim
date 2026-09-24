@@ -1,0 +1,84 @@
+name: Release
+
+# A `v*` tag creates a draft GitHub release from that version's CHANGELOG.md
+# section. Only the `release` job gets a write token, and it runs no
+# third-party action and no code from the repository.
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the version matches the tag
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          if ! grep -qxF "M.version = '$version'" lua/rift/init.lua; then
+            echo "::error file=lua/rift/init.lua::M.version is not '$version' (tag $GITHUB_REF_NAME)"
+            exit 1
+          fi
+
+      - name: Extract the release notes
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v heading="## [$version]" '
+            index($0, heading) == 1 { found = 1; next }
+            found && /^## \[/ { exit }
+            found && /^\[[^]]+\]: / { next }
+            found { print }
+          ' CHANGELOG.md > notes.md
+          if ! grep -q '[^[:space:]]' notes.md; then
+            echo "::error file=CHANGELOG.md::no '## [$version]' section, or it is empty"
+            exit 1
+          fi
+          cat notes.md
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: notes
+          path: notes.md
+
+      - uses: JohnnyMorganz/stylua-action@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          version: 2.5.2
+          args: --version
+      - uses: leafo/gh-actions-lua@v10
+      - uses: leafo/gh-actions-luarocks@v4
+      - run: luarocks install luacheck
+      - uses: rhysd/action-setup-vim@v1
+        with:
+          neovim: true
+          version: stable
+      - run: git clone --depth 1 https://github.com/nvim-lua/plenary.nvim "$PLENARY_DIR"
+        env:
+          PLENARY_DIR: ${{ runner.temp }}/plenary.nvim
+      - run: make lint test-unit
+        env:
+          PLENARY_DIR: ${{ runner.temp }}/plenary.nvim
+
+  release:
+    needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: notes
+
+      - name: Create the draft release
+        run: |
+          flags=(--draft --verify-tag --title "$GITHUB_REF_NAME" --notes-file notes.md)
+          case "$GITHUB_REF_NAME" in *-*) flags+=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" "${flags[@]}"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
