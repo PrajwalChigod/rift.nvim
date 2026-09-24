@@ -1,12 +1,15 @@
 name: Release
 
-# A `v*` tag creates a draft GitHub release from that version's CHANGELOG.md
-# section. Only the `release` job gets a write token, and it runs no
-# third-party action and no code from the repository.
-
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Next version after the branch's latest release. M.version and CHANGELOG.md must already say it.
+        required: true
+        type: choice
+        options: [patch, minor, major]
 
 permissions:
   contents: read
@@ -14,20 +17,51 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Decide the tag
+        id: tag
+        env:
+          BUMP: ${{ inputs.bump }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            latest=$(git describe --tags --abbrev=0 --match 'v[0-9]*' --exclude '*-*' 2>/dev/null || echo v0.0.0)
+            IFS=. read -r major minor patch <<< "${latest#v}"
+            case "$BUMP" in
+              major) tag="v$((major + 1)).0.0" ;;
+              minor) tag="v$major.$((minor + 1)).0" ;;
+              patch) tag="v$major.$minor.$((patch + 1))" ;;
+            esac
+            echo "$BUMP after $latest: $tag" | tee -a "$GITHUB_STEP_SUMMARY"
+            if [ -n "$(git tag -l "$tag")" ]; then
+              echo "::error::$tag already exists"
+              exit 1
+            fi
+          else
+            tag="$GITHUB_REF_NAME"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
       - name: Check the version matches the tag
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
         run: |
-          version="${GITHUB_REF_NAME#v}"
+          version="${TAG#v}"
           if ! grep -qxF "M.version = '$version'" lua/rift/init.lua; then
-            echo "::error file=lua/rift/init.lua::M.version is not '$version' (tag $GITHUB_REF_NAME)"
+            echo "::error file=lua/rift/init.lua::M.version is not '$version' (tag $TAG)"
             exit 1
           fi
 
       - name: Extract the release notes
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
         run: |
-          version="${GITHUB_REF_NAME#v}"
+          version="${TAG#v}"
           awk -v heading="## [$version]" '
             index($0, heading) == 1 { found = 1; next }
             found && /^## \[/ { exit }
@@ -69,16 +103,31 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.check.outputs.tag }}
     steps:
       - uses: actions/download-artifact@v4
         with:
           name: notes
 
+      - name: Create the tag
+        # Here, not on publish: a tag made by publishing the draft would start
+        # this workflow again. One made with this job's token starts nothing.
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          at=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$TAG" \
+            --jq ".[] | select(.ref == \"refs/tags/$TAG\") | .object.sha")
+          if [ -z "$at" ]; then
+            gh api "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" > /dev/null
+          elif [ "$at" != "$GITHUB_SHA" ]; then
+            echo "::error::$TAG already exists, at $at"
+            exit 1
+          fi
+
       - name: Create the draft release
         run: |
-          flags=(--draft --verify-tag --title "$GITHUB_REF_NAME" --notes-file notes.md)
-          case "$GITHUB_REF_NAME" in *-*) flags+=(--prerelease) ;; esac
-          gh release create "$GITHUB_REF_NAME" "${flags[@]}"
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
+          flags=(--draft --verify-tag --title "$TAG" --notes-file notes.md)
+          case "$TAG" in *-*) flags+=(--prerelease) ;; esac
+          gh release create "$TAG" "${flags[@]}"
