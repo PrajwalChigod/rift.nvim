@@ -113,8 +113,8 @@ jobs:
           name: notes
 
       - name: Create the tag
-        # Here, not on publish: a tag made by publishing the draft would start
-        # this workflow again. One made with this job's token starts nothing.
+        # With this job's token: a tag pushed any other way would start this
+        # workflow again through the tag trigger. One made this way starts nothing.
         if: github.event_name == 'workflow_dispatch'
         run: |
           at=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$TAG" \
@@ -126,8 +126,8 @@ jobs:
             exit 1
           fi
 
-      - name: Create the draft release
+      - name: Create the release
         run: |
-          flags=(--draft --verify-tag --title "$TAG" --notes-file notes.md)
+          flags=(--verify-tag --title "$TAG" --notes-file notes.md)
           case "$TAG" in *-*) flags+=(--prerelease) ;; esac
           gh release create "$TAG" "${flags[@]}"
