@@ -4,6 +4,17 @@ All notable changes to rift.nvim are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/).
 
+## [0.1.1] - 2026-09-26
+
+### Fixed
+
+- clangd now navigates to your own files when `compile_commands.json` was
+  generated inside the container. Such a database names the app's paths
+  (e.g. `/src/main.c`), which exist only in the tooling container, so `gd`,
+  references and workspace symbols used to land on read-only copies fetched
+  from the image. clangd is now told how the project is mounted
+  (`--path-mappings`), so they resolve to the files you edit.
+
 ## [0.1.0] - 2026-09-24
 
 The first release. rift runs your language servers in throwaway containers
@@ -36,4 +47,5 @@ committed file in your project changes.
 - Docker on this machine: Docker Engine, Docker Desktop or colima. A remote
   Docker engine is refused, and Podman is not supported.
 
+[0.1.1]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.1
 [0.1.0]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.0

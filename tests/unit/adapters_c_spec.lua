@@ -55,6 +55,38 @@ local function binds(argv)
   return out
 end
 
+--- Inject with the app's mount table replaced, to exercise how the project is
+--- mounted in the container. Everything else matches `inject`.
+---@param mounts table[]
+local function inject_mounts(mounts)
+  local adapter = assert(adapters.get('clangd'))
+  local resolved = { language = 'c', env = {}, workdir = ROOT, info = {} }
+  local m, state = lsp.mounts(resolved, adapter)
+  return adapter.inject({
+    cfg = cfg(),
+    app = vim.tbl_extend('force', APP, { mounts = mounts }),
+    root = ROOT,
+    resolved = resolved,
+    server_bin = '/opt/rift/clangd/bin/clangd',
+    name = run.name(ROOT, 'clangd'),
+    bin_mount = '/cache/bin/linux-amd64',
+    extra_mounts = m,
+    state_dir = state,
+  })
+end
+
+--- The value of clangd's `--path-mappings=` flag in an argv, or nil.
+---@param argv string[]
+local function path_mapping(argv)
+  for _, a in ipairs(argv) do
+    local v = a:match('^%-%-path%-mappings=(.+)$')
+    if v then
+      return v
+    end
+  end
+  return nil
+end
+
 ---@param arch string
 ---@param libc string
 local function asset(arch, libc)
@@ -169,6 +201,40 @@ describe('rift.adapters.lsp.clangd', function()
     it('does not null processId: clangd has no pid watchdog', function()
       -- Measured against 22.1.6: it keeps running with a foreign processId.
       assert.is_nil(inject().before_init)
+    end)
+  end)
+
+  describe('the path mappings', function()
+    it('re-roots a foreign-mounted project onto its host path', function()
+      -- The app mounts the project at /src, not at its own host path, so a
+      -- database generated in the image names /src/... clangd is told how to
+      -- translate: client (editor, host) = server (on-disk, container).
+      local cmd = inject_mounts({
+        { type = 'bind', source = ROOT, destination = '/src', rw = true },
+      }).cmd
+      assert.equals(ROOT .. '=/src', path_mapping(cmd))
+    end)
+
+    it('maps through the mount that covers the project, keeping the subpath', function()
+      -- A compose service mounts the whole checkout a level up; the longest
+      -- covering mount is what clangd needs, and the subpath rides along.
+      local cmd = inject_mounts({
+        { type = 'bind', source = '/Users/me', destination = '/workspace', rw = true },
+      }).cmd
+      assert.equals('/Users/me=/workspace', path_mapping(cmd))
+    end)
+
+    it('adds no mapping under path parity', function()
+      -- The common case: the project is mounted at its own host path, so every
+      -- path the server reports already matches the editor's.
+      local cmd = inject_mounts({
+        { type = 'bind', source = ROOT, destination = ROOT, rw = true },
+      }).cmd
+      assert.is_nil(path_mapping(cmd))
+    end)
+
+    it('adds no mapping when no bind mount covers the project', function()
+      assert.is_nil(path_mapping(inject_mounts({}).cmd))
     end)
   end)
 

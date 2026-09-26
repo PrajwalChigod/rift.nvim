@@ -20,6 +20,7 @@
 --- The index lands in rift's cache and the repo stays clean.
 local adapters = require('rift.adapters.lsp')
 local c = require('rift.languages.c')
+local path = require('rift.path')
 
 local M = {}
 
@@ -86,6 +87,33 @@ function M.inject(ctx)
   -- compilation database in it is worse than letting it search.
   if info.compile_commands then
     args[#args + 1] = '--compile-commands-dir=' .. info.compile_commands
+  end
+
+  -- A `compile_commands.json` generated inside the image names the app's own
+  -- paths (`/src/main.c`), not the host's, because that is where the app
+  -- built. clangd then reports everything it indexes or reads under that path:
+  -- `gd` answers `/src/util.c`, references list the file twice, and the shim
+  -- opens a read-only fetched copy instead of the file the developer edits.
+  --
+  -- clangd's `--path-mappings` translates between the paths the editor uses
+  -- (the *client*, host paths under path parity) and the paths clangd sees on
+  -- disk (the *server*, the app's mount destination). One pair per project
+  -- mount whose destination differs from its host path re-roots the database
+  -- entries onto the host, so navigation lands on the real files. Under path
+  -- parity (destination == source) there is nothing to translate.
+  --
+  -- Added from the mount alone, not from what the database actually contains:
+  -- clangd runs in the container, so a database generated there (the realistic
+  -- case -- the toolchain lives only in the image) names the container paths.
+  -- The one case this is imperfect for is a host-rooted database in a
+  -- non-parity mount: clangd still resolves flags and `gd` correctly, but
+  -- lists each reference twice. That combination is rare (a host build cannot
+  -- usually run against container-only dependencies), and reading the database
+  -- on every attach to detect it -- megabytes in a large project -- costs more
+  -- than the cosmetic duplicate it would avoid. Revisit if it bites in practice.
+  local mount = path.new(ctx.app.mounts):in_mount(ctx.root, 'host')
+  if mount and mount.destination ~= mount.source then
+    args[#args + 1] = string.format('--path-mappings=%s=%s', mount.source, mount.destination)
   end
 
   -- The index directory mounted over `<project>/.cache/clangd` arrives
