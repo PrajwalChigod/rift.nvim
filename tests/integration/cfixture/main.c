@@ -4,13 +4,18 @@
 
 #include "util.h"
 
-/* Defined only by the `-D` in compile_commands.json, never by clangd's
-   fallback flags. Without it the suite cannot tell whether clangd read the
-   database: the planted error below is reported either way, because inferred
-   flags are enough to type-check this file. Measured 2026-09-12 against
-   clangd 22.1.6. */
-#ifndef RIFT_FROM_COMPILE_COMMANDS
-#error "rift: clangd did not take its flags from compile_commands.json"
+/* Per-file guard. main.c's own entry in the database defines RIFT_MAIN and
+   never RIFT_UTIL; util.c's entry is the other way round. When clangd matches
+   this file to its own entry it sees RIFT_MAIN and neither guard fires. When
+   it falls back to inferred flags it copies a *different* entry's command --
+   util.c's, the nearest -- so RIFT_UTIL appears and RIFT_MAIN does not, and
+   one of these fires. A single shared macro could not tell the two apart:
+   inferred flags carry it too. Measured 2026-09-12 against clangd 22.1.6. */
+#ifndef RIFT_MAIN
+#error "rift: clangd did not match main.c to its own database entry"
+#endif
+#ifdef RIFT_UTIL
+#error "rift: clangd used another file's flags for main.c (inferred, not matched)"
 #endif
 
 int main(void) {

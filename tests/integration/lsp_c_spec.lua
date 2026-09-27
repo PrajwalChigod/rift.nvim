@@ -154,22 +154,31 @@ describe('rift integration (c, clangd)', function()
   local main_buf
   local prepared = false
 
-  --- Write the compilation database with this checkout's real paths.
+  -- The app container mounts the project at `/src` (see setup.sh). A
+  -- compilation database generated inside the image -- the realistic case for
+  -- a project whose toolchain lives only in the container -- therefore names
+  -- `/src/...`, not the host path clangd is rooted at. That mismatch is what
+  -- task 22 is about: without `--path-mappings`, clangd reports everything it
+  -- reads from the database under `/src`.
+  local APP_DEST = '/src'
+
+  -- Per-file `-D`: main.c's entry defines RIFT_MAIN, util.c's RIFT_UTIL, and
+  -- main.c #errors unless it sees its own. A clangd that read no database at
+  -- all reports that #error, so the flags assertion below catches it.
+  local DEFINE = { ['main.c'] = 'RIFT_MAIN', ['util.c'] = 'RIFT_UTIL' }
+
+  --- Write the compilation database naming the container's paths.
   ---
-  --- It cannot be committed: `directory` and `file` are absolute, and under
-  --- path parity they have to match the host path the server is rooted at,
-  --- which differs between a laptop and a CI runner. Real projects generate
-  --- it for the same reason.
+  --- It cannot be committed: the host paths the mapping resolves to are
+  --- absolute and differ between a laptop and a CI runner. Real projects
+  --- regenerate it for the same reason.
   local function write_compile_commands()
     local entries = {}
     for _, file in ipairs({ 'main.c', 'util.c' }) do
       entries[#entries + 1] = {
-        directory = FIXTURE,
-        -- The `-D` is what makes this database detectable: `main.c` refuses
-        -- to compile without it, so a clangd that fell back to inferred flags
-        -- reports that refusal and the assertion below catches it.
-        command = 'cc -std=c11 -DRIFT_FROM_COMPILE_COMMANDS -c ' .. file,
-        file = FIXTURE .. '/' .. file,
+        directory = APP_DEST,
+        command = 'cc -std=c11 -D' .. DEFINE[file] .. ' -c ' .. file,
+        file = APP_DEST .. '/' .. file,
       }
     end
     vim.fn.writefile({ vim.json.encode(entries) }, FIXTURE .. '/compile_commands.json')
@@ -251,18 +260,15 @@ describe('rift integration (c, clangd)', function()
       return d.message
     end, vim.diagnostic.get(main_buf))
 
-    -- The database was actually used. The planted error alone does not show
-    -- this: measured 2026-09-12, clangd reports it from inferred flags with
-    -- no database at all. What it cannot infer is the `-D`, so without the
-    -- database the `#error` guard in main.c fires and lands here.
-    local fallback = vim.tbl_filter(function(m)
-      return m:match('compile_commands%.json') ~= nil
+    -- The database was actually loaded. The planted error alone does not show
+    -- this: measured 2026-09-12, clangd reports it from inferred flags with no
+    -- database at all. What it cannot invent is the `-D`, so with no database
+    -- main.c sees neither RIFT_MAIN nor RIFT_UTIL and its `#error` guard fires
+    -- and lands here.
+    local guard = vim.tbl_filter(function(m)
+      return m:match('rift: clangd') ~= nil
     end, messages)
-    assert.equals(
-      0,
-      #fallback,
-      'clangd did not take its flags from compile_commands.json: ' .. vim.inspect(fallback)
-    )
+    assert.equals(0, #guard, 'clangd did not load the compilation database: ' .. vim.inspect(guard))
 
     local planted = vim.tbl_filter(function(m)
       return m:match('[Ii]ncompatible pointer to integer conversion') ~= nil
@@ -276,6 +282,61 @@ describe('rift integration (c, clangd)', function()
       return m:match("'stdio.h' file not found") or m:match("'util.h' file not found")
     end, messages)
     assert.equals(0, #unresolved, 'headers did not resolve: ' .. vim.inspect(unresolved))
+  end)
+
+  it('navigates to the host file for a container-rooted database', function()
+    ensure_attached()
+
+    -- `add` is defined in util.c, which the database names under `/src`. That
+    -- path exists only inside the tooling container (the app's mount, cloned
+    -- through --volumes-from), so without `--path-mappings` clangd answers
+    -- `gd` with `/src/util.c` and the shim opens a read-only fetched copy
+    -- instead of the file the developer edits. The fix maps `/src` back to the
+    -- host path, so the definition is the real project file.
+    local position
+    for i, line in ipairs(vim.api.nvim_buf_get_lines(main_buf, 0, -1, false)) do
+      local col = line:find('add(', 1, true)
+      if col then
+        position = { line = i - 1, character = col } -- inside `add`
+        break
+      end
+    end
+    assert.is_truthy(position, '`add` is not called in the fixture')
+
+    local location
+    wait_for('a definition for add', function()
+      local responses = vim.lsp.buf_request_sync(main_buf, 'textDocument/definition', {
+        textDocument = { uri = vim.uri_from_bufnr(main_buf) },
+        position = position,
+      }, 20000)
+      for _, r in pairs(responses or {}) do
+        local result = r.result
+        if result and not vim.tbl_isempty(result) then
+          location = vim.islist(result) and result[1] or result
+          return true
+        end
+      end
+      return false
+    end)
+
+    -- The definition is the host `util.c`, not `/src/util.c`.
+    local uri = location.uri or location.targetUri
+    assert.equals(
+      FIXTURE .. '/util.c',
+      vim.uri_to_fname(uri),
+      'clangd reported a container path for a project file: ' .. uri
+    )
+
+    vim.lsp.util.show_document(location, 'utf-8', { focus = true })
+    local target = vim.api.nvim_get_current_buf()
+    assert.equals(FIXTURE .. '/util.c', vim.api.nvim_buf_get_name(target))
+
+    -- The developer's own file, opened to edit -- not a read-only fetch. This
+    -- is what fails when `gd` lands on `/src/util.c` and the shim renders it.
+    assert.is_false(vim.bo[target].readonly, 'the definition opened read-only')
+    assert.is_true(vim.bo[target].modifiable, 'the definition is not modifiable')
+
+    vim.api.nvim_set_current_buf(main_buf)
   end)
 
   it('opens an image-only header read-only through the shim', function()
