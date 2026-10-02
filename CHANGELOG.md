@@ -4,6 +4,18 @@ All notable changes to rift.nvim are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/).
 
+## [0.1.2] - 2026-10-02
+
+### Fixed
+
+- `gd` (and the other go-to commands) no longer shows the wrong file for a
+  path that exists only in the container. When a server reported a file such
+  as `/etc/os-release` or `/usr/include/stdio.h`, rift saw that the host has
+  that directory and treated it as a new local file: an empty, editable
+  buffer on macOS, and on Linux the host's own copy of the file instead of
+  the container's. Paths reported by a rift server are now opened from the
+  container.
+
 ## [0.1.1] - 2026-09-26
 
 ### Fixed
@@ -47,5 +59,6 @@ committed file in your project changes.
 - Docker on this machine: Docker Engine, Docker Desktop or colima. A remote
   Docker engine is refused, and Podman is not supported.
 
+[0.1.2]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.2
 [0.1.1]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.1
 [0.1.0]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.0

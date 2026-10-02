@@ -301,7 +301,7 @@ describe('rift.remote', function()
 
     it('reads the host file when the container does not have it', function()
       stub_docker()
-      local file = elsewhere .. '/only-here.h'
+      local file = elsewhere .. '/only_here.py'
       vim.fn.writefile({ 'the host has it' }, file)
 
       remote.expect(file)
@@ -311,7 +311,7 @@ describe('rift.remote', function()
       assert.equals('', vim.bo[buf].buftype)
       assert.is_true(vim.bo[buf].modifiable)
       assert.is_false(vim.bo[buf].modified)
-      assert.equals('cpp', vim.bo[buf].filetype)
+      assert.equals('python', vim.bo[buf].filetype)
       assert.is_nil(vim.b[buf].rift_remote)
     end)
 
