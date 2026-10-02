@@ -1,6 +1,7 @@
 local config = require('rift.config')
 local container = require('rift.container')
 local docker = require('rift.docker')
+local locations = require('rift.lsp.locations')
 local lsp = require('rift.lsp')
 local remote = require('rift.remote')
 local run = require('rift.run')
@@ -118,6 +119,8 @@ describe('rift.session', function()
       owns_config = lsp.owns_config,
       remote_setup = remote.setup,
       remote_teardown = remote.teardown,
+      locations_setup = locations.setup,
+      locations_teardown = locations.teardown,
       cache_dir = run.cache_dir,
       notify = vim.notify,
       config_root = config.root,
@@ -208,6 +211,8 @@ describe('rift.session', function()
 
     remote.setup = function() end
     remote.teardown = function() end
+    locations.setup = function() end
+    locations.teardown = function() end
 
     run.cache_dir = function()
       return cache
@@ -242,6 +247,8 @@ describe('rift.session', function()
     lsp.foreign_clients = originals.foreign_clients
     remote.setup = originals.remote_setup
     remote.teardown = originals.remote_teardown
+    locations.setup = originals.locations_setup
+    locations.teardown = originals.locations_teardown
     run.cache_dir = originals.cache_dir
     vim.notify = originals.notify
     config.root = originals.config_root
@@ -362,6 +369,25 @@ describe('rift.session', function()
       for _, args in ipairs(setups) do
         assert.equals(lsp.tooling_mounts, args[4])
       end
+    end)
+
+    it('has the location watcher report to the shim, for rift clients only', function()
+      write_config(bound_config())
+      vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
+      local setups = {}
+      locations.setup = function(...)
+        setups[#setups + 1] = { ... }
+      end
+
+      assert.is_true(session.connect(root))
+
+      assert.equals(1, #setups)
+      local owns, on_file = setups[1][1], setups[1][2]
+      assert.equals(remote.expect, on_file)
+      local mine = { config = { cmd = { 'docker', 'run', '--rm', '-i', 'img', 'ty' } } }
+      local theirs = { config = { cmd = { 'ty', 'server' } } }
+      assert.is_true(owns(mine))
+      assert.is_false(owns(theirs))
     end)
 
     it('is a no-op the second time', function()
@@ -1273,6 +1299,19 @@ describe('rift.session', function()
       session.disconnect(root)
       assert.same({ 'ty' }, detached)
       assert.is_nil(session.current())
+    end)
+
+    it('stops the location watcher', function()
+      write_config(bound_config({ languages = { enabled = { 'python' } } }))
+      assert.is_true(session.connect(root))
+      local torn_down = 0
+      locations.teardown = function()
+        torn_down = torn_down + 1
+      end
+
+      session.disconnect(root)
+
+      assert.equals(1, torn_down)
     end)
 
     it('force-removes a container that outlived its client', function()

@@ -242,6 +242,146 @@ describe('rift.remote', function()
     end)
   end)
 
+  -- A path a rift server reported that is outside the project and the app's
+  -- mounts is the container's, whatever the host has at that path: the host's
+  -- directory (`/etc`, `/usr/include`) or even the file itself is a
+  -- coincidence of two machines both having a Linux-looking tree.
+  describe('a path a server reported', function()
+    local elsewhere
+
+    before_each(function()
+      -- A host directory that is neither the project nor an app mount.
+      elsewhere = scratch()
+    end)
+
+    it('is fetched though the host has its directory', function()
+      stub_docker({ 'ID=debian' })
+      local file = elsewhere .. '/os-release'
+
+      remote.expect(file)
+      local buf = open(file)
+
+      assert.equals(1, #calls)
+      assert.same({ 'ID=debian' }, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+      assert.equals('acwrite', vim.bo[buf].buftype)
+      assert.is_false(vim.bo[buf].modifiable)
+      assert.same({ container = app.id, path = file }, vim.b[buf].rift_remote)
+    end)
+
+    it('is the container copy though the host has the file too', function()
+      stub_docker({ 'from the container' })
+      local file = elsewhere .. '/stdio.h'
+      vim.fn.writefile({ 'from the host' }, file)
+
+      remote.expect(file)
+      local buf = open(file)
+
+      assert.same({ 'from the container' }, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+      assert.is_false(vim.bo[buf].modifiable)
+      assert.is_false(vim.bo[buf].modified)
+      assert.same({ container = app.id, path = file }, vim.b[buf].rift_remote)
+    end)
+
+    it('is the container copy when `show_document` opens it', function()
+      stub_docker({ 'from the container', 'second' })
+      local file = elsewhere .. '/stdio.h'
+      vim.fn.writefile({ 'from the host', 'second' }, file)
+      vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'caller' })
+
+      remote.expect(file)
+      local location = {
+        uri = vim.uri_from_fname(file),
+        range = { start = { line = 1, character = 0 }, ['end'] = { line = 1, character = 0 } },
+      }
+      assert.is_true(pcall(vim.lsp.util.show_document, location, 'utf-8', { focus = true }))
+
+      assert.same({ 'from the container', 'second' }, vim.api.nvim_buf_get_lines(0, 0, -1, false))
+      assert.same({ 2, 0 }, vim.api.nvim_win_get_cursor(0))
+    end)
+
+    it('reads the host file when the container does not have it', function()
+      stub_docker()
+      local file = elsewhere .. '/only-here.h'
+      vim.fn.writefile({ 'the host has it' }, file)
+
+      remote.expect(file)
+      local buf = open(file)
+
+      assert.same({ 'the host has it' }, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+      assert.equals('', vim.bo[buf].buftype)
+      assert.is_true(vim.bo[buf].modifiable)
+      assert.is_false(vim.bo[buf].modified)
+      assert.equals('cpp', vim.bo[buf].filetype)
+      assert.is_nil(vim.b[buf].rift_remote)
+    end)
+
+    it('leaves a sibling nobody reported an ordinary new file', function()
+      stub_docker({ 'ID=debian' })
+      remote.expect(elsewhere .. '/os-release')
+
+      local buf = open(elsewhere .. '/notes.txt')
+
+      assert.same({}, calls)
+      assert.equals('', vim.bo[buf].buftype)
+      assert.is_true(vim.bo[buf].modifiable)
+    end)
+
+    it('is left alone when it is in the project or under an app mount', function()
+      stub_docker({ 'from the container' })
+      vim.fn.writefile({ 'on the host' }, host_project .. '/main.py')
+
+      remote.expect(host_project .. '/main.py')
+      remote.expect('/app/main.py')
+
+      -- The project's own file is read from the host as ever.
+      local buf = open(host_project .. '/main.py')
+      assert.same({ 'on the host' }, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+      assert.same({}, calls)
+      -- And one under the mount is still sent to the host, not fetched.
+      open('/app/main.py')
+      vim.wait(1000, function()
+        return vim.api.nvim_buf_get_name(0) ~= '/app/main.py'
+      end, 10)
+      assert.equals(vim.uv.fs_realpath(host_project) .. '/main.py', vim.api.nvim_buf_get_name(0))
+      assert.same({}, calls)
+    end)
+
+    it('ignores what is not an absolute path', function()
+      stub_docker({ 'x' })
+
+      remote.expect('relative/os-release')
+      remote.expect('')
+      remote.expect(nil)
+
+      assert.same({}, calls)
+    end)
+
+    it('is forgotten when the shim is torn down and set up again', function()
+      stub_docker({ 'ID=debian' })
+      local file = elsewhere .. '/os-release'
+      remote.expect(file)
+
+      remote.setup(cfg, app, host_project)
+      local buf = open(file)
+
+      assert.same({}, calls)
+      assert.equals('', vim.bo[buf].buftype)
+    end)
+
+    it('does nothing before the shim is set up', function()
+      remote.teardown()
+      stub_docker({ 'ID=debian' })
+      local file = elsewhere .. '/stdio.h'
+      vim.fn.writefile({ 'from the host' }, file)
+
+      remote.expect(file)
+      local buf = open(file)
+
+      assert.same({}, calls)
+      assert.same({ 'from the host' }, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+    end)
+  end)
+
   -- Paths a server reports under a mount rift gave its tooling container:
   -- neither the host nor the app container has the file there.
   describe('mounts only the tooling container has', function()
