@@ -391,6 +391,64 @@ describe('rift integration (c, clangd)', function()
     vim.api.nvim_set_current_buf(main_buf)
   end)
 
+  -- `/etc/os-release` is in the image, and `/etc` is on every host: this is
+  -- the case where the shim used to see an existing directory and treat the
+  -- path as a new local file. On macOS the host has no such file and Neovim
+  -- opened an empty, writable buffer; on Linux it has one, so Neovim read the
+  -- host's copy and `BufNewFile` never fired. Either way the path came from
+  -- rift's server and is the container's. A rift fixture cannot hold a file
+  -- that depends on the image's `/etc`, so the include is written here.
+  local probe = FIXTURE .. '/os_release_probe.c'
+  after_each(function()
+    -- A failed assertion skips the end of the test, and the file is not
+    -- the project's to leave behind.
+    vim.cmd('silent! bwipeout! ' .. vim.fn.fnameescape(probe))
+    vim.fn.delete(probe)
+  end)
+
+  it("opens a path under a directory the host has from the container, not the host's", function()
+    ensure_attached()
+
+    vim.fn.writefile({ '#include "/etc/os-release"' }, probe)
+
+    vim.cmd('edit ' .. vim.fn.fnameescape(probe))
+    local probe_buf = vim.api.nvim_get_current_buf()
+    wait_for('clangd to attach to the probe', function()
+      local c = clangd()
+      return c ~= nil and vim.lsp.buf_is_attached(probe_buf, c.id)
+    end)
+
+    local location
+    wait_for('a definition for the include', function()
+      local responses = vim.lsp.buf_request_sync(probe_buf, 'textDocument/definition', {
+        textDocument = { uri = vim.uri_from_bufnr(probe_buf) },
+        position = { line = 0, character = 14 },
+      }, 20000)
+      for _, r in pairs(responses or {}) do
+        local result = r.result
+        if result and not vim.tbl_isempty(result) then
+          location = vim.islist(result) and result[1] or result
+          return true
+        end
+      end
+      return false
+    end)
+
+    local uri = location.uri or location.targetUri
+    assert.equals('/etc/os-release', vim.uri_to_fname(uri))
+
+    vim.lsp.util.show_document(location, 'utf-8', { focus = true })
+    local shown = vim.api.nvim_get_current_buf()
+
+    assert.is_truthy(vim.b[shown].rift_remote, 'the path was not fetched from the container')
+    assert.is_false(vim.bo[shown].modifiable, 'the fetched buffer is modifiable')
+    assert.is_true(vim.bo[shown].readonly, 'the fetched buffer is writable')
+    assert.is_true(vim.api.nvim_buf_line_count(shown) > 1, 'the fetched buffer is empty')
+
+    vim.api.nvim_set_current_buf(main_buf)
+    vim.cmd('silent! bwipeout! ' .. shown)
+  end)
+
   it("opens a builtin header from rift's own mount read-only", function()
     ensure_attached()
 
@@ -485,7 +543,7 @@ describe('rift integration (c, clangd)', function()
     -- image and fixture writes 31 shards in about a second. Whether a shard
     -- reaches disk is clangd's storage decision on that host, not rift's
     -- contract, and waiting on it cost two ten-minute CI failures that said
-    -- nothing about rift. See dev-docs/phase-1.md, "Known open items".
+    -- nothing about rift. See dev-docs/lsp-followups/README.md, "Known issues".
   end)
 
   it('takes the tooling container down on :RiftDisconnect', function()

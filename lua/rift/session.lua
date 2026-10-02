@@ -16,6 +16,7 @@ local container = require('rift.container')
 local docker = require('rift.docker')
 local guard = require('rift.lsp.guard')
 local languages = require('rift.languages')
+local locations = require('rift.lsp.locations')
 local log = require('rift.log')
 local lsp = require('rift.lsp')
 local provision = require('rift.provision')
@@ -729,6 +730,13 @@ function M.bind(cfg, app, root)
 
   remote.setup(cfg, app, root, lsp.tooling_mounts)
 
+  -- Which paths rift's servers answer, so `remote` can tell a container's
+  -- file from a host one at the same path. `state.cfg` is read on each
+  -- attach: a reconnect replaces it.
+  locations.setup(function(client)
+    return state ~= nil and lsp.owns_cmd(state.cfg, client.config.cmd)
+  end, remote.expect)
+
   -- A foreign server that starts after connect -- enabled on a later
   -- `FileType`, say -- is only seen when it attaches.
   vim.api.nvim_create_autocmd('LspAttach', {
@@ -984,6 +992,7 @@ function M.connect(root, opts)
     log.info('rift: rebinding from ' .. state.root .. ' to ' .. root)
     stop_clients()
     remote.teardown()
+    locations.teardown()
     state = nil
   end
 
@@ -1191,6 +1200,7 @@ function M.disconnect(root)
   end
 
   remote.teardown()
+  locations.teardown()
   adapters.forget()
   lsp.forget()
   state = nil

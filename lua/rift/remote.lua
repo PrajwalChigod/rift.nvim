@@ -7,6 +7,12 @@
 --- that answers it. The buffer keeps the container path as its name, so a
 --- further `gd` from inside sends a path the server already understands --
 --- the second hop is free rather than the hard case.
+---
+--- That autocmd alone cannot tell a container's file from a host one when
+--- the host happens to have the directory, or the file, at the same path
+--- (`/etc/os-release`, `/usr/include/stdio.h`). The LSP layer therefore says
+--- which paths a rift server reported (`M.expect`); those are the container's,
+--- whatever the host has there. This module knows paths, never URIs.
 local docker = require('rift.docker')
 local log = require('rift.log')
 local path = require('rift.path')
@@ -281,6 +287,93 @@ local function from_tooling(buf, file)
   return true
 end
 
+--- `file` as Neovim will name its buffer: the directory resolved, so a
+--- symlinked parent (`/var` on macOS) does not make one path two keys. The
+--- file itself is not resolved: it may not exist.
+---@param file string
+---@return string
+local function canonical(file)
+  local dir = vim.uv.fs_realpath(vim.fs.dirname(file))
+  return dir and vim.fs.joinpath(dir, vim.fs.basename(file)) or file
+end
+
+--- Open a path a server reported, when the host has a file of that name.
+--- Neovim reads the host's file itself and `BufNewFile` never fires, so the
+--- read is claimed instead. Per buffer, never `pattern = '*'`: a
+--- `BufReadCmd` *replaces* the read, so a global one that did not read would
+--- leave every other file in the session empty.
+---@param buf integer
+---@param file string as the server reported it
+local function on_expected_read(buf, file)
+  if not state.app or vim.bo[buf].buftype ~= '' or vim.b[buf].rift_remote then
+    return
+  end
+  if from_tooling(buf, file) then
+    return
+  end
+
+  local lines = M.fetch(state.cfg, state.app, file)
+  if lines then
+    render(buf, file, lines, state.app)
+    return
+  end
+
+  -- The container has no such file: what the host has is all there is, and
+  -- reading it is ours to do now that the read was claimed. A `*Cmd` event
+  -- also skips the filetype detection a normal read triggers.
+  log.debug('rift: no container file at ' .. file .. "; reading the host's")
+  local ok, host_lines = pcall(vim.fn.readfile, file)
+  if ok then
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, host_lines)
+  end
+  vim.bo[buf].modified = false
+  local ft = vim.filetype.match({ filename = file, buf = buf })
+  if ft then
+    vim.bo[buf].filetype = ft
+  end
+end
+
+--- A rift server reported `file`: a path in its container. If it lies outside
+--- the project and the app's bind mounts -- which have a host counterpart and
+--- are not fetched -- it is the container's, and opening it shows the
+--- container's file even when the host has the directory or a file of the
+--- same name. Anything not reported keeps the ordinary rules, so creating a
+--- new file in an existing directory is still just that.
+---
+--- Forgotten at the next `setup`/`teardown`.
+---@param file string? absolute path; anything else is ignored
+function M.expect(file)
+  if not state.app or type(file) ~= 'string' or not vim.startswith(file, '/') then
+    return
+  end
+  if path.under(file, state.root) or (state.map and state.map:to_host(file)) then
+    return
+  end
+  state.expected[canonical(file)] = true
+
+  -- No host file: `BufNewFile` fires and `on_new_file` takes it from here.
+  if vim.fn.filereadable(file) == 0 then
+    return
+  end
+  local buf = vim.fn.bufadd(file)
+  -- Already open: the buffer the user has stays theirs.
+  if vim.api.nvim_buf_is_loaded(buf) then
+    return
+  end
+  local group = vim.api.nvim_create_augroup(AUGROUP, { clear = false })
+  if #vim.api.nvim_get_autocmds({ group = group, event = 'BufReadCmd', buffer = buf }) > 0 then
+    return
+  end
+  vim.api.nvim_create_autocmd('BufReadCmd', {
+    group = group,
+    buffer = buf,
+    once = true,
+    callback = function(args)
+      on_expected_read(args.buf, file)
+    end,
+  })
+end
+
 --- The decision, on a buffer Neovim just created for a path that does not
 --- exist on the host.
 ---@param args table autocmd args
@@ -300,8 +393,9 @@ local function on_new_file(args)
     return
   end
 
-  -- 1. The parent directory is on the host: an ordinary new file.
-  if vim.uv.fs_stat(vim.fs.dirname(file)) then
+  -- 1. The parent directory is on the host: an ordinary new file, unless a
+  --    rift server reported this very path, which makes it the container's.
+  if not state.expected[canonical(file)] and vim.uv.fs_stat(vim.fs.dirname(file)) then
     return
   end
 
@@ -345,6 +439,7 @@ function M.setup(cfg, app, root, tooling)
     root = root,
     map = path.new(app.mounts),
     tooling = tooling,
+    expected = {},
   }
 
   local group = vim.api.nvim_create_augroup(AUGROUP, { clear = true })
