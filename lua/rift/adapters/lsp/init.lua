@@ -5,6 +5,7 @@
 --- (`requires`), and how to turn a resolved toolchain into a
 --- `vim.lsp.config()` table (`inject`). It never assembles docker flags of
 --- its own; `run.argv` does that, so Phase 2 can change them in one place.
+local guard = require('rift.lsp.guard')
 local path = require('rift.path')
 local run = require('rift.run')
 
@@ -167,14 +168,20 @@ end
 ---
 --- Memoised for the life of the session, because rift enables whatever it
 --- attaches: a second look would read rift's own choice back as the user's.
---- `forget()` clears it.
+--- `forget()` clears it. A look after rift has connected asks the guard
+--- first, which saw the calls that were not rift's, and only falls back to
+--- `vim.lsp.is_enabled` for a server it has not seen.
 ---@param lang string
 ---@return string[]
 function M.detect(lang)
   if not detected[lang] then
     local enabled = {}
     for _, name in ipairs(M.candidates(lang)) do
-      if vim.lsp.is_enabled(name) then
+      local by_user = guard.user_enabled(name)
+      if by_user == nil then
+        by_user = vim.lsp.is_enabled(name)
+      end
+      if by_user then
         enabled[#enabled + 1] = name
       end
     end

@@ -538,12 +538,16 @@ function M.detach(server_name)
   guard.clear(server_name)
 
   guard.enable(server_name, false)
-  for _, client in ipairs(vim.lsp.get_clients({ name = server_name })) do
+  -- Starting clients too: Neovim starts a server on the `FileType` of a file
+  -- just opened, and one that has not finished `initialize` is hidden from
+  -- the default query. It would outlive this detach, container and all.
+  local filter = { name = server_name, _uninitialized = true }
+  for _, client in ipairs(vim.lsp.get_clients(filter)) do
     client:stop()
   end
 
   async.wait(5000, function()
-    return #vim.lsp.get_clients({ name = server_name }) == 0
+    return #vim.lsp.get_clients(filter) == 0
   end, 50)
 
   if not state then

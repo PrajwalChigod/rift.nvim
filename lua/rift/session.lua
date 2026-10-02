@@ -737,6 +737,10 @@ function M.bind(cfg, app, root)
     return state ~= nil and lsp.owns_cmd(state.cfg, client.config.cmd)
   end, remote.expect)
 
+  -- A server the user's config enables after this connect decided without
+  -- it -- a config that enables on the first `FileType`, say.
+  guard.on_enable(M.on_user_enable)
+
   -- A foreign server that starts after connect -- enabled on a later
   -- `FileType`, say -- is only seen when it attaches.
   vim.api.nvim_create_autocmd('LspAttach', {
@@ -751,6 +755,96 @@ function M.bind(cfg, app, root)
 
   log.debug(string.format('rift: bound %s to %s (%d servers)', root, app.name, attached))
   return attached
+end
+
+--- The user's config enabled `names` after rift connected. If one is a
+--- candidate for a language of this project that `.rift.json` does not name
+--- servers for, the choice is made again, in the background.
+---
+--- Not `ensure_servers` straight away: the user's call is still running, and
+--- several arrive together (`guard.on_enable` already folds a burst), and
+--- the work goes through the queue like every other session operation.
+---@param names string[]
+function M.on_user_enable(names)
+  if not state then
+    return
+  end
+
+  local langs = M.languages(state.cfg, state.root)
+  for _, name in ipairs(names) do
+    local adapter = adapters.get(name)
+    for _, lang in ipairs(adapter and adapter.languages or {}) do
+      if vim.tbl_contains(langs, lang) and not adapters.configured(state.cfg, lang) then
+        local root = state.root
+        M.enqueue('redetect:' .. root, function()
+          M.redetect(root)
+        end)
+        return
+      end
+    end
+  end
+end
+
+--- Choose the servers again, now that the user's config has enabled one rift
+--- did not see at connect, and make the running set match.
+---
+--- Detection is memoised for the session, so it is forgotten first; the
+--- guard knows which enables were the user's, so rift's own enable of the
+--- server it runs is not read back as a choice. `ensure_servers` then stops
+--- what dropped out and attaches what came in, which is also what happens
+--- when `.rift.json` changes.
+---@param root string
+function M.redetect(root)
+  if not state or state.root ~= root then
+    return
+  end
+  local cfg, app = state.cfg, state.app
+
+  local before = lsp.attached_servers()
+  adapters.forget()
+  for _, lang in ipairs(M.languages(cfg, root)) do
+    if not adapters.configured(cfg, lang) then
+      local decision = adapters.select(cfg, lang, { app = app, root = root })
+      if decision.source == 'enabled' then
+        local added, dropped = {}, {}
+        for _, name in ipairs(decision.servers) do
+          if not vim.tbl_contains(before, name) then
+            added[#added + 1] = name
+          end
+        end
+        for _, name in ipairs(before) do
+          local adapter = adapters.get(name)
+          local serves = adapter and vim.tbl_contains(adapter.languages or {}, lang)
+          if serves and not vim.tbl_contains(decision.servers, name) then
+            dropped[#dropped + 1] = name
+          end
+        end
+
+        if #added > 0 and #dropped > 0 then
+          log.info(
+            string.format(
+              'rift: your config enabled %s after rift connected; switching %s from %s to %s',
+              table.concat(added, ', '),
+              lang,
+              table.concat(dropped, ', '),
+              table.concat(decision.servers, ', ')
+            )
+          )
+        elseif #added > 0 then
+          log.info(
+            string.format(
+              'rift: your config enabled %s after rift connected; '
+                .. 'running it in the container for %s',
+              table.concat(added, ', '),
+              lang
+            )
+          )
+        end
+      end
+    end
+  end
+
+  ensure_servers(cfg, app, root)
 end
 
 ---@class rift.session.Container
@@ -993,6 +1087,7 @@ function M.connect(root, opts)
     stop_clients()
     remote.teardown()
     locations.teardown()
+    guard.on_enable(nil)
     state = nil
   end
 
@@ -1201,6 +1296,7 @@ function M.disconnect(root)
 
   remote.teardown()
   locations.teardown()
+  guard.on_enable(nil)
   adapters.forget()
   lsp.forget()
   state = nil

@@ -139,6 +139,232 @@ describe('rift.lsp.guard', function()
     end)
   end)
 
+  -- What the user's config enables after rift has connected. A lazy config
+  -- enables its servers on their first `FileType`, which can come long after
+  -- the startup connect decided without them.
+  describe('on_enable', function()
+    local NO_FT = { 'rift_guard_spec_none' }
+    local calls
+
+    --- Let the burst end: the callback runs from `vim.schedule`.
+    local function settle()
+      vim.wait(100, function()
+        return false
+      end)
+    end
+
+    --- A configured server nobody has enabled yet, with rift guarding another
+    --- so the `vim.lsp.enable` wrapper is installed.
+    local function candidate()
+      local name = fresh_name()
+      vim.lsp.config[name] = { cmd = HOST_CMD, filetypes = NO_FT }
+      return name
+    end
+
+    before_each(function()
+      calls = {}
+      guard.apply(fresh_name(), { cmd = RIFT_CMD, filetypes = NO_FT })
+      guard.on_enable(function(names)
+        calls[#calls + 1] = names
+      end)
+    end)
+
+    after_each(function()
+      for _, name in ipairs(vim.tbl_keys(vim.lsp._enabled_configs)) do
+        if name:match('^rift_guard_spec_') then
+          vim.lsp.enable(name, false)
+        end
+      end
+    end)
+
+    it('reports a server the user enables, after the burst', function()
+      local name = candidate()
+
+      vim.lsp.enable(name)
+      assert.same({}, calls, 'it must not run inside the enable call')
+      settle()
+
+      assert.same({ { name } }, calls)
+    end)
+
+    it('reports after the starts Neovim queued from the same event', function()
+      -- Neovim's enable callback queues each start with `vim.schedule` during
+      -- the `FileType` that ran the user's callback. A reaction that stops
+      -- rift's server has to run after them, or it finds nothing to stop.
+      local name = candidate()
+      local order = {}
+      guard.on_enable(function()
+        order[#order + 1] = 'report'
+      end)
+
+      vim.lsp.enable(name)
+      vim.schedule(function()
+        order[#order + 1] = 'neovim start'
+      end)
+      settle()
+
+      assert.same({ 'neovim start', 'report' }, order)
+    end)
+
+    it('reports one burst once, with every name, each once', function()
+      local a, b, c = candidate(), candidate(), candidate()
+
+      vim.lsp.enable(a)
+      vim.lsp.enable({ b, c })
+      vim.lsp.enable(a, true)
+      settle()
+
+      assert.equals(1, #calls)
+      assert.same({ a, b, c }, calls[1])
+    end)
+
+    it('reports a later burst separately', function()
+      local a, b = candidate(), candidate()
+
+      vim.lsp.enable(a)
+      settle()
+      vim.lsp.enable(b)
+      settle()
+
+      assert.same({ { a }, { b } }, calls)
+    end)
+
+    it('does not report what rift enables itself', function()
+      local name = candidate()
+      guard.apply(name, { cmd = RIFT_CMD, filetypes = NO_FT })
+
+      guard.enable(name)
+      settle()
+
+      assert.same({}, calls)
+    end)
+
+    it('does not report the enable that hands a server back', function()
+      local name = fresh_name()
+      vim.lsp.config[name] = { cmd = HOST_CMD, filetypes = NO_FT }
+      vim.lsp.enable(name)
+      settle()
+      calls = {}
+      guard.apply(name, { cmd = RIFT_CMD, filetypes = NO_FT })
+      guard.enable(name, false)
+      guard.clear(name)
+
+      guard.hand_back({ name })
+      settle()
+
+      assert.same({}, calls)
+    end)
+
+    it('does not report a server that was already enabled by the user', function()
+      local name = candidate()
+      vim.lsp.enable(name)
+      settle()
+      calls = {}
+
+      vim.lsp.enable(name) -- the same FileType callback, on the next buffer
+      settle()
+
+      assert.same({}, calls)
+    end)
+
+    it('reports a server again once the user has turned it off and on', function()
+      local name = candidate()
+      vim.lsp.enable(name)
+      settle()
+      vim.lsp.enable(name, false)
+      vim.lsp.enable(name)
+      settle()
+
+      assert.same({ { name }, { name } }, calls)
+    end)
+
+    it('does not report a disable', function()
+      local name = candidate()
+
+      vim.lsp.enable(name, false)
+      settle()
+
+      assert.same({}, calls)
+    end)
+
+    it('does not report a server rift is still holding', function()
+      local name = candidate()
+      guard.hold({ name })
+
+      vim.lsp.enable(name)
+      settle()
+
+      assert.same({}, calls)
+    end)
+
+    it('stops reporting once the callback is removed, and after reset', function()
+      local a, b = candidate(), candidate()
+
+      guard.on_enable(nil)
+      vim.lsp.enable(a)
+      settle()
+      assert.same({}, calls)
+
+      guard.on_enable(function(names)
+        calls[#calls + 1] = names
+      end)
+      guard.reset()
+      guard.apply(fresh_name(), { cmd = RIFT_CMD, filetypes = NO_FT })
+      vim.lsp.enable(b)
+      settle()
+      assert.same({}, calls)
+    end)
+
+    it('keeps a callback that throws from breaking the enable', function()
+      local name = candidate()
+      guard.on_enable(function()
+        error('boom')
+      end)
+
+      assert.has_no.errors(function()
+        vim.lsp.enable(name)
+        settle()
+      end)
+      assert.is_true(vim.lsp.is_enabled(name))
+    end)
+  end)
+
+  describe('user_enabled', function()
+    local NO_FT = { 'rift_guard_spec_none' }
+
+    after_each(function()
+      for _, name in ipairs(vim.tbl_keys(vim.lsp._enabled_configs)) do
+        if name:match('^rift_guard_spec_') then
+          vim.lsp.enable(name, false)
+        end
+      end
+    end)
+
+    it('knows nothing of a server it has not seen', function()
+      assert.is_nil(guard.user_enabled(fresh_name()))
+    end)
+
+    it('says false for a server only rift enabled', function()
+      local name = fresh_name()
+      guard.apply(name, { cmd = RIFT_CMD, filetypes = NO_FT })
+      guard.enable(name)
+
+      assert.is_true(vim.lsp.is_enabled(name))
+      assert.is_false(guard.user_enabled(name))
+    end)
+
+    it('says true for one the user enabled, and false again for a disable', function()
+      local name = fresh_name()
+      guard.apply(name, { cmd = RIFT_CMD, filetypes = NO_FT })
+
+      vim.lsp.enable(name)
+      assert.is_true(guard.user_enabled(name))
+
+      vim.lsp.enable(name, false)
+      assert.is_false(guard.user_enabled(name))
+    end)
+  end)
+
   describe('clear', function()
     it('gives back exactly the config the user had before rift wrote', function()
       local name = fresh_name()

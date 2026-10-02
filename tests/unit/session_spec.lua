@@ -1,6 +1,7 @@
 local config = require('rift.config')
 local container = require('rift.container')
 local docker = require('rift.docker')
+local guard = require('rift.lsp.guard')
 local locations = require('rift.lsp.locations')
 local lsp = require('rift.lsp')
 local remote = require('rift.remote')
@@ -759,6 +760,157 @@ describe('rift.session', function()
     end)
   end)
 
+  -- A config that enables its servers on their first `FileType` has enabled
+  -- nothing when the startup connect decides, so rift picks its default. When
+  -- the user's `vim.lsp.enable` comes after, the guard reports it and the
+  -- choice follows.
+  describe('a server the user enables after connect', function()
+    local adapters = require('rift.adapters.lsp')
+    local fire, original_on_enable
+
+    --- Let the queued redetection run.
+    local function settle()
+      vim.wait(2000, function()
+        return not session.busy()
+      end, 10)
+    end
+
+    before_each(function()
+      fire = nil
+      original_on_enable = guard.on_enable
+      guard.on_enable = function(fn)
+        fire = fn
+      end
+      vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
+    end)
+
+    after_each(function()
+      guard.on_enable = original_on_enable
+    end)
+
+    it('is listened for from connect on, and not after disconnect', function()
+      write_config(bound_config())
+      assert.is_true(session.connect(root))
+      assert.is_function(fire)
+
+      local told
+      guard.on_enable = function(...)
+        told = { n = select('#', ...), ... }
+      end
+      session.disconnect(root)
+
+      assert.is_not_nil(told, 'disconnect did not touch the listener')
+      assert.is_nil(told[1], 'disconnect left a listener in place')
+    end)
+
+    it('switches the language to it, and says so', function()
+      write_config(bound_config())
+      assert.is_true(session.connect(root))
+      assert.same({ 'ty' }, attached)
+
+      enabled.pyright = true
+      fire({ 'pyright' })
+      settle()
+
+      assert.same({ 'ty', 'pyright' }, attached)
+      assert.same({ 'ty' }, detached)
+      local said = notified('enabled pyright after rift connected')
+      assert.equals(1, #said)
+      assert.is_truthy(said[1].msg:find('switching python from ty to pyright', 1, true))
+    end)
+
+    it("does not read the server rift runs back as the user's choice", function()
+      write_config(bound_config())
+      assert.is_true(session.connect(root))
+
+      -- rift enabled ty itself: Neovim says so, the guard knows better.
+      enabled.ty = true
+      enabled.pyright = true
+      local original = guard.user_enabled
+      guard.user_enabled = function(name)
+        return name == 'pyright'
+      end
+      fire({ 'pyright' })
+      settle()
+      guard.user_enabled = original
+
+      assert.same({ 'ty', 'pyright' }, attached)
+      assert.same({ 'ty' }, detached)
+    end)
+
+    it('leaves things alone when the choice did not change', function()
+      write_config(bound_config())
+      assert.is_true(session.connect(root))
+
+      fire({ 'ty' })
+      settle()
+
+      assert.same({ 'ty' }, attached)
+      assert.same({}, detached)
+      assert.same({}, notified('after rift connected'))
+    end)
+
+    it('leaves a language alone that .rift.json names servers for', function()
+      write_config(bound_config({ adapters = { lsp = { servers = { python = { 'ty' } } } } }))
+      assert.is_true(session.connect(root))
+      local before = #docker_calls
+
+      enabled.pyright = true
+      fire({ 'pyright' })
+      settle()
+
+      assert.same({ 'ty' }, attached)
+      assert.same({}, detached)
+      assert.equals(before, #docker_calls)
+    end)
+
+    it('ignores a server rift has no adapter for, and one for another language', function()
+      write_config(bound_config())
+      assert.is_true(session.connect(root))
+
+      enabled.copilot = true
+      enabled.gopls = true
+      fire({ 'copilot', 'gopls' })
+
+      assert.is_false(session.busy())
+      assert.same({ 'ty' }, attached)
+    end)
+
+    it('runs the detection once for a report naming several servers', function()
+      write_config(bound_config())
+      assert.is_true(session.connect(root))
+      local forgets = 0
+      local original = adapters.forget
+      adapters.forget = function()
+        forgets = forgets + 1
+        return original()
+      end
+
+      enabled.pyright = true
+      enabled.basedpyright = true
+      fire({ 'pyright', 'basedpyright' })
+      settle()
+      adapters.forget = original
+
+      assert.equals(1, forgets)
+    end)
+
+    it('does nothing once disconnected', function()
+      write_config(bound_config())
+      assert.is_true(session.connect(root))
+      local report = fire
+      session.disconnect(root)
+      attached, detached = {}, {}
+
+      enabled.pyright = true
+      report({ 'pyright' })
+      settle()
+
+      assert.same({}, attached)
+      assert.same({}, detached)
+    end)
+  end)
+
   describe('servers rift did not attach', function()
     local adapters = require('rift.adapters.lsp')
 
@@ -1283,7 +1435,6 @@ describe('rift.session', function()
 
   describe('disconnect()', function()
     it('releases servers still held from startup', function()
-      local guard = require('rift.lsp.guard')
       guard.hold({ 'rift_session_spec_held' })
       assert.is_true(guard.holding('rift_session_spec_held'))
 

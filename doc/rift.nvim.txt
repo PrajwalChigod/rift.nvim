@@ -420,8 +420,12 @@ adapters.lsp.servers.<language>~
         still picks up the servers rift gains later.
 
         |:RiftInit| records a detection when it finds one. If your LSP
-        config loads lazily and rift looked too early, `:RiftDisconnect`
-        followed by |:RiftConnect| makes it look again.
+        config enables its servers lazily (on their first `FileType`, say)
+        and rift connected before it did, rift notices when your config
+        enables one of its servers later, switches that language to it and
+        says so. This does not apply to a language that `.rift.json` names
+        servers for. `:RiftDisconnect` followed by |:RiftConnect| makes it
+        look again by hand.
 
         The adapters behind these names -- the `lua/rift/adapters/lsp/`
         modules -- are internal. Their shape may change in any release, and

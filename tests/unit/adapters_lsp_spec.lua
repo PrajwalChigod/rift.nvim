@@ -161,6 +161,46 @@ describe('rift.adapters.lsp', function()
       assert.same({}, adapters.detect('python'))
     end)
 
+    describe('with what the guard knows', function()
+      local original_user_enabled, known
+
+      before_each(function()
+        known = {}
+        original_user_enabled = guard.user_enabled
+        guard.user_enabled = function(name)
+          return known[name]
+        end
+      end)
+
+      after_each(function()
+        guard.user_enabled = original_user_enabled
+      end)
+
+      it("does not read a server rift enabled itself back as the user's", function()
+        -- rift attached ty and enabled it: Neovim says enabled, the guard
+        -- knows the user did not.
+        enabled.ty = true
+        known.ty = false
+        enabled.pyright = true
+        known.pyright = true
+
+        assert.same({ 'pyright' }, adapters.detect('python'))
+      end)
+
+      it('asks Neovim about a server the guard has not seen', function()
+        enabled.pyright = true
+
+        assert.same({ 'pyright' }, adapters.detect('python'))
+      end)
+
+      it("takes the guard's word that the user turned a server off", function()
+        enabled.pyright = true
+        known.pyright = false
+
+        assert.same({}, adapters.detect('python'))
+      end)
+    end)
+
     it('looks again after forget()', function()
       assert.same({}, adapters.detect('python'))
       enabled.ty = true
@@ -1352,6 +1392,22 @@ describe('rift.lsp', function()
       assert.is_true(#ps > 0)
       assert.is_true(vim.tbl_contains(ps[1], 'name=^' .. container .. '$'))
       assert.equals(0, #rift_notifications())
+    end)
+
+    it('stops a client that is still initializing, which Neovim hides by default', function()
+      -- A server Neovim started a moment ago, on the FileType of the file just
+      -- opened, is not initialized yet. Left running, it outlives the detach
+      -- with its container, and a `:RiftDisconnect` or a switch to another
+      -- server reports it stopped.
+      place_binary()
+      stub_system()
+      stub_lsp()
+      lsp.attach(cfg(), APP, ROOT, 'ty')
+
+      stub_lsp({ fake_client(7, {}, { initialized = false }) })
+      lsp.detach('ty')
+
+      assert.same({ 7 }, calls.stop)
     end)
 
     it('warns and force-removes a container that survived the client', function()
