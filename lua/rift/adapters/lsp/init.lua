@@ -5,6 +5,7 @@
 --- (`requires`), and how to turn a resolved toolchain into a
 --- `vim.lsp.config()` table (`inject`). It never assembles docker flags of
 --- its own; `run.argv` does that, so Phase 2 can change them in one place.
+local guard = require('rift.lsp.guard')
 local path = require('rift.path')
 local run = require('rift.run')
 
@@ -165,16 +166,22 @@ end
 --- config resolves for all of them and says nothing about what the user
 --- runs. Being enabled is a decision; having a config is not.
 ---
---- Memoised for the life of the session, because rift enables whatever it
---- attaches: a second look would read rift's own choice back as the user's.
---- `forget()` clears it.
+--- Memoised, so the answer holds for the whole session unless something
+--- asks again: `forget()` clears it. Once rift has enabled a server itself,
+--- `vim.lsp.is_enabled` says yes for it whatever the user did, so the guard
+--- is asked first. It saw every `vim.lsp.enable` that was not rift's, and
+--- `vim.lsp.is_enabled` is only the fallback for a server it has not seen.
 ---@param lang string
 ---@return string[]
 function M.detect(lang)
   if not detected[lang] then
     local enabled = {}
     for _, name in ipairs(M.candidates(lang)) do
-      if vim.lsp.is_enabled(name) then
+      local by_user = guard.user_enabled(name)
+      if by_user == nil then
+        by_user = vim.lsp.is_enabled(name)
+      end
+      if by_user then
         enabled[#enabled + 1] = name
       end
     end
@@ -187,7 +194,8 @@ end
 --- Drop the memoised detection so the next look is fresh. `:RiftInit` and
 --- `:RiftDisconnect` call it: both are the user saying "work this out
 --- again", and a config that enables its servers lazily may have run since
---- the last look.
+--- the last look. So does `session.redetect`, which runs when the user's
+--- config enables one of rift's servers after the connect.
 function M.forget()
   detected = {}
 end

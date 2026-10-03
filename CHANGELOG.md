@@ -4,6 +4,24 @@ All notable changes to rift.nvim are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/).
 
+## [0.1.3] - 2026-10-02
+
+### Fixed
+
+- A server your config enables after rift has connected is no longer
+  ignored. With a config that enables its servers on their first `FileType`
+  and Neovim started on no file, rift connected first, saw nothing enabled,
+  ran its default (`ty` for Python) and silently dropped your `pyright`. It
+  now notices when your config enables one of its servers later, switches
+  that language to it, runs it in the container and says so. A language that
+  `.rift.json` names servers for is left alone.
+- Stopping a server rift had only just started no longer leaves it running.
+  A client that was still starting was missed, and one that was found was
+  killed before its container had attached, so switching servers (or
+  `:RiftDisconnect` right after opening a file) could leave the old one and
+  its container behind. rift now lets a server that is still starting finish
+  and then shuts it down the normal way.
+
 ## [0.1.2] - 2026-10-02
 
 ### Fixed
@@ -59,6 +77,7 @@ committed file in your project changes.
 - Docker on this machine: Docker Engine, Docker Desktop or colima. A remote
   Docker engine is refused, and Podman is not supported.
 
+[0.1.3]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.3
 [0.1.2]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.2
 [0.1.1]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.1
 [0.1.0]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.0

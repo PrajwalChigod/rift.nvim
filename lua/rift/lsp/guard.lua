@@ -72,6 +72,15 @@ local enable_wrapper
 --- Set while rift calls `vim.lsp.enable` itself.
 local enabling = false
 
+--- Told which servers the user's config enabled after rift had connected: see
+--- `M.on_enable`. `enable_pending` is the burst collected so far, in call
+--- order, and `flush_scheduled` whether its report is already queued.
+---@type (fun(names: string[]))?
+local enable_callback
+---@type string[]
+local enable_pending = {}
+local flush_scheduled = false
+
 --- The `root_dir` a held server carries. It never calls `on_dir`, which is
 --- how `:h vim.lsp.enable` says to decide activation dynamically: Neovim's
 --- enable callback waits for it, starts nothing and logs nothing.
@@ -223,6 +232,50 @@ local function wrapper(self, name, cfg)
   end
 end
 
+--- Report the burst of enables collected so far, once it is over, so the
+--- several a config makes together cost one report.
+---
+--- Two turns of the event loop, not one. The `FileType` that made the user's
+--- config enable a server is the same one Neovim's own enable callback
+--- handles for every server that is already enabled -- including the one
+--- rift runs -- and that callback queues each start with `vim.schedule`,
+--- from a config it copied before anything here could change it. One turn
+--- would report before those starts have run, and a reaction that stops
+--- rift's server would find no client to stop, then watch Neovim start it.
+local function schedule_report()
+  if flush_scheduled or #enable_pending == 0 then
+    return
+  end
+  flush_scheduled = true
+  vim.schedule(function()
+    vim.schedule(function()
+      flush_scheduled = false
+      local seen, names = {}, {}
+      for _, name in ipairs(enable_pending) do
+        if not seen[name] then
+          seen[name] = true
+          names[#names + 1] = name
+        end
+      end
+      enable_pending = {}
+
+      local callback = enable_callback
+      if callback and #names > 0 then
+        local ok, err = pcall(callback, names)
+        if not ok then
+          log.debug(
+            string.format(
+              'rift: reacting to an enable of %s failed: %s',
+              table.concat(names, ', '),
+              tostring(err)
+            )
+          )
+        end
+      end
+    end)
+  end)
+end
+
 ---@return boolean installed
 local function install()
   if original then
@@ -244,8 +297,16 @@ local function install()
     enable_wrapper = function(name, on)
       if not enabling then
         for _, n in ipairs(type(name) == 'table' and name or { name }) do
+          local was = user_enabled[n]
           user_enabled[n] = on ~= false
+          -- Only a flip: a FileType callback calls enable on every buffer.
+          -- Not for a server rift still holds: the startup connect has not
+          -- decided yet and will see it.
+          if on ~= false and not was and enable_callback and not holds[n] then
+            enable_pending[#enable_pending + 1] = n
+          end
         end
+        schedule_report()
       end
       return enable(name, on)
     end
@@ -430,6 +491,30 @@ function M.enable(name, on)
   end
 end
 
+--- Whether the user's config has `name` enabled, as far as rift saw. Unlike
+--- `vim.lsp.is_enabled` it does not count rift's own enable of a server it
+--- attached. `nil` when rift has not seen the server at all.
+---@param name string
+---@return boolean?
+function M.user_enabled(name)
+  return user_enabled[name]
+end
+
+--- Be told when the user's config enables a server -- through any
+--- `vim.lsp.enable` that is not rift's -- that it had not enabled before.
+--- Called with the names, once per burst, after the call that enabled them
+--- has returned. Never for a server still held, a disable, or an enable
+--- of one the user already had enabled.
+---
+--- This is what lets a config that enables its servers on their first
+--- `FileType`, long after the startup connect, still be heard. `nil`
+--- removes it. Only one: `session` owns it.
+---@param fn (fun(names: string[]))?
+function M.on_enable(fn)
+  enable_callback = fn
+  enable_pending = {}
+end
+
 --- Give `names` back to the user's config: enable again each one it had
 --- enabled, which starts its server on the buffers already open. Call only
 --- once rift has stopped managing them for good, and after `clear`, so the
@@ -441,7 +526,10 @@ function M.hand_back(names)
   for _, name in ipairs(names) do
     if user_enabled[name] and not overlays[name] then
       user_enabled[name] = nil
+      -- Giving it back is not the user enabling it again.
+      enabling = true
       local ok, err = pcall(vim.lsp.enable, name)
+      enabling = false
       if ok then
         enabled[#enabled + 1] = name
       else
@@ -462,6 +550,7 @@ function M.reset()
   end
   late = {}
   user_enabled = {}
+  enable_callback, enable_pending = nil, {}
 end
 
 --- Whether rift is guarding `name`.
