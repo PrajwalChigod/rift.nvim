@@ -1,4 +1,5 @@
 local adapters = require('rift.adapters.lsp')
+local exits = require('rift.lsp.exits')
 local guard = require('rift.lsp.guard')
 local lsp = require('rift.lsp')
 local provision = require('rift.provision')
@@ -786,6 +787,7 @@ describe('rift.lsp', function()
       vim.lsp[k] = v
     end
     vim.system = original_system
+    exits.reset()
     vim.notify = original_notify
     run.cache_dir = original_cache_dir
     vim.fn.delete(cache, 'rf')
@@ -1178,6 +1180,21 @@ describe('rift.lsp', function()
     assert.same({}, notifications)
   end)
 
+  it('does not report the exit of the stale client it replaced', function()
+    place_binary()
+    stub_system()
+    stub_lsp({ fake_client(7, { 'docker', 'run', 'stale' }) })
+
+    lsp.attach(cfg(), APP, ROOT, 'ty')
+    vim.notify(
+      'Client ty quit with exit code 143 and signal 0. Check log for errors: /tmp/lsp.log',
+      vim.log.levels.WARN
+    )
+
+    assert.same({ 7 }, calls.stop)
+    assert.same({}, notifications)
+  end)
+
   it('does not stop a client that is already stopping', function()
     -- A second stop sends a second `shutdown`, which the server answers with
     -- "Shutdown already requested" on the user's screen.
@@ -1487,6 +1504,76 @@ describe('rift.lsp', function()
 
         assert.is_true((vim.uv.hrtime() - started) / 1e6 < 2500)
       end)
+    end)
+
+    it('does not let Neovim report the exit of a client it stopped as a failure', function()
+      -- A server asked to stop can still end with a non-zero status (tsc
+      -- answers a clean `exit` with 1), and Neovim warns about any of them.
+      place_binary()
+      stub_system()
+      stub_lsp()
+      lsp.attach(cfg(), APP, ROOT, 'ty')
+
+      stub_lsp({ fake_client(7, {}) })
+      lsp.detach('ty')
+      vim.notify(
+        'Client ty quit with exit code 143 and signal 0. Check log for errors: /tmp/lsp.log',
+        vim.log.levels.WARN
+      )
+
+      assert.same({}, notifications)
+    end)
+
+    it('still reports an exit it did not ask for', function()
+      place_binary()
+      stub_system()
+      stub_lsp()
+      lsp.attach(cfg(), APP, ROOT, 'ty')
+
+      stub_lsp({ fake_client(7, {}) })
+      lsp.detach('ty')
+      vim.notify(
+        'Client ty quit with exit code 143 and signal 0. Check log for errors: /tmp/lsp.log',
+        vim.log.levels.WARN
+      ) -- the client it stopped
+      vim.notify(
+        'Client ty quit with exit code 143 and signal 0. Check log for errors: /tmp/lsp.log',
+        vim.log.levels.WARN
+      ) -- a second one: a crash
+
+      assert.equals(1, #notifications)
+      assert.is_truthy(notifications[1].msg:find('quit with exit code 143', 1, true))
+    end)
+
+    it('expects one exit per client it stops', function()
+      place_binary()
+      stub_system()
+      stub_lsp()
+      lsp.attach(cfg(), APP, ROOT, 'ty')
+
+      stub_lsp({ fake_client(7, {}), fake_client(8, {}) })
+      lsp.detach('ty')
+      for _ = 1, 3 do
+        vim.notify(
+          'Client ty quit with exit code 143 and signal 0. Check log for errors: /tmp/lsp.log',
+          vim.log.levels.WARN
+        )
+      end
+
+      assert.equals(1, #notifications)
+    end)
+
+    it('expects nothing for a server with no client to stop', function()
+      stub_system()
+      stub_lsp()
+
+      lsp.detach('ty')
+      vim.notify(
+        'Client ty quit with exit code 143 and signal 0. Check log for errors: /tmp/lsp.log',
+        vim.log.levels.WARN
+      )
+
+      assert.equals(1, #notifications)
     end)
 
     it('warns and force-removes a container that survived the client', function()

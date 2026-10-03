@@ -4,6 +4,22 @@ All notable changes to rift.nvim are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/).
 
+## [0.1.4] - 2026-10-03
+
+### Fixed
+
+- Stopping a server on purpose no longer prints "Client X quit with exit
+  code N". `:RiftDisconnect`, `:RiftUpdate`, `:RiftCleanup` and switching
+  servers ended with a warning that looked like a crash, because some servers
+  answer a clean shutdown with a non-zero status (`tsc` exits 1) and Neovim
+  reports any of those. rift now hides the warning for a stop it asked for;
+  a server that really crashes is still reported.
+- `:RiftDisconnect` right after opening a file no longer logs "container
+  survived ty shutdown; the server did not exit on stdin EOF". A server that
+  was still starting was terminated before its container had attached, which
+  left the container running until rift removed it. rift now lets the server
+  finish starting and shuts it down the normal way.
+
 ## [0.1.3] - 2026-10-02
 
 ### Fixed
@@ -77,6 +93,7 @@ committed file in your project changes.
 - Docker on this machine: Docker Engine, Docker Desktop or colima. A remote
   Docker engine is refused, and Podman is not supported.
 
+[0.1.4]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.4
 [0.1.3]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.3
 [0.1.2]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.2
 [0.1.1]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.1

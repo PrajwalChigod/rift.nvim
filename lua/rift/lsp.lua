@@ -10,6 +10,7 @@ local async = require('rift.async')
 local config = require('rift.config')
 local container = require('rift.container')
 local docker = require('rift.docker')
+local exits = require('rift.lsp.exits')
 local guard = require('rift.lsp.guard')
 local languages = require('rift.languages')
 local log = require('rift.log')
@@ -127,6 +128,8 @@ local function refresh_open_buffers(cfg, server_name, conf)
           )
         )
       end
+      -- Replacing it is rift's doing: its exit is not a failure to report.
+      exits.expect(server_name)
       client:stop()
     end
   end
@@ -543,6 +546,10 @@ function M.detach(server_name)
   -- the default query. It would outlive this detach, container and all.
   local filter = { name = server_name, _uninitialized = true }
   for _, client in ipairs(vim.lsp.get_clients(filter)) do
+    -- One exit expected per client stopped, so Neovim does not report the
+    -- status a deliberate stop ends with as a crash.
+    exits.expect(server_name)
+
     -- Neovim stops a client that is still in `initialize` by terminating it,
     -- which can kill the `docker run` client before it has attached to its
     -- container. That container is then left running with nobody to close
