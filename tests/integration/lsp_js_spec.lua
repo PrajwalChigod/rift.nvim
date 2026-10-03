@@ -567,14 +567,31 @@ describe('rift integration (javascript, tsc + biome)', function()
     log.warn = function(msg)
       warnings[#warnings + 1] = msg
     end
+    -- Neovim's own report of a client whose process exited non-zero. tsc
+    -- answers a clean `exit` with status 1 ("error handling method 'exit':
+    -- EOF"), so a stop rift asked for used to read like a crash.
+    local original_notify = vim.notify
+    local notified = {}
+    vim.notify = function(msg, ...)
+      notified[#notified + 1] = msg
+      return original_notify(msg, ...)
+    end
 
     local ok, err = pcall(vim.cmd, 'RiftDisconnect')
     -- The command runs in the background; its warnings arrive once it is done.
     wait_for('the disconnect to finish', function()
       return not require('rift.session').busy()
     end)
+    -- Neovim reports an exit a couple of event-loop turns after it.
+    breathe(1500)
     log.warn = original
+    vim.notify = original_notify
     assert.is_true(ok, tostring(err))
+
+    local crashed = vim.tbl_filter(function(m)
+      return tostring(m):match('quit with exit code') ~= nil
+    end, notified)
+    assert.same({}, crashed, 'a stop rift asked for was reported as a failure')
 
     -- Closing stdin is what kills a tooling container. rift force-removes
     -- anything still standing after its timeout and says so when it has to,
