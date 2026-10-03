@@ -170,9 +170,16 @@ describe('rift integration (late enable)', function()
     local buf = vim.api.nvim_get_current_buf()
     assert.equals('python', vim.bo[buf].filetype)
 
-    wait_for('pyright to attach, in the container', function()
+    -- Started, not just attached: Neovim attaches a client to the buffer the
+    -- moment it spawns the process, before `initialize` has returned and long
+    -- before Docker has created the container. Counting containers on that
+    -- signal is a race that a slow runner loses.
+    wait_for('pyright to start, in the container', function()
       local c = clients('pyright')[1]
-      return c ~= nil and vim.lsp.buf_is_attached(buf, c.id) and c.config.cmd[1] == 'docker'
+      return c ~= nil
+        and c.initialized
+        and vim.lsp.buf_is_attached(buf, c.id)
+        and c.config.cmd[1] == 'docker'
     end)
     wait_for('the switch to finish', function()
       return not session.busy()
@@ -187,22 +194,37 @@ describe('rift integration (late enable)', function()
       end
       return true
     end)
+
+    --- This session's tooling containers whose name has `needle` in it.
+    ---@param needle string
+    ---@return string[]
+    local function containers_of(needle)
+      return vim.tbl_filter(function(n)
+        return n:find('-' .. needle .. '-', 1, true) ~= nil
+      end, tooling_containers())
+    end
+    wait_for('the pyright container to be up', function()
+      return #containers_of('pyright') == 1
+    end)
+    wait_for('the ty container to be gone', function()
+      return #containers_of('ty') == 0
+    end)
+
+    -- And it stays that way: the switch is over, nothing is starting.
     breathe(1000)
+    local names = tooling_containers()
+    assert.equals(
+      1,
+      #containers_of('pyright'),
+      'expected one pyright container: ' .. vim.inspect(names)
+    )
+    assert.same({}, containers_of('ty'), 'ty left a container behind: ' .. vim.inspect(names))
     assert.same(
       {},
       vim.tbl_filter(function(c)
         return not c:is_stopped()
       end, clients('ty'))
     )
-
-    local names = tooling_containers()
-    local with = function(needle)
-      return vim.tbl_filter(function(n)
-        return n:find('-' .. needle .. '-', 1, true) ~= nil
-      end, names)
-    end
-    assert.equals(1, #with('pyright'), 'expected one pyright container: ' .. vim.inspect(names))
-    assert.same({}, with('ty'), 'ty left a container behind: ' .. vim.inspect(names))
 
     -- The user's own choice, not rift's, is what is enabled.
     assert.is_true(vim.lsp.is_enabled('pyright'))

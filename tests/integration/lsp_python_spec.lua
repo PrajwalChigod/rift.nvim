@@ -381,6 +381,52 @@ describe('rift integration (python, ty)', function()
     end)
   end)
 
+  it('takes down a server it stops while that server is still starting', function()
+    -- A client that has not finished `initialize` is hidden from Neovim's
+    -- default client query. Stopping only the clients it listed left this one
+    -- running, with its container, after `:RiftDisconnect`.
+    ensure_attached()
+    vim.cmd('RiftDisconnect')
+    wait_for('the disconnect to finish', function()
+      return not require('rift.session').busy() and ty_client() == nil
+    end)
+
+    local log = require('rift.log')
+    local original = log.warn
+    local warnings = {}
+    log.warn = function(msg)
+      warnings[#warnings + 1] = msg
+    end
+
+    vim.cmd('RiftConnect')
+    -- Polled tightly: initialize takes a fraction of a second.
+    local starting
+    vim.wait(30000, function()
+      for _, c in ipairs(vim.lsp.get_clients({ name = 'ty', _uninitialized = true })) do
+        if not c.initialized then
+          starting = c
+          return true
+        end
+      end
+      return false
+    end, 1)
+    assert.is_not_nil(starting, 'never caught ty while it was starting')
+
+    vim.cmd('RiftDisconnect')
+    wait_for('the disconnect to finish', function()
+      return not require('rift.session').busy()
+    end)
+    breathe(1500)
+    log.warn = original
+
+    assert.same({}, tooling_containers(), 'a tooling container outlived the disconnect')
+    assert.same({}, vim.lsp.get_clients({ name = 'ty', _uninitialized = true }))
+    local survived = vim.tbl_filter(function(m)
+      return m:match('survived') ~= nil or m:match('outlived') ~= nil
+    end, warnings)
+    assert.same({}, survived)
+  end)
+
   it('brings a client stopped by hand back on :RiftConnect', function()
     -- Runs on what the test above left: the client is gone and the binding
     -- still stands, which is where a user lands after stopping a server.

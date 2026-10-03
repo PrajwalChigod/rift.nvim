@@ -543,6 +543,16 @@ function M.detach(server_name)
   -- the default query. It would outlive this detach, container and all.
   local filter = { name = server_name, _uninitialized = true }
   for _, client in ipairs(vim.lsp.get_clients(filter)) do
+    -- Neovim stops a client that is still in `initialize` by terminating it,
+    -- which can kill the `docker run` client before it has attached to its
+    -- container. That container is then left running with nobody to close
+    -- its stdin, and never sees the EOF that ends it. `initialize` takes a
+    -- fraction of a second: wait for it, then shut down the usual way.
+    if not client.initialized and not client:is_stopped() then
+      async.wait(M.starting_timeout(), function()
+        return client.initialized or client:is_stopped()
+      end, 20)
+    end
     client:stop()
   end
 
@@ -571,6 +581,14 @@ function M.detach(server_name)
     )
     docker.run(state.cfg, { 'rm', '-f', state.container })
   end
+end
+
+--- How long `detach` waits for a client that is still starting to finish
+--- `initialize` before stopping it anyway. A function so tests can shorten
+--- it.
+---@return integer milliseconds
+function M.starting_timeout()
+  return 3000
 end
 
 --- Whether rift's client for `server_name` is up.

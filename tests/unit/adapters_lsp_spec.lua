@@ -1394,20 +1394,99 @@ describe('rift.lsp', function()
       assert.equals(0, #rift_notifications())
     end)
 
-    it('stops a client that is still initializing, which Neovim hides by default', function()
-      -- A server Neovim started a moment ago, on the FileType of the file just
-      -- opened, is not initialized yet. Left running, it outlives the detach
-      -- with its container, and a `:RiftDisconnect` or a switch to another
-      -- server reports it stopped.
-      place_binary()
-      stub_system()
-      stub_lsp()
-      lsp.attach(cfg(), APP, ROOT, 'ty')
+    describe('a client that is still initializing', function()
+      -- Neovim hides it from the default client query, and stopping it before
+      -- `initialize` returns terminates it outright: the `docker run` client
+      -- can die before it has attached, and the container is left running
+      -- with nobody to close its stdin.
+      local original_timeout
 
-      stub_lsp({ fake_client(7, {}, { initialized = false }) })
-      lsp.detach('ty')
+      before_each(function()
+        original_timeout = lsp.starting_timeout
+        lsp.starting_timeout = function()
+          return 60
+        end
+      end)
 
-      assert.same({ 7 }, calls.stop)
+      after_each(function()
+        lsp.starting_timeout = original_timeout
+      end)
+
+      --- A client that stays uninitialized until `initialized_after` ms, and
+      --- records whether it had finished when it was stopped.
+      local function starting_client(id, initialized_after)
+        local client = fake_client(id, {}, { initialized = false })
+        if initialized_after then
+          vim.defer_fn(function()
+            client.initialized = true
+          end, initialized_after)
+        end
+        client.stop = function(self)
+          calls.stop[#calls.stop + 1] = self.id
+          calls.initialized_at_stop = self.initialized
+        end
+        return client
+      end
+
+      it('is stopped, though Neovim hides it by default', function()
+        place_binary()
+        stub_system()
+        stub_lsp()
+        lsp.attach(cfg(), APP, ROOT, 'ty')
+
+        stub_lsp({ starting_client(7) })
+        lsp.detach('ty')
+
+        assert.same({ 7 }, calls.stop)
+      end)
+
+      it('is given the time to finish, and then shut down properly', function()
+        place_binary()
+        stub_system()
+        stub_lsp()
+        lsp.attach(cfg(), APP, ROOT, 'ty')
+        lsp.starting_timeout = function()
+          return 2000
+        end
+
+        stub_lsp({ starting_client(7, 80) })
+        local started = vim.uv.hrtime()
+        lsp.detach('ty')
+
+        assert.same({ 7 }, calls.stop)
+        assert.is_true(calls.initialized_at_stop, 'it was stopped before it initialized')
+        assert.is_true((vim.uv.hrtime() - started) / 1e6 < 1500, 'it waited out the whole timeout')
+      end)
+
+      it('is stopped anyway once it has taken too long', function()
+        place_binary()
+        stub_system()
+        stub_lsp()
+        lsp.attach(cfg(), APP, ROOT, 'ty')
+
+        stub_lsp({ starting_client(7) })
+        lsp.detach('ty')
+
+        assert.same({ 7 }, calls.stop)
+        assert.is_false(calls.initialized_at_stop)
+      end)
+
+      it('is not waited for when it is already stopped', function()
+        place_binary()
+        stub_system()
+        stub_lsp()
+        lsp.attach(cfg(), APP, ROOT, 'ty')
+        lsp.starting_timeout = function()
+          return 5000
+        end
+
+        local client = fake_client(7, {}, { initialized = false, stopped = true })
+        stub_lsp({ client })
+        local started = vim.uv.hrtime()
+        lsp.detach('ty')
+
+        assert.is_true((vim.uv.hrtime() - started) / 1e6 < 2500)
+      end)
     end)
 
     it('warns and force-removes a container that survived the client', function()

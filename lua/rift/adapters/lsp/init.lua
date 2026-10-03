@@ -166,11 +166,11 @@ end
 --- config resolves for all of them and says nothing about what the user
 --- runs. Being enabled is a decision; having a config is not.
 ---
---- Memoised for the life of the session, because rift enables whatever it
---- attaches: a second look would read rift's own choice back as the user's.
---- `forget()` clears it. A look after rift has connected asks the guard
---- first, which saw the calls that were not rift's, and only falls back to
---- `vim.lsp.is_enabled` for a server it has not seen.
+--- Memoised, so the answer holds for the whole session unless something
+--- asks again: `forget()` clears it. Once rift has enabled a server itself,
+--- `vim.lsp.is_enabled` says yes for it whatever the user did, so the guard
+--- is asked first. It saw every `vim.lsp.enable` that was not rift's, and
+--- `vim.lsp.is_enabled` is only the fallback for a server it has not seen.
 ---@param lang string
 ---@return string[]
 function M.detect(lang)
@@ -194,7 +194,8 @@ end
 --- Drop the memoised detection so the next look is fresh. `:RiftInit` and
 --- `:RiftDisconnect` call it: both are the user saying "work this out
 --- again", and a config that enables its servers lazily may have run since
---- the last look.
+--- the last look. So does `session.redetect`, which runs when the user's
+--- config enables one of rift's servers after the connect.
 function M.forget()
   detected = {}
 end

@@ -16,9 +16,11 @@ uses [Semantic Versioning](https://semver.org/).
   that language to it, runs it in the container and says so. A language that
   `.rift.json` names servers for is left alone.
 - Stopping a server rift had only just started no longer leaves it running.
-  A client that was still starting was missed, so switching servers (or
+  A client that was still starting was missed, and one that was found was
+  killed before its container had attached, so switching servers (or
   `:RiftDisconnect` right after opening a file) could leave the old one and
-  its container behind.
+  its container behind. rift now lets a server that is still starting finish
+  and then shuts it down the normal way.
 
 ## [0.1.2] - 2026-10-02
 
