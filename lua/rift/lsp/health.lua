@@ -419,6 +419,16 @@ function M.check()
             table.concat(entry.filetypes or {}, '/')
           )
         )
+      elseif not client and entry.exit.stopped then
+        -- `:lsp stop` or the like. Not a failure, whatever the exit code:
+        -- `tsc` exits 1 even after a clean shutdown.
+        health.info(
+          string.format(
+            '%s: stopped on request; starts again on the next %s buffer, or run :RiftConnect',
+            name,
+            table.concat(entry.filetypes or {}, '/')
+          )
+        )
       elseif client and not client.initialized then
         -- `docker run` is creating the container; `docker ps` may not list
         -- it for a moment.

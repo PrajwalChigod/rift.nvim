@@ -135,6 +135,19 @@ function M.expect(name, count)
   vim.defer_fn(prune, M.window() + 500)
 end
 
+--- Whether an exit of `name` is still expected, inside the window.
+---
+--- For a caller that learns of a deliberate stop only when the client exits
+--- (the user's `:lsp stop`, which rift did not make): rift's own stops have
+--- already called `expect`, and a second expectation for the same exit
+--- would be left over to hide the next real crash.
+---@param name string
+---@return boolean
+function M.expecting(name)
+  local e = expected[name]
+  return e ~= nil and e.count > 0 and now() <= e.deadline
+end
+
 --- Forget every expected exit and put `vim.notify` back.
 function M.reset()
   expected = {}

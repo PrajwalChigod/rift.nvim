@@ -855,7 +855,11 @@ run". Later phases add `rift.dap` and `rift.neotest` beside them.
             opened" is not a failure: Neovim starts a server on the first
             buffer of its filetype, so one rift enabled for files you
             have not opened -- `tsc` for the `package.json` in a Python
-            project, say -- has no container yet.
+            project, say -- has no container yet. Nor is "stopped on
+            request": a server you stopped yourself (`:lsp stop`) stays
+            stopped, and rift does not restart it, whatever exit code it
+            quit with. The next buffer of its filetype, or |:RiftConnect|,
+            starts it again.
 
     attached from the host, beside rift's
             Another client is attached to this project's buffers, for a

@@ -226,6 +226,22 @@ end
 ---@type fun(name: string, code: integer, signal: integer)?
 M.on_server_exit = nil
 
+--- Whether the client exiting is one somebody asked to stop -- the user's
+--- `:lsp stop`, rift's own `detach`, Neovim quitting -- rather than a server
+--- that died on its own.
+---
+--- Read from Neovim's private `_is_stopping`, which `Client:stop()` sets
+--- and nothing else does (0.12, `vim/lsp/client.lua`). The exit callbacks
+--- run while the client is still registered, so it can be looked up here.
+--- If the field ever goes away this answers false, and every non-zero exit
+--- is treated as a crash again, which is what rift did before.
+---@param client_id integer
+---@return boolean
+local function stop_requested(client_id)
+  local client = vim.lsp.get_client_by_id(client_id)
+  return client ~= nil and client._is_stopping == true
+end
+
 --- Report a server exit and hand it to `M.on_server_exit`, which decides
 --- whether the container was restarted underneath us and a relaunch is
 --- warranted.
@@ -237,29 +253,54 @@ M.on_server_exit = nil
 --- container without anything being wrong. Only for the container this
 --- client ran: a reconnect replaces the entry, and the old client's exit
 --- arriving afterwards is not about the new one.
+---
+--- A client that was asked to stop is never a crash, **whatever its exit
+--- code**. `tsc` 7.0.2 exits 1 after a correct `shutdown` and `exit` (the
+--- protocol says 0), so reading the code alone had rift start `tsc` again
+--- seconds after `:lsp stop tsc`, under Neovim's "quit with exit code 1"
+--- warning. Such an exit is recorded as `stopped`, is not handed to
+--- `on_server_exit`, and Neovim's warning for it is hidden the way it is
+--- for rift's own stops (`lsp/exits.lua`) -- unless one is already expected,
+--- which is rift's own stop, already counted.
 ---@param server_name string
 ---@param container_name string the tooling container this client runs
 ---@return fun(code: integer, signal: integer, client_id: integer)
 local function on_exit(server_name, container_name)
   return function(code, signal, client_id)
+    -- Now, not in the scheduled callback: the client is unregistered soon
+    -- after the exit callbacks return.
+    local stopped = stop_requested(client_id)
+
     -- `on_exit` can run in a fast event context, where notify is not safe.
+    -- Neovim's own warning comes two scheduler turns after this one, so
+    -- expecting it from here is still in time.
     vim.schedule(function()
       local entry = M.attached[server_name]
       if entry and entry.container == container_name then
-        entry.exit = { code = code, signal = signal }
+        entry.exit = { code = code, signal = signal, stopped = stopped or nil }
       end
       -- File only: a clean stop is routine, and a failure is reported by
       -- `on_server_exit` once it has decided what to do about it.
       log.debug(
         string.format(
-          'rift: %s (client %d) exited with code %d, signal %d',
+          'rift: %s (client %d) exited with code %d, signal %d%s',
           server_name,
           client_id,
           code,
-          signal
+          signal,
+          stopped and ' after it was asked to stop' or ''
         )
       )
-      if code ~= 0 and type(M.on_server_exit) == 'function' then
+      if code == 0 then
+        return
+      end
+      if stopped then
+        if not exits.expecting(server_name) then
+          exits.expect(server_name)
+        end
+        return
+      end
+      if type(M.on_server_exit) == 'function' then
         M.on_server_exit(server_name, code, signal)
       end
     end)

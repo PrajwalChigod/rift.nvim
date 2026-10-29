@@ -1089,6 +1089,80 @@ describe('rift.lsp', function()
     assert.same({ { name = 'ty', code = 1, signal = 15 } }, reported)
   end)
 
+  describe('a server that exits because it was asked to stop', function()
+    local original_hook, original_by_id, saved_notify, reported, notified
+
+    before_each(function()
+      place_binary()
+      stub_system()
+      stub_lsp()
+      reported, notified = {}, {}
+      original_hook = lsp.on_server_exit
+      lsp.on_server_exit = function(name, code)
+        reported[#reported + 1] = { name = name, code = code }
+      end
+      -- What Neovim's `Client:stop()` leaves on the client: rift asked for
+      -- nothing, the user ran `:lsp stop`.
+      original_by_id = vim.lsp.get_client_by_id
+      vim.lsp.get_client_by_id = function(id)
+        return id == 7 and { id = 7, name = 'ty', _is_stopping = true } or nil
+      end
+      saved_notify = vim.notify
+      vim.notify = function(msg)
+        notified[#notified + 1] = msg
+      end
+    end)
+
+    after_each(function()
+      lsp.on_server_exit = original_hook
+      vim.lsp.get_client_by_id = original_by_id
+      vim.notify = saved_notify
+    end)
+
+    it('is not restarted, whatever its exit code', function()
+      -- `tsc` 7.0.2 exits 1 after a correct `shutdown` and `exit`, so a
+      -- `:lsp stop tsc` read as a crash had rift start it again in seconds.
+      assert.is_true(lsp.attach(cfg(), APP, ROOT, 'ty'))
+      calls.config[1].conf.on_exit(1, 0, 7)
+      vim.wait(100, function()
+        return lsp.attached.ty.exit ~= nil
+      end)
+      vim.wait(50)
+
+      assert.same({}, reported)
+      assert.same({ code = 1, signal = 0, stopped = true }, lsp.attached.ty.exit)
+    end)
+
+    it("is not reported as a crash by Neovim's exit notice", function()
+      assert.is_true(lsp.attach(cfg(), APP, ROOT, 'ty'))
+      calls.config[1].conf.on_exit(1, 0, 7)
+      vim.wait(100, function()
+        return lsp.attached.ty.exit ~= nil
+      end)
+
+      local notice = 'Client ty quit with exit code 1 and signal 0. Check log for errors: x'
+      vim.notify(notice)
+      -- Only that one: a real crash afterwards is still said out loud.
+      vim.notify(notice)
+
+      assert.same({ notice }, notified)
+    end)
+
+    it('still reconnects after a crash, when nobody asked it to stop', function()
+      vim.lsp.get_client_by_id = function(id)
+        return id == 7 and { id = 7, name = 'ty', _is_stopping = false } or nil
+      end
+      assert.is_true(lsp.attach(cfg(), APP, ROOT, 'ty'))
+      calls.config[1].conf.on_exit(1, 0, 7)
+      vim.wait(100, function()
+        return #reported == 1
+      end)
+
+      assert.same({ { name = 'ty', code = 1 } }, reported)
+      assert.same({ code = 1, signal = 0 }, lsp.attached.ty.exit)
+    end)
+  end)
+
   it('remembers how its server exited, for `:checkhealth` to tell died from not started', function()
     place_binary()
     stub_system()

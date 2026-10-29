@@ -919,6 +919,30 @@ describe('rift.lsp.health', function()
       assert.equals('info', waiting[1].level)
     end)
 
+    it('says a server stopped on request is stopped, not that it died', function()
+      -- `:lsp stop`, whatever the exit code: `tsc` exits 1 even then.
+      install_artifact()
+      lsp.attached = {
+        ty = {
+          container = 'rift-proj-ty-1',
+          cfg = {},
+          root = root,
+          filetypes = { 'python' },
+          exit = { code = 1, signal = 0, stopped = true },
+        },
+      }
+      lsp.client = function()
+        return nil
+      end
+
+      lsp_health.check()
+
+      assert.same({}, lines('error'))
+      local stopped = matching('^ty: stopped on request')
+      assert.equals(1, #stopped)
+      assert.equals('info', stopped[1].level)
+    end)
+
     it('is red when the client is up but its tooling container is gone', function()
       install_artifact()
       lsp.attached = {

@@ -543,7 +543,7 @@ describe('rift integration (c, clangd)', function()
     -- image and fixture writes 31 shards in about a second. Whether a shard
     -- reaches disk is clangd's storage decision on that host, not rift's
     -- contract, and waiting on it cost two ten-minute CI failures that said
-    -- nothing about rift. See dev-docs/lsp-followups/README.md, "Known issues".
+    -- nothing about rift. See dev-docs/README.md, "Known issues".
   end)
 
   it('takes the tooling container down on :RiftDisconnect', function()

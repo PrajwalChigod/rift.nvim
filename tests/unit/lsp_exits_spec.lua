@@ -32,6 +32,18 @@ describe('rift.lsp.exits', function()
     vim.notify = original_notify
   end)
 
+  it('says whether an exit is still expected for a name', function()
+    -- So a caller that learns of a deliberate stop late does not count it
+    -- twice: a spare expectation would hide the next real crash.
+    assert.is_false(exits.expecting('tsc'))
+    exits.expect('tsc')
+    assert.is_true(exits.expecting('tsc'))
+    assert.is_false(exits.expecting('ty'))
+
+    vim.notify(quit('tsc', 1), vim.log.levels.WARN)
+    assert.is_false(exits.expecting('tsc'))
+  end)
+
   it('passes every message through when nothing was stopped', function()
     vim.notify(quit('tsc', 1), vim.log.levels.WARN)
     vim.notify('something else', vim.log.levels.INFO)
