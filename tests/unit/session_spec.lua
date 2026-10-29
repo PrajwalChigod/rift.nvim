@@ -628,6 +628,50 @@ describe('rift.session', function()
       end)
     end)
 
+    describe("what a language's own rule says about its choice", function()
+      local languages = require('rift.languages')
+      local original_default
+
+      before_each(function()
+        original_default = languages.default_servers
+        languages.default_servers = function(_, _, _, lang)
+          return {}, {
+            level = 'warn',
+            message = 'no checker for ' .. lang .. ': nothing to run it with',
+            advice = { 'install it', 'or mount it' },
+          }
+        end
+      end)
+
+      after_each(function()
+        languages.default_servers = original_default
+      end)
+
+      it('is said at connect, with the way out, once per session', function()
+        write_config(bound_config())
+        vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
+
+        assert.is_true(session.connect(root))
+        assert.is_true(session.connect(root))
+
+        local said = notified('rift: no checker for python: nothing to run it with')
+        assert.equals(1, #said)
+        assert.equals(vim.log.levels.WARN, said[1].level)
+        assert.is_truthy(said[1].msg:find('install it, or mount it', 1, true), said[1].msg)
+      end)
+
+      it('is said again after a disconnect', function()
+        write_config(bound_config())
+        vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
+
+        assert.is_true(session.connect(root))
+        session.disconnect(root)
+        assert.is_true(session.connect(root))
+
+        assert.equals(2, #notified('no checker for python'))
+      end)
+    end)
+
     it('restarts the servers when the container id changed', function()
       write_config(bound_config())
       vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
@@ -1483,6 +1527,23 @@ describe('rift.session', function()
 
       assert.same({ { name = 'ty', version = 'v0.0.70' } }, asked)
       assert.equals(1, #notified('rift: ty is pinned to v0.0.70 in .rift.json'))
+    end)
+
+    it('says a server rift pins is pinned by rift, not by .rift.json or the project', function()
+      local ty = require('rift.adapters.lsp.ty')
+      ty.provision.pin = { version = 'v0.0.70' }
+      write_config(bound_config({
+        adapters = { lsp = { servers = { python = { 'ty' } } } },
+        languages = { enabled = { 'python' } },
+      }))
+      answers.ty = { changed = false, pinned = true, tag = 'v0.0.70' }
+
+      local ok, err = pcall(session.update, 'ty', root)
+      ty.provision.pin = nil
+      assert.is_true(ok, err)
+
+      assert.same({ { name = 'ty', version = 'v0.0.70' } }, asked)
+      assert.equals(1, #notified('rift: ty is pinned to v0.0.70 by rift'))
     end)
 
     it('reports a server that failed and still updates the rest', function()

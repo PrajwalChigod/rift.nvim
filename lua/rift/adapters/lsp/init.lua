@@ -13,18 +13,29 @@ local M = {}
 
 --- Servers attached for a language when `.rift.json` does not say.
 --- A list because a language may attach several (a checker plus a linter).
---- `javascript` is deliberately absent: its default is a decision only the
---- project's own TypeScript version can make, so `languages/javascript.lua`
---- makes it. `vtsls` is the entry here only as the answer of last resort,
---- for when that rule cannot run at all (no `node` in the image) -- it is
---- the one that works without TypeScript 7.
+--- JavaScript's default is a decision only the project's own TypeScript
+--- version can make, so `languages/javascript.lua` makes it. The entry here
+--- is only for a lookup with no container to ask, and `tsc` is the one that
+--- needs nothing: no runtime, and no TypeScript from the project.
 local DEFAULTS = {
   python = { 'ty' },
   go = { 'gopls' },
-  javascript = { 'vtsls' },
+  javascript = { 'tsc' },
   rust = { 'rust_analyzer' },
   c = { 'clangd' },
   cpp = { 'clangd' },
+}
+
+--- Servers rift used to have an adapter for, and what took their place.
+--- `config.validate` turns a `.rift.json` that still names one into a
+--- message saying so, instead of "unknown server".
+M.REPLACED = {
+  vtsls = {
+    by = 'ts_ls',
+    since = '0.1.6',
+    -- Why the settings cannot just be carried over under the new name.
+    note = "its settings are not vtsls's, so move them by hand",
+  },
 }
 
 --- Where `.rift.json` keeps the per-language server list, for `vim.tbl_get`.
@@ -273,6 +284,13 @@ end
 ---@field source 'config'|'enabled'|'rule'|'default' where the list came from
 ---@field primary string? the primary that answers for the language
 ---@field passed_over string[] primaries dropped by the one-primary rule
+---@field note rift.lsp.Note? what the language's own rule has to say about
+---  its choice, when it has something to say; only for `source = 'rule'`
+
+---@class rift.lsp.Note
+---@field level 'info'|'warn'
+---@field message string without the `rift: ` prefix
+---@field advice string[]? what to do about it
 
 --- Which servers to attach for `lang`, and why. Sources, in precedence
 --- order:
@@ -291,7 +309,9 @@ end
 --- health checks and tests call this without one and get the static default.
 --- JavaScript is the only language with such a rule: `tsc` *is* the
 --- TypeScript compiler, so a project pinned below 7 cannot use it at all and
---- the choice belongs to the project, not to rift.
+--- the choice belongs to the project, not to rift. The rule may decide on
+--- nothing, and says why in `note`, which the connect and `:checkhealth
+--- rift.lsp` both show.
 ---
 --- **Step 1 is exempt from the one-primary rule.** A list in `.rift.json` is
 --- a decision the developer wrote down, two checkers included; rift does not
@@ -315,16 +335,19 @@ function M.select(cfg, lang, ctx)
     }
   end
 
-  local names, source = nil, nil
+  local names, source, note = nil, nil, nil
 
   local enabled = M.detect(lang)
   if #enabled > 0 then
     names, source = enabled, 'enabled'
   elseif ctx and ctx.app and ctx.root then
     local languages = require('rift.languages')
-    local chosen = languages.default_servers(cfg, ctx.app, ctx.root, lang)
+    -- An empty list is an answer here, not a missing one: the rule decided
+    -- that nothing can serve this project, and the static default must not
+    -- overrule it.
+    local chosen, why = languages.default_servers(cfg, ctx.app, ctx.root, lang)
     if chosen then
-      names, source = chosen, 'rule'
+      names, source, note = chosen, 'rule', why
     end
   end
 
@@ -333,7 +356,13 @@ function M.select(cfg, lang, ctx)
   end
 
   local kept, passed_over, primary = one_primary(names)
-  return { servers = kept, source = source, primary = primary, passed_over = passed_over }
+  return {
+    servers = kept,
+    source = source,
+    primary = primary,
+    passed_over = passed_over,
+    note = note,
+  }
 end
 
 --- Just the server list from `M.select`. The shape most callers want.
@@ -430,10 +459,12 @@ function M.overrides(cfg, name)
 end
 
 --- Which version of `adapter`'s server to install, in precedence order:
---- what the developer pinned in `.rift.json`, then what the adapter derives
---- from the project (`tsc` *is* the TypeScript compiler, so the version the
---- project depends on is the only correct one), then nil for the latest
---- release. An explicit pin is a decision and always wins.
+--- the version rift itself pins (`provision.pin`, which `.rift.json`
+--- cannot move: the pin is a checksum as much as a version, and a version
+--- the developer names has none), then what the developer pinned in
+--- `.rift.json`, then what the adapter derives from the project (`tsc`
+--- *is* the TypeScript compiler, so the version the project depends on is
+--- the only correct one), then nil for the latest release.
 ---
 --- Here rather than in `provision`, which knows nothing about the LSP
 --- registry and must not start to; and shared, because `lsp.attach` and
@@ -443,6 +474,10 @@ end
 ---@param resolved rift.Resolved?
 ---@return string? version
 function M.version(cfg, adapter, resolved)
+  local rift_pin = (adapter.provision or {}).pin
+  if rift_pin then
+    return rift_pin.version
+  end
   local pinned = M.overrides(cfg, adapter.name).version
   if pinned then
     return pinned

@@ -434,7 +434,7 @@ adapters.lsp.servers.<language>~
                                                       *rift-one-primary*
 One checker per language~
         Servers come in two kinds. A *primary* completes and type-checks
-        -- `ty`, `pyright`, `basedpyright`, `gopls`, `tsc`, `vtsls`,
+        -- `ty`, `pyright`, `basedpyright`, `gopls`, `tsc`, `ts_ls`,
         `rust_analyzer`, `clangd`. An *auxiliary* lints and formats and
         has no opinion about types: `ruff` and `biome`.
 
@@ -444,7 +444,7 @@ One checker per language~
         -- or `pyright` and `basedpyright`, which is the common pairing
         -- rift attaches the higher-priority one and says which, in a
         message and in `:checkhealth rift.lsp`. The order is `ty`,
-        `pyright`, `basedpyright` for Python and `tsc`, `vtsls` for
+        `pyright`, `basedpyright` for Python and `tsc`, `ts_ls` for
         JavaScript.
 
         This applies only when rift is inferring. A list you wrote in
@@ -478,25 +478,42 @@ adapters.lsp.overrides.<server>.version~
         exact TypeScript your project depends on. A pin here overrides
         that, and a mismatch means your editor disagrees with your build.
 
+        For `ts_ls` it is ignored, with a warning: rift pins that server
+        itself (|rift-typescript|).
+
                                                         *rift-typescript*
 JavaScript and TypeScript~
-        rift chooses between `tsc` and `vtsls` from the TypeScript your
-        project depends on, read from inside the container.
+        rift chooses between `tsc` and `ts_ls` from the TypeScript your
+        project depends on, read from inside the container -- with the
+        image's `node`, or with rift's own when the image has none.
 
         With TypeScript 7 the language server *is* the compiler:
         `tsc --lsp --stdio` is a single static binary that needs no
         `node` in your image and no Node on the mount. So a project on 7
         or newer gets `tsc`, installed at that project's exact version.
 
-        A project on TypeScript 6 or older gets `vtsls` instead: `--lsp`
-        arrived in 7, and running 7's compiler against a 5.x project
-        would report diagnostics that project's own build disagrees with.
-        `vtsls` loads the project's own `tsserver`, so it stays correct
-        whatever that version is. It is also the answer for Vue, Svelte,
-        Astro, Angular and MDX, which need the public compiler API that
-        TypeScript 7.0 does not ship until 7.1, and for the `refactor.*`
-        code actions (extract to function, move to new file) that `tsc`
-        7.0 does not implement yet.
+        A project on TypeScript 6 or older gets `ts_ls`
+        (`typescript-language-server`) instead: `--lsp` arrived in 7, and
+        running 7's compiler against a 5.x project would report
+        diagnostics that project's own build disagrees with. `ts_ls`
+        ships no TypeScript of its own; it runs the project's `tsserver`
+        from its `node_modules`, so it is correct whatever that version
+        is.
+
+        That is also why a TypeScript project rift finds no `typescript`
+        for -- a `tsconfig.json`, and nothing installed or nothing rift
+        can see -- gets no server at all: `ts_ls` will not start without
+        one, and `tsc` would check the project against TypeScript 7. rift
+        says so when it connects, and in `:checkhealth rift.lsp`, with
+        what to do about it. A plain JavaScript project gets `tsc`.
+
+        `ts_ls` is pinned, unlike rift's other servers: rift installs one
+        exact version, from one tarball on the npm registry checked
+        against a sha512 recorded in rift's own source, and nothing else.
+        |:RiftUpdate| leaves it alone; a newer version arrives with a rift
+        release. It replaced `vtsls` in 0.1.6, which could not start from
+        its published package; a `.rift.json` that still names `vtsls` is
+        refused with a message saying so.
 
         Name a server in `adapters.lsp.servers.javascript` to override all of
         this.
@@ -866,7 +883,7 @@ messages go to `stdpath('log')/rift.log`.
 
 Some servers watch the client's process id and exit when they cannot see
 it -- and the host pid is not in the container's pid namespace. Of the
-servers rift runs, four do: `pyright`, `basedpyright`, `vtsls` and `tsc`.
+servers rift runs, four do: `pyright`, `basedpyright`, `ts_ls` and `tsc`.
 Their adapters null `processId` out; `:checkhealth rift.lsp` verifies it.
 If you configured such a server yourself, that is the first thing to
 check.

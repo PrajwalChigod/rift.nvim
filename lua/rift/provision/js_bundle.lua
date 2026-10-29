@@ -5,6 +5,12 @@
 ---   `{ kind = 'js_bundle', npm = 'pyright',
 ---      entry = 'langserver.index.js', bin = 'node' }`
 ---
+--- With `pin = { version, tarball, sha512 }` the adapter fixes exactly what
+--- runs: that tarball, checked against that sha512, and no registry lookup
+--- at all. `adapters.version` hands the pinned version down, so it installs
+--- into its own versioned directory like any pin, and `:RiftUpdate` leaves
+--- it alone. Any other version is refused rather than fetched unchecked.
+---
 --- `bin` is `node` for every js_bundle, because the entrypoint the container
 --- runs is the runtime: `provision.ensure` hands the adapter
 --- `/opt/rift/node` and the bundle's path in `ctx.entry`, which the adapter
@@ -72,12 +78,16 @@ function M.resolve(pkg, version)
     nil
 end
 
---- The checksum `provision.download` takes for a registry answer: the hex
---- sha1 every npm tarball carries. `dist.integrity` is sha512 too, but
---- base64, and one digest the registry vouches for is enough.
----@param dist { shasum: string? }
+--- The checksum `provision.download` takes for `dist`: a pin's sha512, which
+--- came from rift's own source rather than from the registry at install
+--- time; otherwise the hex sha1 the registry answers with for every npm
+--- tarball.
+---@param dist { shasum: string?, sha512: string? }
 ---@return table?
 function M.checksum(dist)
+  if dist.sha512 then
+    return { sha512 = dist.sha512 }
+  end
   return dist.shasum and { sha1 = dist.shasum } or nil
 end
 
@@ -95,9 +105,9 @@ end
 local function link(ctx, version)
   local pkg = ctx.descriptor.npm
   local path = ctx.bin_dir .. '/lib/js/' .. pkg
-  -- Not a constant `../../`: a scoped package (`@vtsls/language-server`)
-  -- sits one directory deeper than an unscoped one, and the target has to
-  -- climb back exactly as far as the link actually is.
+  -- Not a constant `../../`: a scoped package (`@scope/name`) sits one
+  -- directory deeper than an unscoped one, and the target has to climb
+  -- back exactly as far as the link actually is.
   return provision.link(
     path,
     provision.climb(ctx.bin_dir, path) .. 'versions/' .. pkg .. '/' .. version
@@ -188,6 +198,21 @@ function M.ensure(ctx)
   local desc, name = ctx.descriptor, ctx.adapter.name
   local pkg = desc.npm
 
+  -- First, before the cache is even looked at: a pinned server runs the
+  -- pinned version and nothing else, and any other version has no checksum
+  -- rift vouches for. `adapters.version` never asks for another one; this
+  -- is the backstop.
+  local pin = desc.pin
+  if pin and ctx.version ~= pin.version then
+    return nil,
+      string.format(
+        'rift: rift pins %s to %s; %s is not a version it can install',
+        name,
+        pin.version,
+        ctx.version
+      )
+  end
+
   -- The runtime first: it has its own hot path, and a bundle without it is
   -- not runnable anyway.
   local node_bin, nerr = node.ensure(ctx)
@@ -218,9 +243,15 @@ function M.ensure(ctx)
     return nil, provision.not_installed(pkg .. ' bundle')
   end
 
-  local version, dist, rerr = M.resolve(pkg, ctx.version)
-  if not version then
-    return nil, 'rift: cannot resolve ' .. name .. ': ' .. rerr
+  local version, dist
+  if pin then
+    version, dist = pin.version, { tarball = pin.tarball, sha512 = pin.sha512 }
+  else
+    local rerr
+    version, dist, rerr = M.resolve(pkg, ctx.version)
+    if not version then
+      return nil, 'rift: cannot resolve ' .. name .. ': ' .. rerr
+    end
   end
 
   local entry, ierr = install(ctx, version, dist)

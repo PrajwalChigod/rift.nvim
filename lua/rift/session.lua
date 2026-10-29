@@ -596,6 +596,35 @@ local function report_warnings(cfg, app, root, lang)
   end
 end
 
+--- Languages whose rule has explained its choice this session. Cleared by
+--- `disconnect`, like `reported`.
+local reported_notes = {}
+
+--- Say what a language's own rule had to say about the servers it chose:
+--- today, JavaScript explaining why a project gets `ts_ls`, or gets nothing.
+---
+--- Once per language per session, for the reason `report_selection` gives,
+--- and marked only once something was said.
+---@param lang string
+---@param decision rift.lsp.Decision
+local function report_note(lang, decision)
+  local note = decision.note
+  if not note or reported_notes[lang] then
+    return
+  end
+  reported_notes[lang] = true
+
+  local msg = 'rift: ' .. note.message .. '.'
+  if note.advice and #note.advice > 0 then
+    msg = msg .. ' To fix: ' .. table.concat(note.advice, ', ') .. '.'
+  end
+  if note.level == 'warn' then
+    log.warn(msg)
+  else
+    log.info(msg)
+  end
+end
+
 --- Foreign servers already warned about this session, by name. Cleared by
 --- `disconnect`, like `reported`.
 local reported_foreign = {}
@@ -658,6 +687,7 @@ function M.desired_servers(cfg, app, root, opts)
     local decision = adapters.select(cfg, lang, { app = app, root = root })
     if opts and opts.report then
       report_selection(lang, decision)
+      report_note(lang, decision)
       report_warnings(cfg, app, root, lang)
     end
     for _, server in ipairs(decision.servers) do
@@ -1339,6 +1369,7 @@ function M.disconnect(root)
   retry = new_retry()
   reported = {}
   reported_warnings = {}
+  reported_notes = {}
   reported_foreign = {}
   pcall(vim.api.nvim_del_augroup_by_name, FOREIGN_GROUP)
 
@@ -1771,11 +1802,17 @@ function M.update(name, root)
       if not result then
         log.error(uerr)
       elseif result.pinned then
-        -- Which of the two sources it was matters: one is a line the
-        -- developer can delete, the other is the project's own dependency.
-        local why = adapters.overrides(cfg, server).version
-            and string.format('pinned to %s in .rift.json', result.tag)
-          or string.format('on %s, the version this project depends on', result.tag)
+        -- Which source it was matters: one is a line the developer can
+        -- delete, one is the project's own dependency, and one moves only
+        -- with a rift release.
+        local why
+        if (adapter.provision or {}).pin then
+          why = string.format('pinned to %s by rift; it moves with rift releases', result.tag)
+        elseif adapters.overrides(cfg, server).version then
+          why = string.format('pinned to %s in .rift.json', result.tag)
+        else
+          why = string.format('on %s, the version this project depends on', result.tag)
+        end
         log.info(string.format('rift: %s is %s', server, why))
       elseif result.changed then
         log.info(string.format('rift: updated %s to %s', server, result.tag))

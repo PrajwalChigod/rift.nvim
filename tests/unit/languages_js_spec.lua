@@ -4,6 +4,7 @@
 local adapters = require('rift.adapters.lsp')
 local javascript = require('rift.languages.javascript')
 local languages = require('rift.languages')
+local provision = require('rift.provision')
 local run = require('rift.run')
 local H = require('tests.helpers')
 
@@ -29,18 +30,22 @@ local function entrypoint(argv)
   return i and argv[i + 1] or nil
 end
 
---- Fake `vim.system`: answers the `node` probe, 127 for anything else.
----@param opts { node: table? }
+--- Fake `vim.system`: answers the `node` probe, and the same probe run on
+--- rift's own Node (`/opt/rift/node`) when `rift_node` says how; 127 for
+--- anything else, which is docker saying the entrypoint is not in the image.
+---@param opts { node: table?, rift_node: table? }
 local function stub_system(opts)
   local original = vim.system
   local calls = {}
 
   vim.system = function(argv, sopts)
     calls[#calls + 1] = { argv = argv, opts = sopts }
-    if entrypoint(argv) == 'node' and opts.node then
+    local answer = (entrypoint(argv) == 'node' and opts.node)
+      or (entrypoint(argv) == '/opt/rift/node' and opts.rift_node)
+    if answer then
       return {
         wait = function()
-          return { code = opts.node.code or 0, stdout = opts.node.stdout or '', stderr = '' }
+          return { code = answer.code or 0, stdout = answer.stdout or '', stderr = '' }
         end,
       }
     end
@@ -70,9 +75,20 @@ local function project(files)
 end
 
 describe('rift.languages.javascript', function()
-  local cache, original_cache_dir, restore, root, _
+  local cache, original_cache_dir, original_node, restore, root, _
+  --- What `provision.node` answers: unavailable unless a test says, so no
+  --- test downloads a Node.
+  local rift_node
 
   before_each(function()
+    rift_node = nil
+    original_node = provision.node
+    provision.node = function()
+      if rift_node then
+        return rift_node, nil
+      end
+      return nil, 'stubbed: no Node for rift'
+    end
     languages.forget()
     cache = vim.fn.tempname()
     vim.fn.mkdir(cache, 'p')
@@ -87,6 +103,7 @@ describe('rift.languages.javascript', function()
       restore()
       restore = nil
     end
+    provision.node = original_node
     run.cache_dir = original_cache_dir
     vim.fn.delete(cache, 'rf')
     if root then
@@ -182,6 +199,48 @@ describe('rift.languages.javascript', function()
       assert.equals(2, #calls)
       assert.same({ { volume = 'nm', dst = root .. '/node_modules' } }, resolved.info.extra_mounts)
       assert.same({}, languages.warnings(cfg(), recreated, root, 'javascript'))
+    end)
+
+    it("asks rift's own Node when the image has none", function()
+      -- `ts_ls` runs on rift's Node, so an image without one is no reason
+      -- not to know which TypeScript the project is on.
+      root = project({ ['package.json'] = '{}', ['tsconfig.json'] = '{}' })
+      rift_node = '/opt/rift/node'
+      local calls
+      calls, restore = stub_system({ rift_node = { stdout = '5.8.3\n' } })
+
+      local resolved = languages.resolve(cfg(), APP, root, 'javascript')
+
+      assert.equals('5.8.3', resolved.info.typescript)
+      assert.is_false(resolved.info.node, 'the image still has no node of its own')
+      assert.equals('node', entrypoint(calls[1].argv))
+      assert.equals('/opt/rift/node', entrypoint(calls[2].argv))
+    end)
+
+    it("does not fetch rift's Node when the image has its own", function()
+      root = project({ ['package.json'] = '{}' })
+      local fetched = false
+      provision.node = function()
+        fetched = true
+        return '/opt/rift/node', nil
+      end
+      _, restore = stub_system({ node = { code = 1 } })
+
+      languages.resolve(cfg(), APP, root, 'javascript')
+
+      assert.is_false(fetched, 'a node that answered (even "not installed") is the answer')
+    end)
+
+    it("learns nothing, and does not throw, when rift's Node cannot be had either", function()
+      root = project({ ['package.json'] = '{}', ['tsconfig.json'] = '{}' })
+      local calls
+      calls, restore = stub_system({})
+
+      local resolved = languages.resolve(cfg(), APP, root, 'javascript')
+
+      assert.is_nil(resolved.info.typescript)
+      assert.is_false(resolved.info.node)
+      assert.equals(1, #calls, 'nothing to run the second probe with')
     end)
   end)
 
@@ -425,64 +484,110 @@ describe('rift.languages.javascript', function()
   end)
 
   describe('the version rule', function()
-    ---@param ts string?
+    local TS_PROJECT = { ['package.json'] = '{}', ['tsconfig.json'] = '{}' }
+
+    ---@param ts string? what the project's `typescript` answers, nil for none
     ---@param files table?
-    ---@return string[]
-    local function servers_for(ts, files)
+    ---@param app_for (fun(root: string): table)? the app, given the project root
+    ---@return rift.lsp.Decision
+    local function decide(ts, files, app_for)
       root = project(files or { ['package.json'] = '{}' })
       _, restore = stub_system({ node = ts and { stdout = ts } or { code = 1 } })
       adapters.forget()
-      return adapters.for_language(cfg(), 'javascript', { app = APP, root = root })
+      local app = app_for and app_for(root) or APP
+      return adapters.select(cfg(), 'javascript', { app = app, root = root })
     end
 
-    it('gives TypeScript 7 the native server', function()
-      assert.same({ 'tsc' }, servers_for('7.0.2'))
+    ---@return string[]
+    local function servers_for(ts, files, app_for)
+      return decide(ts, files, app_for).servers
+    end
+
+    --- An app that bind-mounts the project, so "nothing found" means
+    --- "nothing installed" rather than "out of reach".
+    local function bound(r)
+      return vim.tbl_extend('force', APP, {
+        mounts = { { type = 'bind', source = r, destination = '/app' } },
+      })
+    end
+
+    it('gives TypeScript 7 the native server, and says nothing about it', function()
+      local d = decide('7.0.2')
+      assert.same({ 'tsc' }, d.servers)
+      assert.is_nil(d.note)
     end)
 
-    it('gives TypeScript 5 vtsls, because `--lsp` arrived in 7', function()
-      assert.same({ 'vtsls' }, servers_for('5.6.3'))
+    it('gives TypeScript 5 ts_ls, because `--lsp` arrived in 7', function()
+      assert.same({ 'ts_ls' }, servers_for('5.8.3'))
     end)
 
-    it('gives TypeScript 6 vtsls too', function()
-      assert.same({ 'vtsls' }, servers_for('6.0.0'))
+    it('gives TypeScript 6 ts_ls too', function()
+      assert.same({ 'ts_ls' }, servers_for('6.0.0'))
+    end)
+
+    it('says why it chose ts_ls, as information', function()
+      local note = decide('5.8.3').note
+      assert.equals('info', note.level)
+      assert.is_truthy(note.message:find('TypeScript 5.8.3', 1, true), note.message)
+      assert.is_truthy(note.message:find('ts_ls', 1, true), note.message)
     end)
 
     it('gives a plain JavaScript project the native server', function()
       assert.same({ 'tsc' }, servers_for(nil, { ['package.json'] = '{}' }))
     end)
 
-    it('gives a TypeScript project with nothing installed vtsls', function()
-      local servers = servers_for(nil, { ['package.json'] = '{}', ['tsconfig.json'] = '{}' })
-      assert.same({ 'vtsls' }, servers)
+    it('attaches nothing to a TypeScript project with no TypeScript to run', function()
+      -- `ts_ls` will not start without the project's own TypeScript, and
+      -- `tsc` would check a project on an unknown older one against 7. The
+      -- static default must not stand in for that decision.
+      local d = decide(nil, TS_PROJECT, bound)
+
+      assert.same({}, d.servers)
+      assert.equals('rule', d.source)
+      assert.equals('warn', d.note.level)
+      assert.is_truthy(d.note.message:find('no TypeScript server', 1, true), d.note.message)
+      assert.is_truthy(d.note.message:find('tsconfig.json', 1, true), d.note.message)
     end)
 
-    it('leaves the advice to the warning when nothing mounts the project', function()
-      local notifications = {}
-      local original_notify = vim.notify
-      vim.notify = function(msg, level)
-        notifications[#notifications + 1] = { msg = msg, level = level }
-      end
+    it('tells a project with nothing installed to install it', function()
+      local advice = table.concat(decide(nil, TS_PROJECT, bound).note.advice, '\n')
 
-      local ok, err = pcall(function()
-        servers_for(nil, { ['package.json'] = '{}', ['tsconfig.json'] = '{}' })
-        vim.wait(50, function()
-          return false
-        end)
-      end)
-      vim.notify = original_notify
-      assert.is_true(ok, err)
+      assert.is_truthy(advice:find('install', 1, true), advice)
+      assert.is_truthy(advice:find('run.extra_args', 1, true), advice)
+    end)
 
-      local said = vim.tbl_filter(function(n)
-        return n.msg:find('attaching vtsls with a cached copy', 1, true) ~= nil
-      end, notifications)
-      assert.equals(1, #said)
-      -- `run.extra_args` cannot mount an image path either; the warning
-      -- names the ways out, once.
-      assert.is_nil(said[1].msg:find('run.extra_args', 1, true))
+    it('tells a project whose node_modules lacks typescript to add it', function()
+      local files = vim.tbl_extend('force', TS_PROJECT, { ['node_modules/x/package.json'] = '{}' })
+      local advice = table.concat(decide(nil, files).note.advice, '\n')
+
+      assert.is_truthy(advice:find('`typescript`', 1, true), advice)
+      assert.is_nil(advice:find('run.extra_args', 1, true), advice)
+    end)
+
+    it('names the mounts, not run.extra_args, when nothing mounts the project', function()
+      -- The baked-in shape: no `docker run` flag reaches an image layer.
+      local advice = table.concat(decide(nil, TS_PROJECT).note.advice, '\n')
+
+      assert.is_truthy(advice:find('bind-mount', 1, true), advice)
+      assert.is_truthy(advice:find('volume', 1, true), advice)
+      assert.is_nil(advice:find('run.extra_args', 1, true), advice)
+    end)
+
+    it('says so when it could not ask at all', function()
+      -- No `node` in the image, and none of rift's to be had.
+      root = project(TS_PROJECT)
+      _, restore = stub_system({})
+      adapters.forget()
+
+      local d = adapters.select(cfg(), 'javascript', { app = bound(root), root = root })
+
+      assert.same({}, d.servers)
+      assert.is_truthy(table.concat(d.note.advice, '\n'):find('node', 1, true))
     end)
 
     it('picks exactly one checker, never a list', function()
       assert.equals(1, #servers_for('7.0.2'))
+      assert.equals(1, #servers_for('5.8.3'))
     end)
 
     it('is overridden by an explicit .rift.json entry', function()
@@ -491,25 +596,20 @@ describe('rift.languages.javascript', function()
       adapters.forget()
 
       local c = cfg()
-      c.adapters = { lsp = { servers = { javascript = { 'vtsls', 'tsc' } } } }
+      c.adapters = { lsp = { servers = { javascript = { 'ts_ls', 'tsc' } } } }
 
-      assert.same(
-        { 'vtsls', 'tsc' },
-        adapters.for_language(c, 'javascript', { app = APP, root = root })
-      )
+      local d = adapters.select(c, 'javascript', { app = APP, root = root })
+      assert.same({ 'ts_ls', 'tsc' }, d.servers)
+      assert.is_nil(d.note, 'an explicit list is a decision, not something to explain')
     end)
 
-    it('falls back to vtsls when the rule cannot run at all', function()
-      -- No `node` in the image: nothing can be resolved, and vtsls is the
-      -- one that does not require TypeScript 7.
+    it('gives a plain JavaScript project the native server when it cannot ask', function()
+      -- `tsc` needs no runtime, and nothing pins an older TypeScript.
       root = project({ ['package.json'] = '{}' })
       _, restore = stub_system({})
       adapters.forget()
 
-      assert.same(
-        { 'vtsls' },
-        adapters.for_language(cfg(), 'javascript', { app = APP, root = root })
-      )
+      assert.same({ 'tsc' }, adapters.for_language(cfg(), 'javascript', { app = APP, root = root }))
     end)
 
     it('does not probe when no context is supplied', function()
@@ -519,7 +619,7 @@ describe('rift.languages.javascript', function()
 
       local servers = adapters.for_language(cfg(), 'javascript')
 
-      assert.same({ 'vtsls' }, servers, 'the static default should be used')
+      assert.same({ 'tsc' }, servers, 'the static default should be used')
       assert.equals(0, #calls, 'a context-free lookup started a container')
     end)
   end)

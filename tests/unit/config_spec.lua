@@ -285,6 +285,18 @@ describe('rift.config', function()
         "adapters.lsp.servers.typescript: unknown language 'typescript'",
       },
       {
+        { adapters = { lsp = { servers = { javascript = 'vtsls' } } } },
+        'adapters.lsp.servers.javascript: `vtsls` was replaced by `ts_ls` in rift 0.1.6',
+      },
+      {
+        { adapters = { lsp = { servers = { javascript = { 'tsc', 'vtsls' } } } } },
+        'adapters.lsp.servers.javascript: `vtsls` was replaced by `ts_ls` in rift 0.1.6',
+      },
+      {
+        { adapters = { lsp = { overrides = { vtsls = { settings = {} } } } } },
+        'adapters.lsp.overrides.vtsls: `vtsls` was replaced by `ts_ls` in rift 0.1.6',
+      },
+      {
         { adapters = { lsp = { overrides = { ty = 'x' } } } },
         'adapters.lsp.overrides.ty: expected an object',
       },
@@ -354,6 +366,34 @@ describe('rift.config', function()
       assert.same({}, errors)
       assert.equals(1, #warnings)
       assert.is_truthy(warnings[1]:find('unknown key `adapter`', 1, true))
+    end)
+
+    it('says the settings do not carry over when it refuses vtsls', function()
+      write({
+        container = { name = 'x' },
+        adapters = { lsp = { servers = { javascript = 'vtsls' } } },
+      })
+
+      local _, err = config.load(dir)
+
+      assert.is_truthy(err:find('settings', 1, true), err)
+    end)
+
+    it('warns that a version for a server rift pins is not used, and still loads', function()
+      write({
+        container = { name = 'x' },
+        adapters = { lsp = { overrides = { ts_ls = { version = '5.0.0', settings = {} } } } },
+      })
+
+      assert.is_not_nil(config.load(dir))
+
+      assert.same({}, errors)
+      assert.equals(1, #warnings)
+      assert.is_truthy(
+        warnings[1]:find('adapters.lsp.overrides.ts_ls.version', 1, true),
+        warnings[1]
+      )
+      assert.is_truthy(warnings[1]:find('rift pins ts_ls to', 1, true), warnings[1])
     end)
 
     it('names the path of a nested unknown key', function()

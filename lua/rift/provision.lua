@@ -846,7 +846,7 @@ end
 ---
 --- The prefix a relative symlink target needs to climb back to `base`. It
 --- cannot be a constant: `lib/js/pyright` is two levels down and
---- `lib/js/@vtsls/language-server` is three, and a wrong count produces a
+--- a scoped `lib/js/@scope/name` is three, and a wrong count produces a
 --- link that resolves nowhere inside the container.
 ---@param base string
 ---@param link string a path under `base`
@@ -1110,6 +1110,40 @@ function M.ensure(cfg, app, adapter, opts)
   end
 
   return M.RIFT_BIN .. '/' .. ctx.descriptor.bin, nil, extra
+end
+
+--- rift's own Node for `app`'s platform and C library, by its in-container
+--- path, installed into the cache first if it is not there yet.
+---
+--- For a language probe in an image that has no `node` of its own: the
+--- JavaScript one asks which TypeScript the project is on, and `ts_ls` runs
+--- on this same Node anyway. A server gets its Node through `js_bundle`,
+--- never through here, so no adapter is needed to name one.
+---@param cfg table
+---@param app table
+---@param root string host project path, for the libc probe's name
+---@return string? bin `/opt/rift/node`
+---@return string? err
+function M.node(cfg, app, root)
+  local platform, perr = M.platform(app)
+  if not platform then
+    return nil, perr
+  end
+
+  local ctx = {
+    cfg = cfg,
+    app = app,
+    platform = platform,
+    bin_dir = run.bin_mount(app),
+    root = root,
+    version = 'latest',
+    downloads = run.cache_dir() .. '/downloads',
+  }
+  local host_bin, err = require('rift.provision.node').ensure(ctx)
+  if not host_bin then
+    return nil, err
+  end
+  return M.container_path(ctx, host_bin), nil
 end
 
 --- Move `latest` on: resolve the newest version, ignoring the cached answer,

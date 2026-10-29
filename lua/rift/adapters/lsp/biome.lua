@@ -42,7 +42,7 @@ M.filetypes = {
 }
 
 --- Auxiliary, like `ruff`: lint and format, no type checking, so it
---- attaches beside `tsc` or `vtsls` rather than displacing either.
+--- attaches beside `tsc` or `ts_ls` rather than displacing either.
 M.role = 'auxiliary'
 M.priority = 3
 

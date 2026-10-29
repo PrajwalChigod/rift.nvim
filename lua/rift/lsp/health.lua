@@ -327,7 +327,7 @@ function M.check()
     -- With the container in hand, ask the same question `:RiftConnect`
     -- asks. Without the context a language whose default is a rule rather
     -- than a list -- JavaScript, where the project's own TypeScript decides
-    -- between `tsc` and `vtsls` -- would be checked for the wrong server,
+    -- between `tsc` and `ts_ls` -- would be checked for the wrong server,
     -- which is precisely the thing this report exists to catch. It costs one
     -- short-lived container, which an explicit `:checkhealth` can afford.
     local decision = adapters.select(cfg, lang, { app = app, root = root })
@@ -336,7 +336,14 @@ function M.check()
     -- has a rule of its own; `check_artifact` needs it for a version an
     -- adapter derives from the project, as `tsc` does.
     local resolved = languages.resolve(cfg, app, root, lang)
-    if #servers == 0 then
+    -- The rule's own account of its choice comes first: when it decided on
+    -- nothing, "no adapter yet" would be the wrong reason. Unprefixed, like
+    -- the language's warnings below: the note names the language itself.
+    local note = decision.note
+    if note then
+      local say = note.level == 'warn' and health.warn or health.info
+      say(note.message, note.advice)
+    elseif #servers == 0 then
       health.info(string.format('%s: no LSP adapter yet', lang))
     end
 

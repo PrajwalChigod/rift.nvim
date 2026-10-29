@@ -90,15 +90,23 @@ describe('rift.adapters.lsp javascript', function()
   end)
 
   describe('registration', function()
-    it('offers both servers for javascript', function()
+    it('offers both checkers for javascript', function()
       local candidates = adapters.candidates('javascript')
-      for _, name in ipairs({ 'tsc', 'vtsls' }) do
+      for _, name in ipairs({ 'tsc', 'ts_ls' }) do
         assert.is_true(vim.tbl_contains(candidates, name), name .. ' is not registered')
       end
     end)
 
+    it('has no vtsls any more', function()
+      -- Replaced by `ts_ls`: `vtsls` 0.3.0 cannot start from one tarball, and
+      -- the 18 packages it needs were too much to trust.
+      assert.is_nil(adapters.get('vtsls'))
+      assert.is_false(vim.tbl_contains(adapters.candidates('javascript'), 'vtsls'))
+      assert.equals('ts_ls', adapters.REPLACED.vtsls.by)
+    end)
+
     it('covers the four JS and TS filetypes on both checkers', function()
-      for _, name in ipairs({ 'tsc', 'vtsls' }) do
+      for _, name in ipairs({ 'tsc', 'ts_ls' }) do
         local adapter = assert(adapters.get(name))
         for _, ft in ipairs({ 'javascript', 'javascriptreact', 'typescript', 'typescriptreact' }) do
           assert.is_true(vim.tbl_contains(adapter.filetypes, ft), name .. ' is missing ' .. ft)
@@ -135,7 +143,7 @@ describe('rift.adapters.lsp javascript', function()
       -- Health cannot infer this from the delivery kind: `tsc` is the
       -- counterexample that inference got wrong.
       assert.is_true(assert(adapters.get('tsc')).watches_client_pid)
-      assert.is_true(assert(adapters.get('vtsls')).watches_client_pid)
+      assert.is_true(assert(adapters.get('ts_ls')).watches_client_pid)
       assert.is_nil(assert(adapters.get('biome')).watches_client_pid)
     end)
 
@@ -161,41 +169,51 @@ describe('rift.adapters.lsp javascript', function()
     end)
   end)
 
-  describe('vtsls', function()
+  describe('ts_ls', function()
+    local ENTRY = '/opt/rift/versions/typescript-language-server/6.0.2/lib/cli.mjs'
+
     it('enters through node with the bundle as its first argument', function()
-      local conf = inject(
-        'vtsls',
-        '/opt/rift/node',
-        nil,
-        '/opt/rift/lib/js/@vtsls/language-server/bin/vtsls.js'
-      )
+      local conf = inject('ts_ls', '/opt/rift/node', nil, ENTRY)
 
-      assert.is_true(vim.tbl_contains(conf.cmd, '/opt/rift/node'))
-      assert.is_true(
-        vim.tbl_contains(conf.cmd, '/opt/rift/lib/js/@vtsls/language-server/bin/vtsls.js')
-      )
-      assert.is_true(vim.tbl_contains(conf.cmd, '--stdio'))
+      assert.equals('/opt/rift/node', conf.cmd[vim.fn.index(conf.cmd, '--entrypoint') + 2])
+      assert.equals(ENTRY, conf.cmd[#conf.cmd - 1])
+      assert.equals('--stdio', conf.cmd[#conf.cmd])
+      assert.equals(ROOT, H.root_for(conf, ROOT .. '/a'))
     end)
 
-    it('runs the bundle provisioning handed it, which a pin makes versioned', function()
-      -- A pinned version runs from its own directory; the shared
-      -- `lib/js/<pkg>` link still points at whatever `latest` installed.
-      local pinned = '/opt/rift/versions/@vtsls/language-server/0.2.9/bin/vtsls.js'
-      local conf = inject('vtsls', '/opt/rift/node', nil, pinned)
-
-      assert.is_true(vim.tbl_contains(conf.cmd, pinned))
-      assert.is_false(
-        vim.tbl_contains(conf.cmd, '/opt/rift/lib/js/@vtsls/language-server/bin/vtsls.js')
-      )
-    end)
-
-    it('nulls processId: it is built on vscode-languageserver', function()
-      local conf = inject('vtsls', '/opt/rift/node')
+    it('nulls processId: it exits when it cannot see the client', function()
+      -- Measured against 6.0.2: given a pid outside its namespace it exits 1
+      -- after 3.5s; given null it was still running after 20s.
+      local conf = inject('ts_ls', '/opt/rift/node', nil, ENTRY)
       assert.is_function(conf.before_init)
 
       local params = { processId = 4242 }
       conf.before_init(params)
       assert.equals(vim.NIL, params.processId)
+    end)
+
+    it('needs nothing from the image: rift brings the Node, the project the TypeScript', function()
+      assert.same({}, assert(adapters.get('ts_ls')).requires)
+    end)
+
+    it('is pinned, to one tarball on the npm registry and its sha512', function()
+      local pin = assert(adapters.get('ts_ls')).provision.pin
+      assert.is_truthy(pin.version:match('^%d+%.%d+%.%d+$'), pin.version)
+      assert.equals(
+        'https://registry.npmjs.org/typescript-language-server/-/typescript-language-server-'
+          .. pin.version
+          .. '.tgz',
+        pin.tarball
+      )
+      assert.is_truthy(pin.sha512:match('^' .. string.rep('%x', 128) .. '$'), pin.sha512)
+    end)
+
+    it('runs the pinned version, whatever .rift.json asks for', function()
+      local adapter = assert(adapters.get('ts_ls'))
+      local c = cfg()
+      c.adapters = { lsp = { overrides = { ts_ls = { version = '5.0.0' } } } }
+
+      assert.equals(adapter.provision.pin.version, adapters.version(c, adapter, resolved()))
     end)
   end)
 
@@ -207,7 +225,7 @@ describe('rift.adapters.lsp javascript', function()
     it('passes the extra mount through to the argv', function()
       for _, case in ipairs({
         { name = 'tsc', bin = '/opt/rift/ts/tsc' },
-        { name = 'vtsls', bin = '/opt/rift/node' },
+        { name = 'ts_ls', bin = '/opt/rift/node' },
       }) do
         local conf = inject(case.name, case.bin, { extra_mounts = MOUNTS })
         assert.is_true(
@@ -220,7 +238,7 @@ describe('rift.adapters.lsp javascript', function()
     it('emits nothing when there is no volume to fix', function()
       for _, case in ipairs({
         { name = 'tsc', bin = '/opt/rift/ts/tsc' },
-        { name = 'vtsls', bin = '/opt/rift/node' },
+        { name = 'ts_ls', bin = '/opt/rift/node' },
       }) do
         local conf = inject(case.name, case.bin, { extra_mounts = {} })
         for _, bind in ipairs(binds(conf.cmd)) do

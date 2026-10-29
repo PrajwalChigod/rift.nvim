@@ -24,6 +24,9 @@ c_musl_container="${RIFT_IT_C_MUSL_CONTAINER:-rift-it-c-musl}"
 js_image="${RIFT_IT_JS_IMAGE:-rift-it-js-img}"
 js_container="${RIFT_IT_JS_CONTAINER:-rift-it-js-app}"
 js_volume="${RIFT_IT_JS_VOLUME:-rift-it-js-node-modules}"
+ts_image="${RIFT_IT_TS_IMAGE:-rift-it-ts5-img}"
+ts_container="${RIFT_IT_TS_CONTAINER:-rift-it-ts5-app}"
+ts_volume="${RIFT_IT_TS_VOLUME:-rift-it-ts5-node-modules}"
 
 docker build -q -t "$image" -f "$here/Dockerfile" "$here" >/dev/null
 docker rm -f "$container" >/dev/null 2>&1 || true
@@ -113,3 +116,19 @@ docker run -d --init --name "$js_container" \
   "$js_image" sleep infinity >/dev/null
 
 echo "$js_container is up (image $js_image, node_modules on volume $js_volume)"
+
+# The same shape on TypeScript 5, for `ts_ls`: the version rule sends a
+# project older than 7 there, and the server must run the project's own
+# TypeScript from the volume.
+docker build -q -t "$ts_image" -f "$here/Dockerfile.ts" "$here/tsfixture" >/dev/null
+docker rm -f "$ts_container" >/dev/null 2>&1 || true
+docker volume rm "$ts_volume" >/dev/null 2>&1 || true
+docker volume create "$ts_volume" >/dev/null
+
+docker run -d --init --name "$ts_container" \
+  -v "$here/tsfixture:/src" \
+  -v "$ts_volume:/src/node_modules" \
+  -w /src \
+  "$ts_image" sleep infinity >/dev/null
+
+echo "$ts_container is up (image $ts_image, node_modules on volume $ts_volume)"

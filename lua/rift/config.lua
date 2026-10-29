@@ -202,6 +202,24 @@ local function optional_string(tbl, key)
   return tbl[key] == nil or type(tbl[key]) == 'string'
 end
 
+--- The refusal for a server rift has replaced: which one took its place,
+--- since when, and why the entry cannot simply be renamed.
+---@param path string
+---@param name string
+---@return string
+local function replaced(path, name)
+  local r = require('rift.adapters.lsp').REPLACED[name]
+  return string.format(
+    '%s: `%s` was replaced by `%s` in rift %s; name `%s` instead (%s)',
+    path,
+    name,
+    r.by,
+    r.since,
+    r.by,
+    r.note
+  )
+end
+
 --- Check a decoded, migrated `.rift.json` for values of the wrong type and
 --- names rift does not know. Defaults are never validated: `read` runs this
 --- before they are applied.
@@ -320,6 +338,9 @@ function M.validate(tbl)
         return fail(path, 'a server name or a list of them')
       end
       for _, name in ipairs(names) do
+        if adapters.REPLACED[name] then
+          return replaced(path, name), warnings
+        end
         if not adapters.get(name) then
           return string.format("%s: unknown server '%s'", path, name), warnings
         end
@@ -335,11 +356,26 @@ function M.validate(tbl)
     for _, name in ipairs(sorted_keys(overrides)) do
       local path = 'adapters.lsp.overrides.' .. name
       local o = overrides[name]
+      if adapters.REPLACED[name] then
+        return replaced(path, name), warnings
+      end
       if not is_object(o) then
         return fail(path, 'an object')
       end
       if not optional_string(o, 'version') then
         return fail(path .. '.version', 'a string')
+      end
+      -- A version for a server rift pins would run something rift cannot
+      -- vouch for; `adapters.version` ignores it, and this says so.
+      local adapter = o.version and adapters.get(name)
+      local pin = adapter and (adapter.provision or {}).pin
+      if pin then
+        warnings[#warnings + 1] = string.format(
+          '`%s.version` is not used: rift pins %s to %s, checked against its sha512',
+          path,
+          name,
+          pin.version
+        )
       end
       if o.settings ~= nil and not is_object(o.settings) then
         return fail(path .. '.settings', 'an object')
