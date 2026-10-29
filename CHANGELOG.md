@@ -4,6 +4,32 @@ All notable changes to rift.nvim are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/).
 
+## [0.1.9] - 2026-10-29
+
+### Fixed
+
+- `:checkhealth rift.lsp` no longer reports a server that has not started
+  yet as dead. Neovim starts a server on the first buffer of its filetype,
+  so a server rift enabled for files you have not opened has no container
+  yet, and the report called that an error: "tooling container … is gone —
+  the server process died". It showed for every server when Neovim was
+  started in a project without a file, and for `tsc` in a Python project
+  with a `package.json`. Such a server now reads "enabled; starts when a …
+  buffer is opened". A server that did die is still an error, and now says
+  the exit code it quit with.
+- The same report no longer says `tsc` was "chosen by the project's own
+  toolchain" for a plain JavaScript project, where rift found no
+  TypeScript. It now says `tsc` is rift's default.
+- A server you stop yourself (`:lsp stop`) stays stopped. `tsc` exits with
+  code 1 even after a clean shutdown, so rift took `:lsp stop tsc` for a
+  crash and started `tsc` again within seconds, under Neovim's "quit with
+  exit code 1" warning. rift now treats any exit after a stop was asked
+  for as deliberate, whatever its exit code: it does not restart the
+  server, the warning is not shown, and `:checkhealth rift.lsp` reports
+  "stopped on request" instead of an error. The next buffer of its
+  filetype, or `:RiftConnect`, starts it again. A server that crashes is
+  still restarted as before.
+
 ## [0.1.8] - 2026-10-29
 
 ### Fixed
@@ -176,6 +202,7 @@ committed file in your project changes.
 - Docker on this machine: Docker Engine, Docker Desktop or colima. A remote
   Docker engine is refused, and Podman is not supported.
 
+[0.1.9]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.9
 [0.1.8]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.8
 [0.1.7]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.7
 [0.1.6]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.6

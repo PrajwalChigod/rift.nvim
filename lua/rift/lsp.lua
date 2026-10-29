@@ -27,7 +27,9 @@ local M = {}
 --- configs by name alone, so one is rift's only if it carries exactly that
 --- argv. `mounts` are the ones rift adds to the tooling container, in
 --- `run.argv`'s `extra_mounts` shape: see `M.tooling_mounts`. `fingerprint`
---- is `M.fingerprint` at attach time.
+--- is `M.fingerprint` at attach time. `exit` (`{ code, signal }`) appears
+--- once this entry's client has exited; until then the server is either
+--- running or not started yet.
 M.attached = {}
 
 --- A hash of everything in `.rift.json` and the bound container that a
@@ -224,27 +226,81 @@ end
 ---@type fun(name: string, code: integer, signal: integer)?
 M.on_server_exit = nil
 
+--- Whether the client exiting is one somebody asked to stop -- the user's
+--- `:lsp stop`, rift's own `detach`, Neovim quitting -- rather than a server
+--- that died on its own.
+---
+--- Read from Neovim's private `_is_stopping`, which `Client:stop()` sets
+--- and nothing else does (0.12, `vim/lsp/client.lua`). The exit callbacks
+--- run while the client is still registered, so it can be looked up here.
+--- If the field ever goes away this answers false, and every non-zero exit
+--- is treated as a crash again, which is what rift did before.
+---@param client_id integer
+---@return boolean
+local function stop_requested(client_id)
+  local client = vim.lsp.get_client_by_id(client_id)
+  return client ~= nil and client._is_stopping == true
+end
+
 --- Report a server exit and hand it to `M.on_server_exit`, which decides
 --- whether the container was restarted underneath us and a relaunch is
 --- warranted.
+---
+--- The exit is also kept on the server's `M.attached` entry, so
+--- `:checkhealth` can tell a server that ran and died from one that has not
+--- started yet: Neovim starts a client on the first buffer of its filetype,
+--- and a server enabled for files nobody opened has no client and no
+--- container without anything being wrong. Only for the container this
+--- client ran: a reconnect replaces the entry, and the old client's exit
+--- arriving afterwards is not about the new one.
+---
+--- A client that was asked to stop is never a crash, **whatever its exit
+--- code**. `tsc` 7.0.2 exits 1 after a correct `shutdown` and `exit` (the
+--- protocol says 0), so reading the code alone had rift start `tsc` again
+--- seconds after `:lsp stop tsc`, under Neovim's "quit with exit code 1"
+--- warning. Such an exit is recorded as `stopped`, is not handed to
+--- `on_server_exit`, and Neovim's warning for it is hidden the way it is
+--- for rift's own stops (`lsp/exits.lua`) -- unless one is already expected,
+--- which is rift's own stop, already counted.
 ---@param server_name string
+---@param container_name string the tooling container this client runs
 ---@return fun(code: integer, signal: integer, client_id: integer)
-local function on_exit(server_name)
+local function on_exit(server_name, container_name)
   return function(code, signal, client_id)
+    -- Now, not in the scheduled callback: the client is unregistered soon
+    -- after the exit callbacks return.
+    local stopped = stop_requested(client_id)
+
     -- `on_exit` can run in a fast event context, where notify is not safe.
+    -- Neovim's own warning comes two scheduler turns after this one, so
+    -- expecting it from here is still in time.
     vim.schedule(function()
+      local entry = M.attached[server_name]
+      if entry and entry.container == container_name then
+        entry.exit = { code = code, signal = signal, stopped = stopped or nil }
+      end
       -- File only: a clean stop is routine, and a failure is reported by
       -- `on_server_exit` once it has decided what to do about it.
       log.debug(
         string.format(
-          'rift: %s (client %d) exited with code %d, signal %d',
+          'rift: %s (client %d) exited with code %d, signal %d%s',
           server_name,
           client_id,
           code,
-          signal
+          signal,
+          stopped and ' after it was asked to stop' or ''
         )
       )
-      if code ~= 0 and type(M.on_server_exit) == 'function' then
+      if code == 0 then
+        return
+      end
+      if stopped then
+        if not exits.expecting(server_name) then
+          exits.expect(server_name)
+        end
+        return
+      end
+      if type(M.on_server_exit) == 'function' then
         M.on_server_exit(server_name, code, signal)
       end
     end)
@@ -497,7 +553,7 @@ function M.attach(cfg, app, root, server_name)
   -- rift never sets `cmd_env`: it would apply to the host-side `docker run`
   -- client, not to the server. The server's environment is the app
   -- container's, delivered by `run.argv` through `--env-file`.
-  conf.on_exit = on_exit(server_name)
+  conf.on_exit = on_exit(server_name, name)
   conf.handlers = vim.tbl_extend('force', conf.handlers or {}, {
     ['client/registerCapability'] = function(err, result, ctx)
       result.registrations = keep_watchable(result.registrations, root)
@@ -624,6 +680,25 @@ function M.is_running(server_name)
   end
 
   return false
+end
+
+--- rift's client for `server_name`, including one still in `initialize`,
+--- or nil. Like `is_running`, a client of the same name running some other
+--- `cmd` is not rift's, and one on its way out does not count.
+---@param server_name string
+---@return vim.lsp.Client?
+function M.client(server_name)
+  local state = M.attached[server_name]
+  if not state then
+    return nil
+  end
+
+  for _, client in ipairs(vim.lsp.get_clients({ name = server_name, _uninitialized = true })) do
+    if not client:is_stopped() and vim.deep_equal(client.config.cmd, state.cmd) then
+      return client
+    end
+  end
+  return nil
 end
 
 --- Whether Neovim's config for `server_name` still carries the `cmd` rift
