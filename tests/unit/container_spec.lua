@@ -134,7 +134,7 @@ describe('rift.container', function()
   -- second `-v` it sometimes stores them swapped and misses the bind, and a
   -- container created past the proxy (its raw socket, or an explicit
   -- `/host_mnt/...` source) has nothing to rewrite from. Measured
-  -- 2026-10-29, `dev-docs/lsp-followups/08`.
+  -- 2026-10-29 by Claude Code.
   describe('a bind source with Docker Desktop /host_mnt prefix', function()
     --- Paths the stubbed `vim.uv.fs_stat` reports: `true` exists, `false`
     --- does not; any other path asks the real filesystem.
