@@ -129,6 +129,138 @@ describe('rift.container', function()
     end)
   end)
 
+  -- Docker Desktop's daemon stores every bind as `/host_mnt/<host path>`
+  -- and its proxy rewrites it back, but not always: with a bind and a
+  -- second `-v` it sometimes stores them swapped and misses the bind, and a
+  -- container created past the proxy (its raw socket, or an explicit
+  -- `/host_mnt/...` source) has nothing to rewrite from. Measured
+  -- 2026-10-29 by Claude Code.
+  describe('a bind source with Docker Desktop /host_mnt prefix', function()
+    --- Paths the stubbed `vim.uv.fs_stat` reports: `true` exists, `false`
+    --- does not; any other path asks the real filesystem.
+    local fake, original_fs_stat
+
+    before_each(function()
+      fake = {}
+      original_fs_stat = vim.uv.fs_stat
+      vim.uv.fs_stat = function(p, ...)
+        if fake[p] ~= nil then
+          return fake[p] and { type = 'directory' } or nil
+        end
+        return original_fs_stat(p, ...)
+      end
+    end)
+
+    after_each(function()
+      vim.uv.fs_stat = original_fs_stat
+    end)
+
+    --- `docker inspect` output for one container with these mounts.
+    ---@param mounts table[]
+    ---@return string
+    local function inspect_with(mounts)
+      local one = vim.json.decode(read_fixture('inspect_no_compose.json'))[1]
+      one.Mounts = mounts
+      return vim.json.encode({ one })
+    end
+
+    --- The `source` of each of `mounts` after `container.inspect`.
+    ---@param mounts table[]
+    ---@return string[]
+    local function sources(mounts)
+      local restore = stub_docker({
+        { match = is_inspect, stdout = inspect_with(mounts) },
+        PLATFORM_HANDLER,
+      })
+      local app = assert(container.inspect(cfg, 'plain-run'))
+      restore()
+      return vim.tbl_map(function(m)
+        return m.source
+      end, app.mounts)
+    end
+
+    local function bind(source)
+      return { Type = 'bind', Source = source, Destination = '/app', RW = true }
+    end
+
+    it('strips the prefix when only the host path exists, as on macOS', function()
+      fake['/host_mnt/Users/me/proj'] = false
+      fake['/Users/me/proj'] = true
+
+      assert.same({ '/Users/me/proj' }, sources({ bind('/host_mnt/Users/me/proj') }))
+    end)
+
+    it('strips it the same way for a Linux-shaped host path', function()
+      -- Whether Docker Desktop for Linux reports `/host_mnt` is unknown;
+      -- if it does, this is what it looks like.
+      fake['/host_mnt/home/me/proj'] = false
+      fake['/home/me/proj'] = true
+
+      assert.same({ '/home/me/proj' }, sources({ bind('/host_mnt/home/me/proj') }))
+    end)
+
+    it('keeps a /host_mnt directory that exists on this host, as on a native engine', function()
+      fake['/host_mnt/data'] = true
+      fake['/data'] = true
+
+      assert.same({ '/host_mnt/data' }, sources({ bind('/host_mnt/data') }))
+    end)
+
+    it('keeps the source when neither path exists, so nothing is guessed', function()
+      fake['/host_mnt/gone'] = false
+      fake['/gone'] = false
+
+      assert.same({ '/host_mnt/gone' }, sources({ bind('/host_mnt/gone') }))
+    end)
+
+    it('leaves a look-alike prefix and a bare /host_mnt alone', function()
+      fake['/host_mntx/Users/me/proj'] = false
+      fake['/Users/me/proj'] = true
+      fake['/host_mnt'] = false
+
+      assert.same(
+        { '/host_mntx/Users/me/proj', '/host_mnt' },
+        sources({ bind('/host_mntx/Users/me/proj'), bind('/host_mnt') })
+      )
+    end)
+
+    it("never touches a volume's source", function()
+      fake['/host_mnt/var/lib/docker/volumes/nm/_data'] = false
+      fake['/var/lib/docker/volumes/nm/_data'] = true
+
+      assert.same(
+        { '/host_mnt/var/lib/docker/volumes/nm/_data' },
+        sources({
+          {
+            Type = 'volume',
+            Name = 'nm',
+            Source = '/host_mnt/var/lib/docker/volumes/nm/_data',
+            Destination = '/app/node_modules',
+            RW = true,
+          },
+        })
+      )
+    end)
+
+    it('finds the project mount, so discovery binds the container', function()
+      fake['/host_mnt/Users/me/proj'] = false
+      fake['/Users/me/proj'] = true
+      local restore = stub_docker({
+        { match = is_ps, stdout = '6c7d8e9f0a1b\n' },
+        { match = is_inspect, stdout = inspect_with({ bind('/host_mnt/Users/me/proj') }) },
+        PLATFORM_HANDLER,
+      })
+
+      local app, err = container.discover(cfg, '/Users/me/proj')
+      restore()
+
+      assert.is_nil(err)
+      assert.equals('plain-run', app.name)
+      local m = assert(container.project_mount(app, '/Users/me/proj'))
+      assert.equals('/Users/me/proj', m.source)
+    end)
+  end)
+
   describe('discover() — explicit binding', function()
     it('binds by compose_service', function()
       local explicit_cfg =
