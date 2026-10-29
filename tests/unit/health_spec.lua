@@ -670,6 +670,7 @@ describe('rift.lsp.health', function()
       attached = lsp.attached,
       requires = adapters_ty.requires,
       foreign_clients = lsp.foreign_clients,
+      client = lsp.client,
     }
 
     stub_health()
@@ -707,6 +708,7 @@ describe('rift.lsp.health', function()
     lsp.attached = originals.attached
     adapters_ty.requires = originals.requires
     lsp.foreign_clients = originals.foreign_clients
+    lsp.client = originals.client
   end)
 
   describe('lsp.owns_cmd()', function()
@@ -878,11 +880,59 @@ describe('rift.lsp.health', function()
 
     it('is red when an attached clients tooling container is gone', function()
       install_artifact()
-      lsp.attached = { ty = { container = 'rift-proj-ty-1', cfg = {}, root = root } }
+      lsp.attached = {
+        ty = {
+          container = 'rift-proj-ty-1',
+          cfg = {},
+          root = root,
+          exit = { code = 1, signal = 0 },
+        },
+      }
 
       lsp_health.check()
 
-      assert.equals(1, #matching('tooling container rift%-proj%-ty%-1 is gone'))
+      local gone = matching('tooling container rift%-proj%-ty%-1 is gone')
+      assert.equals(1, #gone)
+      assert.equals('error', gone[1].level)
+      assert.is_truthy(table.concat(gone[1].advice, '\n'):find('exit code 1', 1, true))
+    end)
+
+    it('says a server that has not started yet waits for its filetype, not that it died', function()
+      -- A server rift enabled for a language whose files are not open, such as
+      -- `tsc` for the `package.json` in a Python project. Neovim starts it on
+      -- the first buffer of its filetype; until then there is no client and no
+      -- container, and nothing has gone wrong.
+      install_artifact()
+      lsp.attached = {
+        ty = { container = 'rift-proj-ty-1', cfg = {}, root = root, filetypes = { 'python' } },
+      }
+      lsp.client = function()
+        return nil
+      end
+
+      lsp_health.check()
+
+      assert.same({}, matching('is gone'))
+      assert.same({}, lines('error'))
+      local waiting = matching('^ty: enabled; starts when a python buffer is opened')
+      assert.equals(1, #waiting)
+      assert.equals('info', waiting[1].level)
+    end)
+
+    it('is red when the client is up but its tooling container is gone', function()
+      install_artifact()
+      lsp.attached = {
+        ty = { container = 'rift-proj-ty-1', cfg = {}, root = root, filetypes = { 'python' } },
+      }
+      lsp.client = function()
+        return { initialized = true }
+      end
+
+      lsp_health.check()
+
+      local gone = matching('tooling container rift%-proj%-ty%-1 is gone')
+      assert.equals(1, #gone)
+      assert.equals('error', gone[1].level)
     end)
 
     it('is happy when the tooling container is in docker ps', function()

@@ -373,9 +373,12 @@ function M.check()
     health.info('rift is connecting in the background; run this again once it has finished')
   end
 
-  -- Clients this Neovim attached, against what the daemon actually has: a
+  -- Servers this Neovim enabled, against what the daemon actually has. A
   -- tooling container that is gone means the server died and nothing has
-  -- reconnected yet.
+  -- reconnected yet -- but only if it ever ran. Neovim starts a client on
+  -- the first buffer of the server's filetype, so a server enabled for
+  -- files nobody has opened (`tsc` for the `package.json` in a Python
+  -- project) has no client and no container, and that is not a failure.
   local attached = lsp.attached_servers()
   table.sort(attached)
 
@@ -388,7 +391,9 @@ function M.check()
     end
 
     for _, name in ipairs(attached) do
-      local tooling = (lsp.attached[name] or {}).container
+      local entry = lsp.attached[name] or {}
+      local tooling = entry.container
+      local client = lsp.client(name)
 
       -- Checked here rather than in the per-server loop above, because that
       -- loop walks the *desired* set: a server that has dropped out of it is
@@ -406,10 +411,35 @@ function M.check()
 
       if tooling and running[tooling] then
         health.ok(string.format('%s: tooling container %s is running', name, tooling))
+      elseif not client and not entry.exit then
+        health.info(
+          string.format(
+            '%s: enabled; starts when a %s buffer is opened',
+            name,
+            table.concat(entry.filetypes or {}, '/')
+          )
+        )
+      elseif client and not client.initialized then
+        -- `docker run` is creating the container; `docker ps` may not list
+        -- it for a moment.
+        health.info(string.format('%s: starting', name))
       else
+        local advice =
+          { 'the server process died; see :LspLog', 'run :RiftConnect to start it again' }
+        if entry.exit then
+          table.insert(
+            advice,
+            1,
+            string.format(
+              'it quit with exit code %d%s',
+              entry.exit.code,
+              (entry.exit.signal or 0) ~= 0 and (', signal ' .. entry.exit.signal) or ''
+            )
+          )
+        end
         health.error(
           string.format('%s: tooling container %s is gone', name, tostring(tooling)),
-          { 'the server process died; see :LspLog', 'run :RiftConnect to start it again' }
+          advice
         )
       end
     end

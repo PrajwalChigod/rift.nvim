@@ -536,6 +536,25 @@ describe('rift.languages.javascript', function()
       assert.same({ 'tsc' }, servers_for(nil, { ['package.json'] = '{}' }))
     end)
 
+    it(
+      "credits a plain JavaScript project's server to rift's default, not its toolchain",
+      function()
+        -- No TypeScript and no tsconfig.json: the project said nothing, so
+        -- `:checkhealth` must not say its toolchain chose `tsc` (Django's
+        -- package.json is the shape that showed it).
+        local d = decide(nil, { ['package.json'] = '{}' })
+
+        assert.same({ 'tsc' }, d.servers)
+        assert.equals('default', d.source)
+        assert.is_nil(d.note)
+      end
+    )
+
+    it('still credits the project when its own TypeScript decided', function()
+      assert.equals('rule', decide('7.0.2').source)
+      assert.equals('rule', decide('5.8.3').source)
+    end)
+
     it('attaches nothing to a TypeScript project with no TypeScript to run', function()
       -- `ts_ls` will not start without the project's own TypeScript, and
       -- `tsc` would check a project on an unknown older one against 7. The

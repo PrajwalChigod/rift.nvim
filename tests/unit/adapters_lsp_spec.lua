@@ -1089,6 +1089,35 @@ describe('rift.lsp', function()
     assert.same({ { name = 'ty', code = 1, signal = 15 } }, reported)
   end)
 
+  it('remembers how its server exited, for `:checkhealth` to tell died from not started', function()
+    place_binary()
+    stub_system()
+    stub_lsp()
+
+    local original_hook = lsp.on_server_exit
+    lsp.on_server_exit = function() end
+
+    assert.is_true(lsp.attach(cfg(), APP, ROOT, 'ty'))
+    local first = calls.config[1].conf
+    assert.is_nil(lsp.attached.ty.exit)
+
+    first.on_exit(1, 9, 7)
+    vim.wait(100, function()
+      return lsp.attached.ty.exit ~= nil
+    end)
+    assert.same({ code = 1, signal = 9 }, lsp.attached.ty.exit)
+
+    -- A new container replaces the entry. The old client's exit arriving
+    -- late is about a container that is no longer this server's.
+    assert.is_true(lsp.attach(cfg(), APP, ROOT, 'ty'))
+    assert.is_nil(lsp.attached.ty.exit)
+    first.on_exit(1, 9, 7)
+    vim.wait(50)
+    lsp.on_server_exit = original_hook
+
+    assert.is_nil(lsp.attached.ty.exit)
+  end)
+
   it('refuses to attach when provisioning fails', function()
     -- no binary in the cache, and the stubbed curl answers with nothing
     stub_system()

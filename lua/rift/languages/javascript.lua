@@ -308,8 +308,12 @@ end
 --- cannot find gets nothing rather than a server that would be wrong
 --- (`tsc` 7 against an older project) or would not start (`ts_ls` without
 --- a TypeScript to run).
+---
+--- `nil` is no decision: a plain JavaScript project says nothing about
+--- which checker it needs, so the registry's static default (`tsc`) applies,
+--- and is reported as rift's choice rather than the project's.
 ---@param resolved rift.Resolved
----@return string[] servers
+---@return string[]? servers nil when the project decides nothing
 ---@return rift.lsp.Note? note
 function M.default_servers(resolved)
   local info = resolved.info or {}
@@ -336,10 +340,12 @@ function M.default_servers(resolved)
     return {}, no_typescript(info)
   end
 
-  -- Plain JavaScript: nothing pins the semantics, and `tsc` needs no
-  -- runtime and no TypeScript of the project's, so the newest checker is
-  -- the right one -- whether or not anything could be asked.
-  return { 'tsc' }
+  -- Plain JavaScript: nothing pins the semantics, so the project has not
+  -- chosen anything. The static default, `tsc`, needs no runtime and no
+  -- TypeScript of the project's, which makes it right whether or not
+  -- anything could be asked -- but it is rift's default, and `select` says
+  -- so only if this rule stays out of it.
+  return nil
 end
 
 return M
