@@ -430,6 +430,9 @@ adapters.lsp.servers.<language>~
         The adapters behind these names -- the `lua/rift/adapters/lsp/`
         modules -- are internal. Their shape may change in any release, and
         nothing outside rift should `require` them or add one of its own.
+        rift loads them only from its own directory: a file another plugin
+        puts at `lua/rift/adapters/lsp/<name>.lua` is ignored, so it can
+        neither add a server nor replace one of rift's.
 
                                                       *rift-one-primary*
 One checker per language~

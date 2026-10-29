@@ -114,7 +114,70 @@ local detected = {}
 ---  runs -- versioned when the version is pinned, so an adapter passes this
 ---  rather than working the path out for itself
 
---- Load the adapter module for `name`.
+--- The adapters are the files beside this one, and nowhere else.
+---
+--- Not the runtimepath: there any plugin could add an adapter by writing
+--- `lua/rift/adapters/lsp/<name>.lua`, which would make the adapter shape
+--- (this file's `rift.lsp.Adapter`, `rift.lsp.Ctx`, `M.config`, every
+--- delivery descriptor) a public API by accident; and a file earlier on the
+--- runtimepath would replace one of rift's own. The help file says the
+--- adapters are internal; this is what makes that true.
+local HERE = vim.fs.dirname((debug.getinfo(1, 'S').source:gsub('^@', '')))
+
+--- Adapters a test put in for the session; see `M._register`.
+local registered = {}
+
+--- The adapter file names beside this one, as a set. Read once: they are
+--- rift's own files, and they do not change while Neovim runs.
+---@type table<string, true>?
+local own
+
+---@return table<string, true>
+local function own_names()
+  if not own then
+    own = {}
+    for entry, kind in vim.fs.dir(HERE) do
+      local name = entry:match('^([%w_%-]+)%.lua$')
+      if name and name ~= 'init' and (kind == 'file' or kind == 'link') then
+        own[name] = true
+      end
+    end
+  end
+  return own
+end
+
+--- The module `get` last returned for each name, so the usual call is one
+--- comparison rather than a look at where the module came from.
+local loaded = {}
+
+---@param file string
+---@return string
+local function real(file)
+  return vim.uv.fs_realpath(file) or vim.fs.normalize(file)
+end
+
+--- Whether `mod` was loaded from `file`. Every adapter defines `inject`
+--- in its own file, so where that function was compiled says where the
+--- module came from.
+---@param mod any
+---@param file string
+---@return boolean
+local function from_file(mod, file)
+  if type(mod) ~= 'table' or type(mod.inject) ~= 'function' then
+    return false
+  end
+  local source = debug.getinfo(mod.inject, 'S').source
+  return source:sub(1, 1) == '@' and real(source:sub(2)) == real(file)
+end
+
+--- Load the adapter module for `name`: rift's own file, never another
+--- plugin's (see `HERE`).
+---
+--- Shares `package.loaded` with `require`, so the module a test or a
+--- health check `require`s is the one this returns, and a field set on one
+--- is seen through the other. A copy that `require` found somewhere else on
+--- the runtimepath is replaced in `package.loaded` with rift's own, without
+--- running the other file.
 ---@param name string
 ---@return rift.lsp.Adapter? adapter
 ---@return string? err
@@ -123,38 +186,69 @@ function M.get(name)
     return nil, string.format('rift: invalid server name `%s`', tostring(name))
   end
 
-  local modname = 'rift.adapters.lsp.' .. name
-  local ok, mod = pcall(require, modname)
-  if not ok then
-    -- "rift does not support this server" and "the adapter is broken" are
-    -- different problems; do not report the second as the first.
-    if tostring(mod):match("module '" .. vim.pesc(modname) .. "' not found") then
-      return nil, string.format('rift: no LSP adapter for `%s`', name)
-    end
-    return nil, string.format('rift: failed to load %s: %s', modname, mod)
+  if registered[name] then
+    return registered[name], nil
   end
 
-  if type(mod) ~= 'table' or type(mod.inject) ~= 'function' then
-    return nil, string.format('rift: %s does not implement inject()', modname)
+  -- "rift does not support this server" and "the adapter is broken" are
+  -- different problems: only a name with no file is the first, and every
+  -- failure after this point is reported as the second.
+  if not own_names()[name] then
+    return nil, string.format('rift: no LSP adapter for `%s`', name)
+  end
+
+  local modname = 'rift.adapters.lsp.' .. name
+  local mod = package.loaded[modname]
+  if mod == nil or not rawequal(mod, loaded[name]) then
+    local file = HERE .. '/' .. name .. '.lua'
+    if not from_file(mod, file) then
+      local chunk, lerr = loadfile(file)
+      if not chunk then
+        return nil, string.format('rift: failed to load %s: %s', modname, lerr)
+      end
+      local ok, result = pcall(chunk, modname, file)
+      if not ok then
+        return nil, string.format('rift: failed to load %s: %s', modname, result)
+      end
+      mod = result
+    end
+    if type(mod) ~= 'table' or type(mod.inject) ~= 'function' then
+      return nil, string.format('rift: %s does not implement inject()', modname)
+    end
+    package.loaded[modname] = mod
+    loaded[name] = mod
   end
 
   return mod, nil
 end
 
---- Every server rift has an adapter for.
+--- Add `mod` as the adapter for `name` for the rest of the session, ahead
+--- of rift's own files. A test seam, so a spec can have a second adapter
+--- for a language without writing one to disk; nothing in rift calls it.
+---@param name string
+---@param mod rift.lsp.Adapter
+function M._register(name, mod)
+  registered[name] = mod
+end
+
+--- Drop everything `M._register` added.
+function M._reset()
+  registered = {}
+end
+
+--- Every server rift has an adapter for: its own files, plus any a test
+--- registered.
 ---
---- Globbed rather than listed: an adapter file is its own registration,
---- which is what keeps the rest of the rollout to one small file each.
+--- Listed from the directory rather than written out: an adapter file is
+--- its own registration, which is what keeps adding a server to one small
+--- file.
 ---@return string[] sorted, deduplicated
 function M.names()
-  local seen, found = {}, {}
-  for _, file in ipairs(vim.api.nvim_get_runtime_file('lua/rift/adapters/lsp/*.lua', true)) do
-    local name = vim.fn.fnamemodify(file, ':t:r')
-    if name ~= 'init' and not seen[name] then
-      seen[name] = true
-      found[#found + 1] = name
-    end
+  local set = vim.tbl_extend('force', {}, own_names())
+  for name in pairs(registered) do
+    set[name] = true
   end
+  local found = vim.tbl_keys(set)
   table.sort(found)
   return found
 end
