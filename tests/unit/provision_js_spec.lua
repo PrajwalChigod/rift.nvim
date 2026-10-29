@@ -343,6 +343,29 @@ describe('rift.provision js_bundle', function()
     end)
   end)
 
+  describe('provision.node()', function()
+    -- For a language probe in an image that has no `node`: rift's own,
+    -- without an adapter to provision it through.
+    it("hands back rift's Node by its in-container path, installing it first", function()
+      stub_curl({ archive = node_tarball('arm64') })
+
+      local bin, err = provision.node(cfg(), APP, '/Users/me/web')
+
+      assert.is_nil(err)
+      assert.equals('/opt/rift/node', bin)
+      assert.equals(1, vim.fn.filereadable(cache .. '/bin/linux-arm64/node'))
+    end)
+
+    it('says why when it cannot have one', function()
+      stub_curl({})
+
+      local bin, err = provision.node(cfg(), APP, '/Users/me/web')
+
+      assert.is_nil(bin)
+      assert.is_truthy(err)
+    end)
+  end)
+
   describe('resolve()', function()
     it('says when the registry cannot be reached', function()
       vim.system = function(argv, ...)
@@ -525,6 +548,88 @@ describe('rift.provision js_bundle', function()
       assert.equals(0, vim.fn.isdirectory(cache .. '/bin/linux-arm64/lib/js/pyright'))
       assert.equals(0, vim.fn.isdirectory(cache .. '/bin/linux-arm64/versions/pyright'))
       assert.same({}, vim.fn.glob(cache .. '/downloads/*.tgz', false, true))
+    end)
+
+    describe('a pinned descriptor', function()
+      local TARBALL = 'https://registry.npmjs.org/pyright/-/pyright-1.1.414.tgz'
+
+      ---@param sha512 string
+      ---@return table desc
+      local function pinned(sha512)
+        return vim.tbl_extend('force', PKG, {
+          pin = { version = '1.1.414', tarball = TARBALL, sha512 = sha512 },
+        })
+      end
+
+      ---@param desc table
+      ---@param version string?
+      local function pinned_ctx(desc, version)
+        return ctx({
+          adapter = { name = 'pyright', provision = desc },
+          descriptor = desc,
+          version = version or desc.pin.version,
+        })
+      end
+
+      --- Every curl that was not a download and not Node's checksum list:
+      --- a registry lookup.
+      local function registry_calls()
+        return vim.tbl_filter(function(argv)
+          return not vim.tbl_contains(argv, '-o') and not argv[#argv]:match('SHASUMS256%.txt$')
+        end, curls)
+      end
+
+      it(
+        'installs from its own tarball, checked against its sha512, without the registry',
+        function()
+          local archive = npm_tarball('langserver.index.js')
+          stub_both(archive)
+          local desc = pinned(digest(archive, '512'))
+
+          local bin, err, extra = js_bundle.ensure(pinned_ctx(desc))
+
+          assert.is_nil(err)
+          assert.is_truthy(bin)
+          assert.equals('/opt/rift/versions/pyright/1.1.414/langserver.index.js', extra.entry)
+          assert.same({}, registry_calls(), 'a pin needs nothing from the registry')
+          local npm = vim.tbl_filter(function(argv)
+            return argv[#argv] == TARBALL
+          end, curls)
+          assert.equals(1, #npm, 'the tarball should come from the pinned URL')
+        end
+      )
+
+      it('rejects a tarball whose sha512 does not match, and leaves nothing behind', function()
+        stub_both(npm_tarball('langserver.index.js'))
+
+        local bin, err = js_bundle.ensure(pinned_ctx(pinned(string.rep('0', 128))))
+
+        assert.is_nil(bin)
+        assert.is_truthy(err:find('sha512 mismatch', 1, true), err)
+        assert.equals(0, vim.fn.isdirectory(cache .. '/bin/linux-arm64/versions/pyright'))
+        assert.same({}, vim.fn.glob(cache .. '/downloads/*.tgz', false, true))
+      end)
+
+      it('refuses any other version, rather than download one it cannot check', function()
+        stub_both(npm_tarball('langserver.index.js'))
+
+        local bin, err = js_bundle.ensure(pinned_ctx(pinned(string.rep('0', 128)), '1.1.400'))
+
+        assert.is_nil(bin)
+        assert.is_truthy(err:find('pins pyright to 1.1.414', 1, true), err)
+        assert.same({}, registry_calls())
+      end)
+
+      it('makes no network call once installed', function()
+        local archive = npm_tarball('langserver.index.js')
+        stub_both(archive)
+        local desc = pinned(digest(archive, '512'))
+        js_bundle.ensure(pinned_ctx(desc))
+        local before = #curls
+
+        assert.is_truthy(js_bundle.ensure(pinned_ctx(desc)))
+        assert.equals(before, #curls)
+      end)
     end)
 
     it('refuses a package that does not contain the entry it declares', function()

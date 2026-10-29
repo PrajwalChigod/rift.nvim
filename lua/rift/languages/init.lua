@@ -109,17 +109,24 @@ function M.resolve(cfg, app, root, name)
 end
 
 --- The servers a language would attach by default, when the language itself
---- has a rule for it. Returns nil when it does not, so the caller falls back
---- to the adapter registry's static default.
+--- has a rule for it, and what the rule has to say about its choice. Returns
+--- nil when it has no rule, so the caller falls back to the adapter
+--- registry's static default.
 ---
---- Only JavaScript has one today, and it is load-bearing there: `tsc` *is*
---- the TypeScript compiler, so the project's own version decides whether it
---- can be used at all.
+--- An **empty list is an answer**: the rule looked at the project and found
+--- nothing that can serve it, and the note says why. Only JavaScript has a
+--- rule today, and it is load-bearing there: `tsc` *is* the TypeScript
+--- compiler, so the project's own version decides whether it can be used
+--- at all, and `ts_ls` cannot start without that TypeScript.
+---
+--- A note rather than a log call, for the reason `M.warnings` gives: the
+--- connect says it once per session, `:checkhealth rift.lsp` every time.
 ---@param cfg table
 ---@param app table
 ---@param root string
 ---@param name string language name
 ---@return string[]? servers
+---@return rift.lsp.Note? note
 function M.default_servers(cfg, app, root, name)
   local mod = M.get(name)
   if not mod or type(mod.default_servers) ~= 'function' then
@@ -131,8 +138,11 @@ function M.default_servers(cfg, app, root, name)
     return nil
   end
 
-  local servers = mod.default_servers(resolved)
-  return vim.islist(servers) and #servers > 0 and servers or nil
+  local servers, note = mod.default_servers(resolved)
+  if not vim.islist(servers) then
+    return nil
+  end
+  return servers, note
 end
 
 --- What a language has to say about this project that the developer should

@@ -4,6 +4,40 @@ All notable changes to rift.nvim are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/).
 
+## [0.1.6] - 2026-10-29
+
+### Changed
+
+- **`ts_ls` replaces `vtsls`** for projects on TypeScript 6 or older. `vtsls`
+  could not start at all: its npm package declares its dependencies instead
+  of bundling them, so every project rift sent to it got no server, while
+  rift said it was attaching one. Installing those dependencies meant
+  trusting 18 packages from five publishers. `ts_ls`
+  (`typescript-language-server`) is one package with no dependencies, and it
+  runs your project's own TypeScript, so a 5.8 project is checked by 5.8.
+- `ts_ls` is pinned: rift installs exactly `typescript-language-server`
+  6.0.2, from one tarball checked against a sha512 recorded in rift itself,
+  never a later release on its own. `:RiftUpdate` leaves it alone, and
+  `adapters.lsp.overrides.ts_ls.version` is ignored with a warning.
+- A TypeScript project rift finds no `typescript` for (a `tsconfig.json`,
+  with nothing installed or nothing rift can see) now gets no server, and
+  rift says why and what to do: once when it connects, and in
+  `:checkhealth rift.lsp`. `ts_ls` cannot start without the project's
+  TypeScript, and `tsc` 7 would check the project against the wrong version.
+  This message, and the one naming the TypeScript version a project is on,
+  are now said once per session rather than on every connect.
+- In an image with no `node`, rift asks its own Node which TypeScript the
+  project uses, so the right server is still chosen.
+
+### Removed
+
+- The `vtsls` adapter. A `.rift.json` that names `vtsls`, in
+  `adapters.lsp.servers` or `adapters.lsp.overrides`, is refused with a
+  message saying `ts_ls` replaced it. Its settings are not `vtsls`'s, so
+  move them by hand. rift's earlier `vtsls` download stays in its cache
+  (`bin/*/versions/@vtsls` and `bin/*/lib/js/@vtsls` under
+  `stdpath('cache')/rift/`); it is unused, and safe to delete.
+
 ## [0.1.5] - 2026-10-03
 
 ### Fixed
@@ -113,6 +147,7 @@ committed file in your project changes.
 - Docker on this machine: Docker Engine, Docker Desktop or colima. A remote
   Docker engine is refused, and Podman is not supported.
 
+[0.1.6]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.6
 [0.1.5]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.5
 [0.1.4]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.4
 [0.1.3]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.3

@@ -105,7 +105,7 @@ costs almost no disk, and it dies when Neovim closes its stdin.
 |---|---|
 | Python | [`ty`](https://github.com/astral-sh/ty), [`pyright`](https://github.com/microsoft/pyright), [`basedpyright`](https://github.com/detachhead/basedpyright), [`ruff`](https://github.com/astral-sh/ruff) |
 | Go | [`gopls`](https://github.com/golang/tools/tree/master/gopls) |
-| JavaScript / TypeScript | [`tsc`](https://www.typescriptlang.org/), [`vtsls`](https://github.com/yioneko/vtsls), [`biome`](https://biomejs.dev/) |
+| JavaScript / TypeScript | [`tsc`](https://www.typescriptlang.org/), [`ts_ls`](https://github.com/typescript-language-server/typescript-language-server), [`biome`](https://biomejs.dev/) |
 | Rust | [`rust-analyzer`](https://github.com/rust-lang/rust-analyzer) |
 | C / C++ | [`clangd`](https://clangd.llvm.org/) |
 
@@ -146,9 +146,15 @@ For JavaScript and TypeScript, rift picks the server from **the TypeScript
 your project depends on**, because with TypeScript 7 the server *is* the
 compiler — `tsc --lsp` is a single static binary that needs no Node at all.
 A project on 7 or newer gets `tsc` at its own exact version; anything older
-gets `vtsls`, which loads the project's own `tsserver`. Running 7's compiler
-against a project pinned to 5.x would report diagnostics your CI disagrees
-with, which is why rift does not.
+gets `ts_ls` (`typescript-language-server`), which runs the project's own
+`tsserver`. Running 7's compiler against a project pinned to 5.x would report
+diagnostics your CI disagrees with, which is why rift does not. A TypeScript
+project rift finds no `typescript` for gets neither, and rift says why: `ts_ls`
+cannot start without one.
+
+`ts_ls` is pinned: rift installs one exact version of it, from a tarball
+checked against a sha512 recorded in rift itself, and a newer release reaches
+you only with a rift release.
 
 A `node_modules` on a named volume works: rift mounts that volume a second
 time at your project's path, so the server resolves imports the same way the

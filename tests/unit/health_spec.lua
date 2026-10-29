@@ -973,6 +973,30 @@ describe('rift.lsp.health', function()
       assert.same({ 'bind-mount the project', 'or install them on the host' }, said[1].advice)
     end)
 
+    it("reports what a language's rule says about its choice, not 'no adapter yet'", function()
+      install_artifact()
+      local languages = require('rift.languages')
+      local original_default = languages.default_servers
+      languages.default_servers = function(_, _, _, lang)
+        return {}, {
+          level = 'warn',
+          message = 'no checker for ' .. lang .. ': nothing to run it with',
+          advice = { 'install it' },
+        }
+      end
+
+      local ok, err = pcall(lsp_health.check)
+      languages.default_servers = original_default
+      assert.is_true(ok, err)
+
+      local said = matching('^no checker for python')
+      assert.equals(1, #said)
+      assert.equals('warn', said[1].level)
+      assert.same({ 'install it' }, said[1].advice)
+      -- The rule decided on nothing; it is not that rift lacks an adapter.
+      assert.equals(0, #matching('no LSP adapter yet'))
+    end)
+
     it('names the primary that answers for the language', function()
       install_artifact()
 

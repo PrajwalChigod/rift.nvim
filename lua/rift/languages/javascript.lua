@@ -9,6 +9,7 @@
 --- which server attaches and which version of it -- see `M.default_servers`.
 local log = require('rift.log')
 local path = require('rift.path')
+local provision = require('rift.provision')
 local run = require('rift.run')
 
 local M = {}
@@ -160,20 +161,30 @@ function M.resolve(cfg, app, root)
   -- about dependencies from a working directory where they are not: a
   -- tooling container puts the project at its host path, and a volume
   -- `node_modules` arrives at the *app's* path instead.
-  local stdout, err = run.probe(
-    cfg,
-    app,
-    root,
-    'node',
-    { '-e', PROBE },
-    { extra_mounts = info.extra_mounts }
-  )
+  local probe_opts = { extra_mounts = info.extra_mounts }
+  local stdout, err = run.probe(cfg, app, root, 'node', { '-e', PROBE }, probe_opts)
 
   -- Whether `node` is in the image at all, which is a different fact from
   -- whether it found a TypeScript. Docker answers 127/126 before anything in
-  -- the image runs, so this is the image's answer, not the project's -- and
-  -- the two lead to different servers. See `M.default_servers`.
+  -- the image runs, so this is the image's answer, not the project's.
   info.node = not (err == 'missing' or err == 'not-executable')
+  -- Whether *some* node answered the question, so "no TypeScript" can be
+  -- told from "could not ask". See `M.default_servers`.
+  info.asked = info.node
+
+  if not info.node then
+    -- `ts_ls` runs on rift's own Node from the mount, so an image without
+    -- one is no reason not to know which TypeScript the project is on: ask
+    -- the same question with rift's. Only now, so a project whose image has
+    -- Node never downloads rift's for this.
+    local rift_node, nerr = provision.node(cfg, app, root)
+    if rift_node then
+      stdout, err = run.probe(cfg, app, root, rift_node, { '-e', PROBE }, probe_opts)
+      info.asked = not (err == 'missing' or err == 'not-executable')
+    else
+      log.debug("rift: no node in the image, and none of rift's to ask with: " .. tostring(nerr))
+    end
+  end
 
   if stdout then
     info.typescript = vim.trim(stdout):match('^%d+%.%d+%.%S*')
@@ -240,14 +251,66 @@ function M.warnings(resolved, app, root)
   }
 end
 
+--- What to tell a TypeScript project rift attaches nothing to, and why.
+---
+--- The advice depends on why no `typescript` turned up, and the four reasons
+--- have opposite fixes: telling someone to install dependencies they have
+--- installed, when rift simply could not see them, sends them to fix the
+--- wrong thing.
+---@param info table `resolved.info`
+---@return rift.lsp.Note
+local function no_typescript(info)
+  local nm = info.node_modules or {}
+  local advice
+
+  if not info.asked then
+    advice = {
+      'the image has no `node`, and rift could not run its own to ask; see the rift log',
+      'or, if the project does have `typescript` installed, name ts_ls in .rift.json: '
+        .. '"adapters": { "lsp": { "servers": { "javascript": "ts_ls" } } }',
+    }
+  elseif unreachable(nm) then
+    -- No `docker run` flag reaches an image layer, so `run.extra_args` is
+    -- not advice here. `M.warnings` says the same about packages.
+    advice = {
+      'bind-mount the project into the container, or put node_modules on a volume',
+      'or install the dependencies on the host: the server reads the project through '
+        .. "rift's own mount",
+    }
+  elseif nm.volume or nm.source or nm.host then
+    advice = { "add `typescript` to the project's devDependencies and install it" }
+  else
+    advice = {
+      "install the project's dependencies",
+      'or, if they live somewhere rift did not look, add the mount with `run.extra_args` '
+        .. 'in .rift.json',
+    }
+  end
+
+  return {
+    level = 'warn',
+    message = 'no TypeScript server for javascript: this project has a tsconfig.json, but rift '
+      .. "found no `typescript` it depends on. ts_ls runs the project's own TypeScript and will "
+      .. 'not start without one, and tsc would check it against TypeScript 7, so neither is '
+      .. 'attached',
+    advice = advice,
+  }
+end
+
 --- Which servers to attach when `.rift.json` does not say and the developer
---- has enabled none. This is the version rule.
+--- has enabled none, and what to say about it. This is the version rule.
 ---
 --- Only ever a checker. A linter is something a project opts into alongside
 --- one, the way `ruff` is for Python, so it is named in `.rift.json` or
 --- enabled in Neovim rather than chosen here.
+---
+--- An empty list is a decision: a TypeScript project whose TypeScript rift
+--- cannot find gets nothing rather than a server that would be wrong
+--- (`tsc` 7 against an older project) or would not start (`ts_ls` without
+--- a TypeScript to run).
 ---@param resolved rift.Resolved
----@return string[]
+---@return string[] servers
+---@return rift.lsp.Note? note
 function M.default_servers(resolved)
   local info = resolved.info or {}
   local major = M.major(info.typescript)
@@ -257,58 +320,25 @@ function M.default_servers(resolved)
   end
 
   if major then
-    -- `--lsp` does not exist before TypeScript 7. vtsls loads the project's
-    -- own `tsserver.js`, so it stays correct for whatever version that is.
-    log.info(
-      string.format(
-        'rift: using vtsls for javascript -- this project is on TypeScript %s, '
-          .. 'and the native `tsc --lsp` server arrived in 7.',
+    -- `--lsp` does not exist before TypeScript 7. `ts_ls` runs the
+    -- project's own `tsserver`, so it is right for whatever version that is.
+    return { 'ts_ls' }, {
+      level = 'info',
+      message = string.format(
+        'using ts_ls for javascript: this project is on TypeScript %s, and the native '
+          .. '`tsc --lsp` server arrived in 7',
         info.typescript
-      )
-    )
-    return { 'vtsls' }
-  end
-
-  if info.node == false then
-    -- Nothing was learned, because the probe could not run. vtsls is the
-    -- honest choice: it brings its own Node on the mount, so it needs
-    -- nothing from an image that evidently has none, and it works whatever
-    -- TypeScript the project turns out to be on.
-    log.debug('rift: no `node` in the image; defaulting to vtsls, which needs none')
-    return { 'vtsls' }
+      ),
+    }
   end
 
   if info.tsconfig then
-    -- Two different problems, and the advice for them is opposite. Saying
-    -- "install your dependencies" to someone who has installed them, and
-    -- whose `node_modules` rift simply could not find, sends them to fix the
-    -- wrong thing.
-    local nm = info.node_modules or {}
-    local message
-
-    if nm.volume or nm.source or nm.host then
-      message = 'rift: this project has a tsconfig.json and a node_modules, but no '
-        .. 'resolvable `typescript` in it; attaching vtsls with a cached copy.'
-    elseif unreachable(nm) then
-      -- `M.warnings` says why and what to do, once; and the advice below
-      -- would be wrong here, since no `docker run` flag reaches an image
-      -- layer.
-      message = 'rift: this project has a tsconfig.json but rift found no node_modules '
-        .. 'for it, so it cannot tell which TypeScript you depend on; attaching vtsls '
-        .. 'with a cached copy.'
-    else
-      message = 'rift: this project has a tsconfig.json but rift found no node_modules '
-        .. 'for it, so it cannot tell which TypeScript you depend on; attaching vtsls '
-        .. 'with a cached copy. If your dependencies live somewhere rift did not look, '
-        .. 'add the mount with `run.extra_args` in .rift.json.'
-    end
-
-    log.warn(message)
-    return { 'vtsls' }
+    return {}, no_typescript(info)
   end
 
-  -- Plain JavaScript: nothing pins the semantics, so the newest checker is
-  -- the right one.
+  -- Plain JavaScript: nothing pins the semantics, and `tsc` needs no
+  -- runtime and no TypeScript of the project's, so the newest checker is
+  -- the right one -- whether or not anything could be asked.
   return { 'tsc' }
 end
 

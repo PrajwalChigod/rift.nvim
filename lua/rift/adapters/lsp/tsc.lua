@@ -27,7 +27,7 @@ M.languages = { 'javascript' }
 M.filetypes = { 'javascript', 'javascriptreact', 'typescript', 'typescriptreact' }
 
 --- The primary for this language since TypeScript 7 went GA. Note that
---- `languages/javascript.lua` decides between this and `vtsls` on the
+--- `languages/javascript.lua` decides between this and `ts_ls` on the
 --- project's own TypeScript version *before* priority is consulted: a
 --- project pinned below 7 cannot run this server at all.
 M.role = 'primary'
@@ -46,11 +46,9 @@ M.provision = {
 }
 
 --- Nothing. `node` is what rift uses to *discover* which TypeScript the
---- project depends on, but the server itself is a static binary that needs
---- no runtime at all -- so an image without `node` is not a reason to refuse
---- the attach, it is a reason to fall back to the latest release. The
---- version rule in `languages/javascript.lua` already routes such a project
---- to vtsls by default; a developer who names `tsc` explicitly gets it.
+--- project depends on -- rift's own, when the image has none -- but the
+--- server itself is a static binary that needs no runtime at all, so an
+--- image without `node` is never a reason to refuse the attach.
 M.requires = {}
 
 --- Install the version the project itself depends on.
