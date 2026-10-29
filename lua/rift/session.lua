@@ -561,6 +561,41 @@ local function report_selection(lang, decision)
   )
 end
 
+--- Languages whose own warnings have been said this session. Cleared by
+--- `disconnect`, like `reported`.
+local reported_warnings = {}
+
+--- Say what a language warns about for this project: today, JavaScript
+--- dependencies baked into an image that does not mount the project.
+---
+--- Once per language per session, for the reason `report_selection` gives:
+--- it is about the shape of the project and its container, and `connect`
+--- runs again for every restart and every server that exits.
+---
+--- Marked only once something was said, as `report_selection` does: a
+--- container recreated mid-session can take on the problem, and the connect
+--- that follows must still say so. Asking again costs nothing, because the
+--- resolution under it is memoised per container.
+---@param cfg table
+---@param app table from `container.inspect`
+---@param root string host project path
+---@param lang string
+local function report_warnings(cfg, app, root, lang)
+  if reported_warnings[lang] then
+    return
+  end
+
+  local warnings = languages.warnings(cfg, app, root, lang)
+  if #warnings == 0 then
+    return
+  end
+  reported_warnings[lang] = true
+
+  for _, w in ipairs(warnings) do
+    log.warn(string.format('rift: %s. To fix: %s.', w.message, table.concat(w.advice, ', ')))
+  end
+end
+
 --- Foreign servers already warned about this session, by name. Cleared by
 --- `disconnect`, like `reported`.
 local reported_foreign = {}
@@ -623,6 +658,7 @@ function M.desired_servers(cfg, app, root, opts)
     local decision = adapters.select(cfg, lang, { app = app, root = root })
     if opts and opts.report then
       report_selection(lang, decision)
+      report_warnings(cfg, app, root, lang)
     end
     for _, server in ipairs(decision.servers) do
       if not set[server] then
@@ -1302,6 +1338,7 @@ function M.disconnect(root)
   state = nil
   retry = new_retry()
   reported = {}
+  reported_warnings = {}
   reported_foreign = {}
   pcall(vim.api.nvim_del_augroup_by_name, FOREIGN_GROUP)
 
@@ -1589,8 +1626,8 @@ local function adopt(app, root)
   if not container.project_mount(app, root) then
     log.warn(
       string.format(
-        'rift: container `%s` has no bind mount covering %s. LSP still works against the '
-          .. "image's dependencies, but the container cannot see your edits.",
+        'rift: container `%s` has no bind mount covering %s, so it cannot see your edits. '
+          .. 'Language servers still read your files.',
         app.name,
         root
       )

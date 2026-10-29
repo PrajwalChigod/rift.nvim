@@ -283,7 +283,7 @@ function M.check()
     health.ok(string.format('`%s` mounts the project at %s', app.name, mount.destination))
   else
     health.warn(string.format('`%s` has no bind mount covering %s', app.name, root), {
-      'LSP is unaffected: the tooling container mounts the project itself',
+      'language servers still read your files: the tooling container mounts the project itself',
       'but the app container cannot see your edits',
     })
   end

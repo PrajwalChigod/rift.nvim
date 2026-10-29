@@ -39,7 +39,7 @@ describe('rift.languages', function()
   local cache, original_cache_dir, restore
 
   before_each(function()
-    -- `resolve` memoises per image for the session, so each test has to
+    -- `resolve` memoises per container for the session, so each test has to
     -- start from an empty cache or it reads the previous test's answer.
     languages.forget()
     cache = vim.fn.tempname()
@@ -199,6 +199,18 @@ describe('rift.languages', function()
       local resolved, err = languages.resolve(cfg(), APP, ROOT, 'cobol')
       assert.is_nil(resolved)
       assert.is_truthy(err:find('cobol', 1, true))
+    end)
+  end)
+
+  describe('warnings()', function()
+    it('is empty for a language that has nothing to say', function()
+      restore = select(2, stub_system({ { entrypoint = 'python3', stdout = PY_JSON } }))
+
+      assert.same({}, languages.warnings(cfg(), APP, ROOT, 'python'))
+    end)
+
+    it('is empty for an unknown language', function()
+      assert.same({}, languages.warnings(cfg(), APP, ROOT, 'cobol'))
     end)
   end)
 end)

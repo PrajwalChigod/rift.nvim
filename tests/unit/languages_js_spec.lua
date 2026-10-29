@@ -152,6 +152,37 @@ describe('rift.languages.javascript', function()
       assert.same({}, resolved.env)
       assert.equals(root, resolved.workdir)
     end)
+
+    it('probes once for the same container', function()
+      root = project({ ['package.json'] = '{}' })
+      local calls
+      calls, restore = stub_system({ node = { stdout = '7.0.2' } })
+
+      languages.resolve(cfg(), APP, root, 'javascript')
+      languages.resolve(cfg(), APP, root, 'javascript')
+
+      assert.equals(1, #calls)
+    end)
+
+    it('asks again when the container is recreated from the same image', function()
+      -- What the warning's own advice leads to: add a node_modules volume,
+      -- `docker compose up`, same image, new container. The mounts are part
+      -- of the answer, and the image id alone does not change with them.
+      root = project({ ['package.json'] = '{}' })
+      local calls
+      calls, restore = stub_system({ node = { code = 1 } })
+      assert.equals(1, #languages.warnings(cfg(), APP, root, 'javascript'))
+
+      local recreated = vim.tbl_extend('force', APP, {
+        id = string.rep('b', 64),
+        mounts = { { type = 'volume', name = 'nm', destination = '/app/node_modules' } },
+      })
+      local resolved = languages.resolve(cfg(), recreated, root, 'javascript')
+
+      assert.equals(2, #calls)
+      assert.same({ { volume = 'nm', dst = root .. '/node_modules' } }, resolved.info.extra_mounts)
+      assert.same({}, languages.warnings(cfg(), recreated, root, 'javascript'))
+    end)
   end)
 
   describe('extra_mounts', function()
@@ -308,6 +339,89 @@ describe('rift.languages.javascript', function()
       assert.is_nil(nm.volume)
       assert.is_false(nm.host)
     end)
+
+    it('says whether the container bind-mounts the project at all', function()
+      -- What tells "nothing found, and nothing to find it through" (source
+      -- and node_modules baked into the image) from a mounted project whose
+      -- dependencies are simply not installed yet.
+      local baked = javascript.node_modules(APP, '/Users/me/web')
+      assert.is_false(baked.project_bound)
+      assert.is_false(baked.host)
+      assert.is_nil(baked.volume)
+      assert.is_nil(baked.source)
+
+      local mounted = javascript.node_modules(
+        vim.tbl_extend('force', APP, {
+          mounts = { { type = 'bind', source = '/Users/me/web', destination = '/app' } },
+        }),
+        '/Users/me/web'
+      )
+      assert.is_true(mounted.project_bound)
+    end)
+  end)
+
+  describe('warnings()', function()
+    ---@param app table
+    ---@param files table?
+    ---@return table[] warnings
+    local function warnings_for(app, files)
+      root = project(files or { ['package.json'] = '{}' })
+      _, restore = stub_system({ node = { code = 1 } })
+      return languages.warnings(cfg(), app, root, 'javascript')
+    end
+
+    it('says dependencies will not resolve when they are baked into the image', function()
+      -- No bind mount, no volume, nothing on the host: `/app/node_modules`
+      -- is an image layer, which nothing can mount at the project's path.
+      local warnings = warnings_for(APP)
+
+      assert.equals(1, #warnings)
+      local w = warnings[1]
+      assert.is_truthy(w.message:find('will not resolve', 1, true))
+      assert.is_truthy(w.message:find('`web-app-1`', 1, true), 'does not name the container')
+      assert.is_truthy(w.message:find('/app/node_modules', 1, true), 'does not say where they are')
+      assert.is_truthy(w.message:find(root, 1, true), 'does not say where the server looks')
+      -- rift has not looked inside the image, so it must not claim that
+      -- anything is installed there: a package.json with no dependencies,
+      -- or one this image never installs, takes this path too.
+      assert.is_truthy(w.message:find('Any packages installed into the image', 1, true))
+      local advice = table.concat(w.advice, '\n')
+      assert.is_truthy(advice:find('bind-mount', 1, true))
+      assert.is_truthy(advice:find('volume', 1, true))
+      assert.is_truthy(advice:find('on the host', 1, true))
+    end)
+
+    it('does not name a path when the image has no working directory', function()
+      local warnings = warnings_for(vim.tbl_extend('force', APP, { workdir = '' }))
+
+      assert.equals(1, #warnings)
+      assert.is_nil(warnings[1].message:find('/node_modules', 1, true))
+    end)
+
+    it('says nothing when the host has a node_modules', function()
+      -- The tooling container sees it through rift's own project mount.
+      assert.same({}, warnings_for(APP, { ['node_modules/x/package.json'] = '{}' }))
+    end)
+
+    it('says nothing when node_modules is on a volume', function()
+      local app = vim.tbl_extend('force', APP, {
+        mounts = { { type = 'volume', name = 'nm', destination = '/app/node_modules' } },
+      })
+
+      assert.same({}, warnings_for(app))
+    end)
+
+    it('says nothing when the project is bind-mounted and nothing is installed', function()
+      -- Not this problem: the dependencies are not installed anywhere, and
+      -- "bind-mount the project" is advice for someone who already has.
+      root = project({ ['package.json'] = '{}' })
+      _, restore = stub_system({ node = { code = 1 } })
+      local app = vim.tbl_extend('force', APP, {
+        mounts = { { type = 'bind', source = root, destination = '/app' } },
+      })
+
+      assert.same({}, languages.warnings(cfg(), app, root, 'javascript'))
+    end)
   end)
 
   describe('the version rule', function()
@@ -340,6 +454,31 @@ describe('rift.languages.javascript', function()
     it('gives a TypeScript project with nothing installed vtsls', function()
       local servers = servers_for(nil, { ['package.json'] = '{}', ['tsconfig.json'] = '{}' })
       assert.same({ 'vtsls' }, servers)
+    end)
+
+    it('leaves the advice to the warning when nothing mounts the project', function()
+      local notifications = {}
+      local original_notify = vim.notify
+      vim.notify = function(msg, level)
+        notifications[#notifications + 1] = { msg = msg, level = level }
+      end
+
+      local ok, err = pcall(function()
+        servers_for(nil, { ['package.json'] = '{}', ['tsconfig.json'] = '{}' })
+        vim.wait(50, function()
+          return false
+        end)
+      end)
+      vim.notify = original_notify
+      assert.is_true(ok, err)
+
+      local said = vim.tbl_filter(function(n)
+        return n.msg:find('attaching vtsls with a cached copy', 1, true) ~= nil
+      end, notifications)
+      assert.equals(1, #said)
+      -- `run.extra_args` cannot mount an image path either; the warning
+      -- names the ways out, once.
+      assert.is_nil(said[1].msg:find('run.extra_args', 1, true))
     end)
 
     it('picks exactly one checker, never a list', function()

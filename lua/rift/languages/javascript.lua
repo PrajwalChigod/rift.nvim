@@ -61,10 +61,16 @@ end
 --- *app's* path (`/app/node_modules`), which is not where a server rooted at
 --- the host path looks. The adapter mounts the same volume a second time at
 --- the host-path location; this is what tells it to.
+---
+--- `project_bound` is kept beside what was found, because "nothing found"
+--- means two different things. In a bind-mounted project the dependencies
+--- are not installed yet. In one that is not, they are very likely an image
+--- layer (`npm ci` in the Dockerfile), which nothing can mount at a second
+--- path -- see `M.warnings`.
 ---@param app table from `container.inspect`
 ---@param root string host project path
----@return { host: boolean, volume: string?, source: string?,
----           destination: string?, readonly: boolean? }
+---@return { host: boolean, project_bound: boolean, volume: string?,
+---           source: string?, destination: string?, readonly: boolean? }
 function M.node_modules(app, root)
   local info = { host = vim.fn.isdirectory(root .. '/node_modules') == 1 }
   local map = path.new(app.mounts)
@@ -74,6 +80,7 @@ function M.node_modules(app, root)
   -- root: when the project *is* bind-mounted, the mount table answers
   -- precisely and the workdir must not be allowed to override it.
   local project_bound = map:to_container(root) ~= nil
+  info.project_bound = project_bound
 
   for _, mount in ipairs(app.mounts or {}) do
     local dest = mount.destination or ''
@@ -178,6 +185,61 @@ function M.resolve(cfg, app, root)
   return { env = {}, workdir = root, info = info }
 end
 
+--- Whether the project's dependencies are out of every server's reach: the
+--- container does not bind-mount the project, and no `node_modules` turned
+--- up on the host, on a volume or on a bind of its own.
+---@param nm table? from `M.node_modules`
+---@return boolean
+local function unreachable(nm)
+  return nm ~= nil and nm.project_bound == false and not (nm.host or nm.volume or nm.source)
+end
+
+--- What a developer should hear about this project at connect, and see in
+--- `:checkhealth rift.lsp`.
+---
+--- One case today: source and dependencies baked into the image, the
+--- ordinary production Dockerfile. Python survives that shape, because its
+--- server is pointed at the image's environment by an absolute path. A
+--- JavaScript server finds packages by walking up from the file it is
+--- reading, and that file is at the host path, where there is no
+--- `node_modules`; the image's copy sits beside the image's copy of the
+--- source instead. The server attaches, reports nothing and resolves no
+--- package, which reads as a healthy project.
+---@param resolved rift.Resolved
+---@param app table from `container.inspect`
+---@param root string host project path
+---@return { message: string, advice: string[] }[]
+function M.warnings(resolved, app, root)
+  if not unreachable((resolved.info or {}).node_modules) then
+    return {}
+  end
+
+  -- "Any" packages: rift has not looked inside the image, and this path is
+  -- also taken by a package.json with no dependencies, or one this image
+  -- never installs.
+  local workdir = app.workdir or ''
+  local where = workdir ~= ''
+      and string.format(' (%s/node_modules)', workdir == '/' and '' or workdir)
+    or ''
+
+  return {
+    {
+      message = string.format(
+        'javascript packages will not resolve: `%s` does not bind-mount this project, and '
+          .. 'rift found no node_modules for it on the host or on a volume. Any packages installed '
+          .. 'into the image%s are not where a server reading %s looks',
+        app.name,
+        where,
+        root
+      ),
+      advice = {
+        'bind-mount the project into the container, or put node_modules on a volume',
+        "or install them on the host: the server reads the project through rift's own mount",
+      },
+    },
+  }
+end
+
 --- Which servers to attach when `.rift.json` does not say and the developer
 --- has enabled none. This is the version rule.
 ---
@@ -227,6 +289,13 @@ function M.default_servers(resolved)
     if nm.volume or nm.source or nm.host then
       message = 'rift: this project has a tsconfig.json and a node_modules, but no '
         .. 'resolvable `typescript` in it; attaching vtsls with a cached copy.'
+    elseif unreachable(nm) then
+      -- `M.warnings` says why and what to do, once; and the advice below
+      -- would be wrong here, since no `docker run` flag reaches an image
+      -- layer.
+      message = 'rift: this project has a tsconfig.json but rift found no node_modules '
+        .. 'for it, so it cannot tell which TypeScript you depend on; attaching vtsls '
+        .. 'with a cached copy.'
     else
       message = 'rift: this project has a tsconfig.json but rift found no node_modules '
         .. 'for it, so it cannot tell which TypeScript you depend on; attaching vtsls '

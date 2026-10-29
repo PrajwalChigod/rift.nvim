@@ -154,6 +154,14 @@ A `node_modules` on a named volume works: rift mounts that volume a second
 time at your project's path, so the server resolves imports the same way the
 app container does.
 
+A `node_modules` that exists only inside the image does not: when the
+Dockerfile copies the source and runs `npm ci`, and the container mounts
+nothing, the packages are an image layer beside the image's copy of the
+source, and a server reading your files at their host path never looks
+there. rift says so when it connects, and in `:checkhealth rift.lsp`.
+Bind-mount the project, put `node_modules` on a volume, or install the
+packages on the host.
+
 `biome` is the one server that needs somewhere to write: `biome lsp-proxy`
 runs a daemon that opens a log directory before it will answer, and does not
 create one. rift supplies it as a writable bind mount out of the host cache,
