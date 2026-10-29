@@ -546,6 +546,88 @@ describe('rift.session', function()
       assert.equals(1, #notified('attaching ty for python, not pyright'))
     end)
 
+    describe('what a language warns about', function()
+      local languages = require('rift.languages')
+      local original_warnings, asked
+
+      before_each(function()
+        original_warnings, asked = languages.warnings, {}
+        languages.warnings = function(_, _, _, lang)
+          asked[#asked + 1] = lang
+          return {
+            {
+              message = lang .. ' packages will not resolve: nothing mounts them',
+              advice = { 'bind-mount the project', 'or install them on the host' },
+            },
+          }
+        end
+      end)
+
+      after_each(function()
+        languages.warnings = original_warnings
+      end)
+
+      it('is said at connect, with the way out', function()
+        write_config(bound_config())
+        vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
+
+        assert.is_true(session.connect(root))
+
+        assert.same({ 'python' }, asked)
+        local said = notified('rift: python packages will not resolve: nothing mounts them')
+        assert.equals(1, #said)
+        assert.equals(vim.log.levels.WARN, said[1].level)
+        assert.is_truthy(
+          said[1].msg:find('bind-mount the project, or install them on the host', 1, true)
+        )
+      end)
+
+      it('is said once, not on every connect', function()
+        write_config(bound_config())
+        vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
+
+        assert.is_true(session.connect(root))
+        assert.is_true(session.connect(root))
+        assert.is_true(session.connect(root))
+
+        assert.equals(1, #notified('packages will not resolve'))
+      end)
+
+      it('is said when it first applies, not only on the first connect', function()
+        -- A container recreated mid-session can take on the problem; a
+        -- connect that found nothing to say must not use up the one telling.
+        local applies = false
+        languages.warnings = function(_, _, _, lang)
+          if not applies then
+            return {}
+          end
+          return {
+            { message = lang .. ' packages will not resolve', advice = { 'bind-mount it' } },
+          }
+        end
+        write_config(bound_config())
+        vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
+
+        assert.is_true(session.connect(root))
+        applies = true
+        assert.is_true(session.connect(root))
+        assert.is_true(session.connect(root))
+
+        assert.equals(1, #notified('packages will not resolve'))
+      end)
+
+      it('is said again after a disconnect', function()
+        write_config(bound_config())
+        vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
+
+        assert.is_true(session.connect(root))
+        session.disconnect(root)
+        assert.is_true(session.connect(root))
+
+        assert.equals(2, #notified('packages will not resolve'))
+      end)
+    end)
+
     it('restarts the servers when the container id changed', function()
       write_config(bound_config())
       vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
@@ -2307,7 +2389,11 @@ describe('rift.session', function()
       end
 
       session.init()
-      assert.equals(1, #notified('cannot see your edits'))
+      local said = notified('cannot see your edits')
+      assert.equals(1, #said)
+      -- Not a promise about dependencies: whether they resolve depends on
+      -- where the language keeps them, and the language says so itself.
+      assert.is_nil(said[1].msg:find('dependencies', 1, true))
     end)
 
     it('does not warn when a bind mount covers the project', function()

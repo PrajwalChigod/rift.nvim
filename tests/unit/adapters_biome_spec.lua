@@ -197,7 +197,7 @@ describe('rift.adapters.lsp.biome', function()
     it("leaves the language's list untouched", function()
       local info = { extra_mounts = {} }
       lsp.mounts({ info = info }, assert(adapters.get('biome')))
-      -- The resolution is memoised per image; appending to it in place would
+      -- The resolution is memoised per container; appending to it in place would
       -- grow the list on every attach.
       assert.same({}, info.extra_mounts)
     end)

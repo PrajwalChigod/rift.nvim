@@ -342,6 +342,10 @@ function M.check()
 
     report_selection(lang, decision)
 
+    for _, w in ipairs(languages.warnings(cfg, app, root, lang)) do
+      health.warn(w.message, w.advice)
+    end
+
     for _, name in ipairs(servers) do
       desired[name] = true
       local adapter, aerr = adapters.get(name)

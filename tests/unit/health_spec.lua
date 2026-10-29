@@ -521,7 +521,11 @@ describe('rift.health', function()
 
       health.check()
 
-      assert.equals(1, #matching('no bind mount covering'))
+      local said = matching('no bind mount covering')
+      assert.equals(1, #said)
+      -- "LSP is unaffected" was not true for a language whose dependencies
+      -- live in the project directory.
+      assert.is_nil(table.concat(said[1].advice, '\n'):find('unaffected', 1, true))
     end)
 
     it('is red when the bound container cannot be resolved', function()
@@ -944,6 +948,29 @@ describe('rift.lsp.health', function()
 
       assert.equals('info', matching('^pylsp: attached')[1].level)
       assert.equals('info', matching('^ruff: attached')[1].level)
+    end)
+
+    it('reports what a language warns about, with its advice', function()
+      install_artifact()
+      local languages = require('rift.languages')
+      local original_warnings = languages.warnings
+      languages.warnings = function(_, _, _, lang)
+        return {
+          {
+            message = lang .. ' packages will not resolve: nothing mounts them',
+            advice = { 'bind-mount the project', 'or install them on the host' },
+          },
+        }
+      end
+
+      local ok, err = pcall(lsp_health.check)
+      languages.warnings = original_warnings
+      assert.is_true(ok, err)
+
+      local said = matching('^python packages will not resolve')
+      assert.equals(1, #said)
+      assert.equals('warn', said[1].level)
+      assert.same({ 'bind-mount the project', 'or install them on the host' }, said[1].advice)
     end)
 
     it('names the primary that answers for the language', function()

@@ -39,7 +39,7 @@ describe('rift.languages.rust', function()
   local cache, original_cache_dir, restore, _
 
   before_each(function()
-    -- `resolve` memoises per image for the session; without this each test
+    -- `resolve` memoises per container for the session; without this each test
     -- after the first would read the previous test's answer.
     languages.forget()
     cache = vim.fn.tempname()

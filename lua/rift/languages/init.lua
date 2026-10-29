@@ -58,13 +58,17 @@ function M.env(app, key)
   return found
 end
 
---- Resolutions for this session, keyed `<image id>\0<language>\0<root>`.
+--- Resolutions for this session, keyed
+--- `<container id>\0<image id>\0<language>\0<root>`.
 ---
 --- A probe costs a container, and `lsp.attach` runs once per *server*: with
 --- `ty` and `ruff` on one project that is the same `sys.path` question asked
 --- twice, and the JavaScript version rule asks a third time before it even
---- picks a server. Keyed on the image because that is what the answer
---- depends on -- a rebuild changes it and retires the entry by itself.
+--- picks a server. Keyed on what the answer depends on: the image, and the
+--- container's mounts, which a recreate can change while the image stays
+--- (a `node_modules` volume added to the Compose file). A rebuild or a
+--- recreate changes the key and retires the entry by itself; a snapshot
+--- keeps the id and changes the image.
 local resolved_cache = {}
 
 --- Drop the memoised resolutions so the next attach probes again. Called
@@ -87,7 +91,7 @@ function M.resolve(cfg, app, root, name)
     return nil, err
   end
 
-  local key = table.concat({ tostring(app.image), name, root }, '\0')
+  local key = table.concat({ tostring(app.id), tostring(app.image), name, root }, '\0')
   if resolved_cache[key] then
     return vim.deepcopy(resolved_cache[key]), nil
   end
@@ -129,6 +133,32 @@ function M.default_servers(cfg, app, root, name)
 
   local servers = mod.default_servers(resolved)
   return vim.islist(servers) and #servers > 0 and servers or nil
+end
+
+--- What a language has to say about this project that the developer should
+--- hear: a shape it can attach to but not serve properly. Empty for a
+--- language with nothing to say, which is most of them.
+---
+--- A list of `{ message, advice }` rather than a log call, because two
+--- places say it: the connect, once per session, and `:checkhealth
+--- rift.lsp`, every time it is asked.
+---@param cfg table
+---@param app table
+---@param root string
+---@param name string language name
+---@return { message: string, advice: string[] }[]
+function M.warnings(cfg, app, root, name)
+  local mod = M.get(name)
+  if not mod or type(mod.warnings) ~= 'function' then
+    return {}
+  end
+
+  local resolved = M.resolve(cfg, app, root, name)
+  if not resolved then
+    return {}
+  end
+
+  return mod.warnings(resolved, app, root) or {}
 end
 
 return M

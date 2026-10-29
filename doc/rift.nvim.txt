@@ -506,6 +506,16 @@ JavaScript and TypeScript~
         project's own path, so the server resolves imports where it
         looks for them. Nothing about your Compose file changes.
 
+        A `node_modules` that exists only inside the image is not found.
+        When the Dockerfile copies the source and runs `npm ci`, and the
+        container mounts nothing, the packages are an image layer beside
+        the image's copy of the source; a server reading your files at
+        their host path never looks there, so imports of packages do not
+        resolve. rift warns about it when it connects and in
+        `:checkhealth rift.lsp`. Bind-mount the project into the
+        container, put `node_modules` on a volume, or install the packages
+        on the host.
+
                                                              *rift-biome*
         `biome` lints and formats rather than completing, so it attaches
         *alongside* a checker the way `ruff` does for Python -- never

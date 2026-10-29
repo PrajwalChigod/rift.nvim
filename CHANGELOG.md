@@ -4,6 +4,26 @@ All notable changes to rift.nvim are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/).
 
+## [0.1.5] - 2026-10-03
+
+### Fixed
+
+- rift now says so when a JavaScript or TypeScript project's packages cannot
+  be found. With the source and `node_modules` baked into the image (the
+  Dockerfile copies the source and runs `npm ci`) and nothing mounted, the
+  server attached, reported nothing and resolved no package, while rift said
+  "LSP still works against the image's dependencies". rift now warns once
+  when it connects, and in `:checkhealth rift.lsp`, with the ways out:
+  bind-mount the project, put `node_modules` on a volume, or install the
+  packages on the host. The packages are still not resolved from the image.
+- The "no bind mount" message no longer promises that the image's
+  dependencies are used, which was not true for every language.
+- A container recreated from the same image with different mounts is now
+  looked at again. Adding a `node_modules` volume and running `docker compose
+  up` left rift with what it had found before, so the server still got no
+  `node_modules` and `:checkhealth rift.lsp` kept warning, until
+  `:RiftDisconnect` or a restart of Neovim.
+
 ## [0.1.4] - 2026-10-03
 
 ### Fixed
@@ -93,6 +113,7 @@ committed file in your project changes.
 - Docker on this machine: Docker Engine, Docker Desktop or colima. A remote
   Docker engine is refused, and Podman is not supported.
 
+[0.1.5]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.5
 [0.1.4]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.4
 [0.1.3]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.3
 [0.1.2]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.2
