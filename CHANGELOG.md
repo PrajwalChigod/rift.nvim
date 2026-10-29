@@ -4,6 +4,22 @@ All notable changes to rift.nvim are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/).
 
+## [0.1.8] - 2026-10-29
+
+### Fixed
+
+- On Docker Desktop, rift could miss a project's bind mount and warn that
+  the container "has no bind mount covering" the project when it had one.
+  Docker Desktop sometimes reports a bind's source as `/host_mnt/Users/...`
+  (the path inside its VM) instead of `/Users/...`: for a container created
+  with a bind and a second `-v` (about one in twenty, in our runs), for one
+  created through Docker Desktop's raw socket, and for one given a
+  `/host_mnt/...` path directly. rift now reads such a source as the host
+  path, so bind-mount discovery finds the container, the warning is gone,
+  and a container path maps back to your file. The prefix is dropped only
+  when the `/host_mnt` path does not exist on your machine and the path
+  without it does, so a real `/host_mnt` directory is left alone.
+
 ## [0.1.7] - 2026-10-29
 
 ### Changed
@@ -160,6 +176,7 @@ committed file in your project changes.
 - Docker on this machine: Docker Engine, Docker Desktop or colima. A remote
   Docker engine is refused, and Podman is not supported.
 
+[0.1.8]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.8
 [0.1.7]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.7
 [0.1.6]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.6
 [0.1.5]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.5

@@ -10,6 +10,37 @@ local M = {}
 
 local SHARED_PREFIXES = { '/Users', '/Volumes', '/private', '/tmp' }
 
+---@param p string
+---@return boolean
+local function exists(p)
+  return vim.uv.fs_stat(p) ~= nil
+end
+
+--- A bind's source as this host knows it.
+---
+--- Docker Desktop's daemon runs in a VM that sees the host's shared
+--- directories under `/host_mnt`, and stores every bind as
+--- `/host_mnt/<host path>`. Its proxy normally rewrites `docker inspect`
+--- back to the host path, but not always: with a bind and a second `-v` it
+--- sometimes stores them swapped and misses the bind, and a container
+--- created past the proxy (its raw socket, or an explicit `/host_mnt/...`
+--- source) has nothing to rewrite from. That source matches no project
+--- root and maps to no host file.
+---
+--- Decided by the filesystem, not the platform: the prefix goes only when
+--- the source as given does not exist here and the path without it does.
+--- So a native engine's real `/host_mnt/...` directory is kept, and Docker
+--- Desktop for Linux is handled whether or not it does the same.
+---@param source string?
+---@return string?
+local function host_source(source)
+  local rest = type(source) == 'string' and source:match('^/host_mnt(/.+)$')
+  if rest and not exists(source) and exists(rest) then
+    return rest
+  end
+  return source
+end
+
 ---@param mounts table[]?
 ---@return table[]
 local function parse_mounts(mounts)
@@ -17,7 +48,7 @@ local function parse_mounts(mounts)
   for _, m in ipairs(mounts or {}) do
     local mount = {
       type = m.Type,
-      source = m.Source,
+      source = m.Type == 'bind' and host_source(m.Source) or m.Source,
       destination = m.Destination,
       rw = m.RW,
     }
