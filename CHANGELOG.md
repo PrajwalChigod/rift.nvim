@@ -4,6 +4,19 @@ All notable changes to rift.nvim are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/).
 
+## [0.1.7] - 2026-10-29
+
+### Changed
+
+- rift now loads its LSP adapters only from its own directory. Before, it
+  looked for `lua/rift/adapters/lsp/<name>.lua` in every plugin on the
+  runtimepath, so another plugin's file there could add a server to rift,
+  or replace one of rift's own (a file named `pyright.lua` earlier on the
+  runtimepath was loaded instead of rift's `pyright`). Such a file is now
+  ignored, and a `.rift.json` naming a server only it provided is refused
+  as unknown. Adapters were already documented as internal; nothing that
+  rift ships changes.
+
 ## [0.1.6] - 2026-10-29
 
 ### Changed
@@ -147,6 +160,7 @@ committed file in your project changes.
 - Docker on this machine: Docker Engine, Docker Desktop or colima. A remote
   Docker engine is refused, and Podman is not supported.
 
+[0.1.7]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.7
 [0.1.6]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.6
 [0.1.5]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.5
 [0.1.4]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.4

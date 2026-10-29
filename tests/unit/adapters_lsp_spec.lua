@@ -49,47 +49,61 @@ describe('rift.adapters.lsp', function()
   after_each(function()
     vim.lsp.is_enabled = original_is_enabled
     adapters.forget()
+    adapters._reset()
   end)
 
-  --- Put a second adapter for python on the runtimepath, so multi-candidate
+  --- Register a second adapter for python for this test, so multi-candidate
   --- behaviour is testable before a real one exists. Returns a teardown.
   ---
-  --- `opts.role` and `opts.priority` are written out only when given, so the
+  --- `opts.role` and `opts.priority` are set only when given, so the
   --- default -- an adapter that declares neither -- stays testable.
   ---@param name string
   ---@param opts { role: string?, priority: integer? }?
   ---@return fun()
   local function with_extra_adapter(name, opts)
     opts = opts or {}
+    adapters._register(name, {
+      name = name,
+      languages = { 'python' },
+      filetypes = { 'python' },
+      role = opts.role,
+      priority = opts.priority,
+      provision = {},
+      requires = {},
+      inject = function()
+        return {}
+      end,
+    })
+    return adapters._reset
+  end
+
+  --- Write an adapter file the way another plugin would: into its own
+  --- directory on the runtimepath, under rift's module path. rift must not
+  --- see it. The module's `name` is `as`, so a test can tell which file a
+  --- loaded adapter came from. Returns a teardown.
+  ---@param name string file name, without `.lua`
+  ---@param as string? the `name` field, default `name`
+  ---@return fun()
+  local function with_rtp_adapter(name, as)
     local dir = vim.fn.tempname()
     local mod = dir .. '/lua/rift/adapters/lsp'
     vim.fn.mkdir(mod, 'p')
-    local lines = {
+    vim.fn.writefile({
       'return {',
-      "  name = '" .. name .. "',",
+      "  name = '" .. (as or name) .. "',",
       "  languages = { 'python' },",
       "  filetypes = { 'python' },",
-    }
-    if opts.role then
-      lines[#lines + 1] = "  role = '" .. opts.role .. "',"
-    end
-    if opts.priority then
-      lines[#lines + 1] = '  priority = ' .. opts.priority .. ','
-    end
-    vim.list_extend(lines, {
       '  provision = {},',
       '  requires = {},',
       '  inject = function()',
       '    return {}',
       '  end,',
       '}',
-    })
-    vim.fn.writefile(lines, mod .. '/' .. name .. '.lua')
+    }, mod .. '/' .. name .. '.lua')
 
     vim.opt.rtp:prepend(dir)
     return function()
       vim.opt.rtp:remove(dir)
-      package.loaded['rift.adapters.lsp.' .. name] = nil
       vim.fn.delete(dir, 'rf')
     end
   end
@@ -122,16 +136,34 @@ describe('rift.adapters.lsp', function()
       assert.same(sorted, found)
     end)
 
-    it('picks up a new adapter file with no registration step', function()
+    it('includes an adapter registered for the session', function()
       local before = adapters.candidates('python')
       assert.is_false(vim.tbl_contains(before, 'fakepyright'))
 
-      local teardown = with_extra_adapter('fakepyright')
+      with_extra_adapter('fakepyright')
       local found = adapters.candidates('python')
+
+      assert.is_true(vim.tbl_contains(found, 'fakepyright'), 'the registered adapter is missing')
+      assert.equals(#before + 1, #found)
+    end)
+
+    it('forgets a registered adapter after _reset()', function()
+      with_extra_adapter('fakepyright')
+      adapters._reset()
+
+      assert.is_false(vim.tbl_contains(adapters.candidates('python'), 'fakepyright'))
+      assert.is_nil(adapters.get('fakepyright'))
+    end)
+
+    it('ignores an adapter file another plugin puts on the runtimepath', function()
+      -- Seeing it would make the adapter shape a public API by accident.
+      local teardown = with_rtp_adapter('fakepyright')
+      local found = adapters.candidates('python')
+      local names = adapters.names()
       teardown()
 
-      assert.is_true(vim.tbl_contains(found, 'fakepyright'), 'the new adapter was not discovered')
-      assert.equals(#before + 1, #found)
+      assert.is_false(vim.tbl_contains(found, 'fakepyright'))
+      assert.is_false(vim.tbl_contains(names, 'fakepyright'))
     end)
 
     it('is empty for a language rift has no adapter for', function()
@@ -229,6 +261,58 @@ describe('rift.adapters.lsp', function()
       local adapter, err = adapters.get('../../run')
       assert.is_nil(adapter)
       assert.is_truthy(err:find('invalid server name', 1, true))
+    end)
+
+    it('does not treat the registry itself as an adapter', function()
+      local adapter, err = adapters.get('init')
+      assert.is_nil(adapter)
+      assert.is_truthy(err:find('no LSP adapter for `init`', 1, true))
+    end)
+
+    it('does not load an adapter file another plugin puts on the runtimepath', function()
+      -- A `.rift.json` naming it must be refused as unknown, not attached.
+      local teardown = with_rtp_adapter('fakepyright')
+      local adapter, err = adapters.get('fakepyright')
+      teardown()
+
+      assert.is_nil(adapter)
+      assert.is_truthy(err:find('no LSP adapter for `fakepyright`', 1, true))
+    end)
+
+    it('returns the same module a plain require of the adapter does', function()
+      -- Tests and health checks change a field on the required module and
+      -- expect the registry to see it.
+      assert.is_true(rawequal(ty, adapters.get('ty')))
+    end)
+
+    describe('when another plugin has a file named like a built-in', function()
+      local MODNAME = 'rift.adapters.lsp.ty'
+      local teardown
+
+      before_each(function()
+        teardown = with_rtp_adapter('ty', 'shadow')
+        package.loaded[MODNAME] = nil
+      end)
+
+      after_each(function()
+        teardown()
+        -- Put back the module every other spec holds.
+        package.loaded[MODNAME] = ty
+      end)
+
+      it("loads rift's own adapter, not the other file", function()
+        local adapter = assert(adapters.get('ty'))
+        assert.equals('ty', adapter.name)
+      end)
+
+      it('replaces a copy of the other file that was already required', function()
+        assert.equals('shadow', require(MODNAME).name)
+
+        local adapter = assert(adapters.get('ty'))
+
+        assert.equals('ty', adapter.name)
+        assert.is_true(rawequal(adapter, package.loaded[MODNAME]))
+      end)
     end)
   end)
 
