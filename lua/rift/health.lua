@@ -227,16 +227,33 @@ function M.check()
     )
   end
 
-  local init_binary, init_code = docker.run(cfg, { 'info', '--format', '{{.InitBinary}}' }, {
-    timeout = 5000,
-  })
-  init_binary = vim.trim(init_binary)
+  -- One call for both: the init binary, and the memory and CPUs every
+  -- container on this daemon shares (Docker Desktop's VM, or the host).
+  local info_out, init_code = docker.run(
+    cfg,
+    { 'info', '--format', '{{.InitBinary}}\t{{.MemTotal}}\t{{.NCPU}}' },
+    { timeout = 5000 }
+  )
+  -- Not trimmed whole: an empty first field would take the others' places.
+  local fields = vim.split((info_out or ''):gsub('%s+$', ''), '\t', { plain = true })
+  local init_binary = vim.trim(fields[1] or '')
+  local memory, cpus = tonumber(fields[2]), tonumber(fields[3])
   if init_code ~= 0 or init_binary == '' then
     health.warn('the daemon reports no init binary, so `docker run --init` may fail', {
       'servers still run, but nothing reaps zombie processes inside a tooling container',
     })
   else
     health.ok(string.format('`--init` available (%s)', init_binary))
+  end
+
+  if init_code == 0 and memory and memory > 0 then
+    health.info(
+      string.format(
+        'docker has %.1f GiB of memory and %d CPUs for its containers',
+        memory / 2 ^ 30,
+        cpus or 0
+      )
+    )
   end
 
   if status == 'invalid' then
@@ -250,6 +267,26 @@ function M.check()
     return
   end
   health.ok(config.path(root) .. ' is valid')
+
+  -- What a large crate runs into first, and nothing rift can change: the
+  -- VM's memory is the developer's setting. Measured 2026-10-03: in an
+  -- 8 GiB VM `rustc` was killed during `cargo check` at 6,000 generated
+  -- files; 3,000 fit. Native Linux has no VM to size.
+  if
+    memory
+    and vim.fn.has('linux') == 0
+    and vim.tbl_contains(session.languages(cfg, root), 'rust')
+  then
+    -- `info` takes no advice list, so the way out is in the line itself.
+    health.info(
+      string.format(
+        "rust-analyzer's `cargo check` runs within those %.1f GiB: in an 8 GiB Docker VM, "
+          .. '`rustc` ran out of memory on a crate of 6,000 files (3,000 fit). For a large '
+          .. 'crate, raise Docker Desktop → Settings → Resources → Memory',
+        memory / 2 ^ 30
+      )
+    )
+  end
 
   local app, err = container.resolve(cfg, root)
   if not app then

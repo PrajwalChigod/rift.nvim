@@ -36,6 +36,14 @@ uses [Semantic Versioning](https://semver.org/).
   project with front-end tooling. With `node_modules` on a volume rift
   still asks every time, because the host cannot see it change.
 
+### Added
+
+- `:checkhealth rift` shows how much memory and how many CPUs Docker has
+  for its containers. In a Rust project on Docker Desktop it adds what that
+  means for rust-analyzer's `cargo check`, the first thing to run out of
+  memory on a large crate (in an 8 GiB VM a 6,000-file crate did), and
+  where to raise it.
+
 ## [0.1.11] - 2026-10-29
 
 ### Changed

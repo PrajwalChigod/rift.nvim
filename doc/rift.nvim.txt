@@ -816,6 +816,15 @@ run". Later phases add `rift.dap` and `rift.neotest` beside them.
             run but nothing reaps zombie processes inside the tooling
             container.
 
+    memory and CPUs
+            What the daemon has for all of its containers: Docker
+            Desktop's VM, or the host on Linux. In a Rust project on
+            Docker Desktop it also says what that means for
+            rust-analyzer's `cargo check`, which runs out of memory on a
+            large crate first: in an 8 GiB VM a 6,000-file crate did, and
+            a 3,000-file one did not. Raise it under Docker Desktop →
+            Settings → Resources → Memory.
+
     .rift.json is valid
             It parses. If it does not, fix it by hand or delete it and
             run |:RiftInit|. "not bound" simply means you have not run

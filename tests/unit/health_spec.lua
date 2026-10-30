@@ -439,6 +439,80 @@ describe('rift.health', function()
       assert.equals(1, #matching('no init binary'))
     end)
 
+    describe("the daemon's memory", function()
+      local function on_docker_desktop()
+        vim.fn.has = function(feature)
+          if feature == 'linux' then
+            return 0
+          end
+          return originals.has(feature)
+        end
+      end
+
+      before_each(function()
+        -- 7.65 GiB, what an "8 GB" Docker Desktop VM reports.
+        docker_responses.info = { '/usr/bin/docker-init\t8214155264\t8\n', 0 }
+      end)
+
+      it('is reported with the CPUs, from the same call as the init binary', function()
+        health.check()
+
+        assert.equals(1, #matching('docker has 7%.7 GiB of memory and 8 CPUs'))
+        assert.equals(1, #matching('`%-%-init` available %(/usr/bin/docker%-init%)$'))
+        local infos = vim.tbl_filter(function(call)
+          return call[1] == 'info'
+        end, docker_calls)
+        assert.equals(1, #infos)
+      end)
+
+      it('still reads the memory when there is no init binary', function()
+        docker_responses.info = { '\t8214155264\t8\n', 0 }
+
+        health.check()
+
+        assert.equals(1, #matching('no init binary'))
+        assert.equals(1, #matching('docker has 7%.7 GiB'))
+      end)
+
+      it('is left out when the daemon does not say', function()
+        docker_responses.info = { '/usr/bin/docker-init\n', 0 }
+
+        health.check()
+
+        assert.equals(0, #matching('GiB'))
+      end)
+
+      it("says what it means for a Rust project's cargo check on Docker Desktop", function()
+        on_docker_desktop()
+        assert.is_true(config.save(root, bound_config({ languages = { enabled = { 'rust' } } })))
+
+        health.check()
+
+        local note = matching("rust%-analyzer's `cargo check` runs within those 7%.7 GiB")
+        assert.equals(1, #note)
+        assert.equals('info', note[1].level)
+        assert.is_truthy(note[1].msg:find('Resources → Memory', 1, true))
+      end)
+
+      it('says nothing of the kind for another language, or on Linux', function()
+        on_docker_desktop()
+        assert.is_true(config.save(root, bound_config()))
+        health.check()
+        assert.equals(0, #matching('cargo check'))
+
+        vim.fn.has = function(feature)
+          if feature == 'linux' then
+            return 1
+          end
+          return originals.has(feature)
+        end
+        assert.is_true(config.save(root, bound_config({ languages = { enabled = { 'rust' } } })))
+        report = {}
+        health.check()
+        assert.equals(0, #matching('cargo check'))
+      end)
+    end)
+
     it('reports the bound container, its mount and no strays', function()
       assert.is_true(config.save(root, bound_config()))
       resolved_app = app_table({
