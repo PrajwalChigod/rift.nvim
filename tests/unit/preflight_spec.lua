@@ -259,6 +259,53 @@ describe('rift.lsp requires preflight', function()
     assert.equals(1, probes)
   end)
 
+  it('asks once when two attaches need the same bin at the same moment', function()
+    local async = require('rift.async')
+    local original = vim.system
+    local probes = 0
+    -- A docker that answers later, as the real one does, so the second
+    -- question arrives while the first is still out.
+    vim.system = function(argv, _, on_exit)
+      if entrypoint(argv) == 'go' then
+        probes = probes + 1
+      end
+      local result = { code = 0, stdout = 'go version go1.25', stderr = '' }
+      vim.defer_fn(function()
+        on_exit(result)
+      end, 30)
+      return {
+        wait = function()
+          return result
+        end,
+      }
+    end
+    restore = function()
+      vim.system = original
+    end
+
+    local answers
+    async.run(function()
+      answers = async.join({
+        function()
+          return lsp.requirement(cfg(), APP, ROOT, 'go') or 'present'
+        end,
+        function()
+          return lsp.requirement(cfg(), APP, ROOT, 'go') or 'present'
+        end,
+      })
+    end)
+    assert(
+      vim.wait(3000, function()
+        return answers ~= nil
+      end, 10),
+      'the preflight never answered'
+    )
+
+    assert.equals(1, probes)
+    assert.equals('present', answers[1][1])
+    assert.equals('present', answers[2][1])
+  end)
+
   it('probes again for a rebuilt image', function()
     local calls
     calls, restore = stub_system({ compose = COMPOSE_PS })

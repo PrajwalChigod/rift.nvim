@@ -16,6 +16,8 @@
 --- they never introspect for themselves, and no toolchain fact is ever
 --- guessed host-side -- it comes out of the toolchain's own mouth, through
 --- `run.probe`.
+local async = require('rift.async')
+
 local M = {}
 
 ---@class rift.Resolved
@@ -79,6 +81,10 @@ end
 --- (a `node_modules` volume added to the Compose file). A rebuild or a
 --- recreate changes the key and retires the entry by itself; a snapshot
 --- keeps the id and changes the image.
+---
+--- Servers attach side by side, so `tsc` and `biome` can ask at the same
+--- moment: the second waits for the first's answer rather than starting a
+--- probe of its own (`async.exclusive`, under the same key).
 local resolved_cache = {}
 
 --- `introspect` answers, keyed like `resolved_cache`.
@@ -114,20 +120,20 @@ function M.resolve(cfg, app, root, name)
   end
 
   local key = cache_key(app, root, name)
-  if resolved_cache[key] then
-    return vim.deepcopy(resolved_cache[key]), nil
-  end
+  async.exclusive('resolve\0' .. key, function()
+    if resolved_cache[key] then
+      return
+    end
 
-  local resolved = mod.resolve(cfg, app, root) or {}
-
-  local out = {
-    language = name,
-    env = resolved.env or {},
-    workdir = resolved.workdir or root,
-    info = resolved.info or {},
-  }
-  resolved_cache[key] = out
-  return vim.deepcopy(out), nil
+    local resolved = mod.resolve(cfg, app, root) or {}
+    resolved_cache[key] = {
+      language = name,
+      env = resolved.env or {},
+      workdir = resolved.workdir or root,
+      info = resolved.info or {},
+    }
+  end)
+  return vim.deepcopy(resolved_cache[key]), nil
 end
 
 --- `resolve`, plus what the image's toolchain says about itself, merged into
@@ -153,9 +159,11 @@ function M.introspect(cfg, app, root, name)
   end
 
   local key = cache_key(app, root, name)
-  if not introspected_cache[key] then
-    introspected_cache[key] = mod.introspect(cfg, app, root) or {}
-  end
+  async.exclusive('introspect\0' .. key, function()
+    if not introspected_cache[key] then
+      introspected_cache[key] = mod.introspect(cfg, app, root) or {}
+    end
+  end)
 
   resolved.info = vim.tbl_extend('force', resolved.info, vim.deepcopy(introspected_cache[key]))
   return resolved, nil

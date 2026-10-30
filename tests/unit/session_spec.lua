@@ -333,6 +333,38 @@ describe('rift.session', function()
       assert.same({ 'ty' }, attached)
     end)
 
+    it('attaches the servers side by side, not one after another', function()
+      local async = require('rift.async')
+      write_config(bound_config())
+      vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
+      vim.fn.writefile({ '[package]' }, root .. '/Cargo.toml')
+
+      -- An attach that waits on docker, as a probe or a download does.
+      local order = {}
+      local stubbed = lsp.attach
+      lsp.attach = function(cfg, app, r, server)
+        order[#order + 1] = server .. ' starts'
+        async.sleep(50)
+        order[#order + 1] = server .. ' ends'
+        return stubbed(cfg, app, r, server)
+      end
+
+      local ok
+      async.run(function()
+        ok = session.connect(root)
+      end)
+      assert(
+        vim.wait(3000, function()
+          return ok ~= nil
+        end, 10),
+        'connect never finished'
+      )
+
+      assert.is_true(ok)
+      assert.same({ 'ty starts', 'rust_analyzer starts', 'ty ends', 'rust_analyzer ends' }, order)
+      assert.same({ 'ty', 'rust_analyzer' }, attached)
+    end)
+
     it('attaches with a binding that carries only an id', function()
       write_config({
         version = 1,

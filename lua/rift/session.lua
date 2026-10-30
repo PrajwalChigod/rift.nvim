@@ -717,6 +717,16 @@ end
 --- A server whose client is already up costs one `get_clients` call; only a
 --- missing one pays for the toolchain probe and the cache stat inside
 --- `lsp.attach`.
+---
+--- The servers that need attaching attach **side by side**, each in a task
+--- of its own: one server's probes and downloads no longer wait for the
+--- previous server's, and the startup hold on each is released as soon as
+--- its own attach is done. Only that first half of an attach waits on
+--- anything; the half that registers the config, records it in
+--- `lsp.attached` and starts clients on open buffers never yields, so no
+--- two attaches are ever in it at once. Questions two of them would ask the
+--- same image, and rift's Node they would both install, are asked and
+--- installed once (`async.exclusive`).
 ---@param cfg table
 ---@param app table from `container.inspect`
 ---@param root string host project path
@@ -753,7 +763,7 @@ local function ensure_servers(cfg, app, root)
   -- language block are read once, at attach. A `settings`-only change could
   -- go out as `workspace/didChangeConfiguration` instead of a restart; not
   -- worth a second path yet.
-  local attached = 0
+  local missing = {}
   for _, server in ipairs(wanted) do
     local owned, registered = lsp.owns_config(server)
     local up = lsp.is_running(server) and owned
@@ -775,9 +785,21 @@ local function ensure_servers(cfg, app, root)
           )
         )
       end
-      if lsp.attach(cfg, app, root, server) then
-        attached = attached + 1
-      end
+      missing[#missing + 1] = server
+    end
+  end
+
+  local attaches = {}
+  for i, server in ipairs(missing) do
+    attaches[i] = function()
+      return lsp.attach(cfg, app, root, server)
+    end
+  end
+
+  local attached = 0
+  for _, result in ipairs(async.join(attaches)) do
+    if result[1] then
+      attached = attached + 1
     end
   end
 

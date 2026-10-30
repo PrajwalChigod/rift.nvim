@@ -20,6 +20,7 @@
 --- read `/etc/os-release` and tested for `ID=alpine`, which was a second,
 --- weaker answer to the same question.
 
+local async = require('rift.async')
 local log = require('rift.log')
 local provision = require('rift.provision')
 
@@ -90,11 +91,10 @@ function M.host_tools()
   return { 'curl', 'tar', 'xz', 'shasum' }
 end
 
---- Make sure `<bin_dir>/node` exists for this image's platform and libc.
 ---@param ctx rift.provision.Ctx
 ---@return string? host_bin
 ---@return string? err
-function M.ensure(ctx)
+local function install(ctx)
   local link = ctx.bin_dir .. '/node'
 
   -- Hot path: whatever is at the link is what the container will run --
@@ -170,6 +170,20 @@ function M.ensure(ctx)
 
   log.debug(string.format('rift: installed Node %s at %s', M.VERSION, link))
   return link, nil
+end
+
+--- Make sure `<bin_dir>/node` exists for this image's platform and libc.
+---
+--- Several servers run on it and they attach side by side, so one installs
+--- it and the others wait (`async.exclusive`): two installs in one Neovim
+--- would share a staging directory, which is named by pid.
+---@param ctx rift.provision.Ctx
+---@return string? host_bin
+---@return string? err
+function M.ensure(ctx)
+  return async.exclusive('node\0' .. ctx.bin_dir, function()
+    return install(ctx)
+  end)
 end
 
 return M

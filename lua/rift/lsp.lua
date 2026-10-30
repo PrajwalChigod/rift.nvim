@@ -444,6 +444,9 @@ end
 --- the container is recreated or rebuilt, which changes the key. A refusal
 --- is never saved -- the image is asked again -- and nor is an answer docker
 --- could not give (`run.answered`).
+---
+--- Two attaches running at once that need the same `bin` ask once: the
+--- second waits for the first's answer (`async.exclusive`).
 ---@param cfg table
 ---@param app table
 ---@param root string
@@ -451,27 +454,29 @@ end
 ---@return string? reason `missing` or `not-executable`
 function M.requirement(cfg, app, root, bin)
   local key = app.image .. '\0' .. bin
-  local cached = probed[key]
 
-  if cached == nil then
+  async.exclusive('requires\0' .. key, function()
+    if probed[key] ~= nil then
+      return
+    end
+
     local saved = 'requires:' .. bin
     if run.recall(root, app, saved) == 'present' then
-      cached = {}
+      probed[key] = {}
       log.debug(string.format('rift: preflight `%s` in %s: present (saved)', bin, app.image))
-    else
-      local _, perr, code = run.probe(cfg, app, root, bin, { 'version' })
-      cached = { reason = (perr == 'missing' or perr == 'not-executable') and perr or nil }
-      if not cached.reason and run.answered(code) then
-        run.remember(root, app, saved, 'present')
-      end
-      log.debug(
-        string.format('rift: preflight `%s` in %s: %s', bin, app.image, cached.reason or 'present')
-      )
+      return
     end
-    probed[key] = cached
-  end
 
-  return cached.reason
+    local _, perr, code = run.probe(cfg, app, root, bin, { 'version' })
+    local reason = (perr == 'missing' or perr == 'not-executable') and perr or nil
+    if not reason and run.answered(code) then
+      run.remember(root, app, saved, 'present')
+    end
+    log.debug(string.format('rift: preflight `%s` in %s: %s', bin, app.image, reason or 'present'))
+    probed[key] = { reason = reason }
+  end)
+
+  return probed[key].reason
 end
 
 --- Check everything `adapter.requires` says the image must already contain.

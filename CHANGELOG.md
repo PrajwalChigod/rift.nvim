@@ -4,6 +4,18 @@ All notable changes to rift.nvim are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- A project with more than one server connects sooner: the servers now
+  attach side by side instead of one after another. What one server waits
+  on -- a question rift asks the image, a download on first use -- no
+  longer holds up the next, and each server starts as soon as its own
+  attach is done. The first install of `tsc` and `biome` in a TypeScript
+  project, or of `ty` and `ruff`, downloads both at once. Two servers that
+  need the same answer or rift's own Node still ask and download it once.
+
 ## [0.1.11] - 2026-10-29
 
 ### Changed
