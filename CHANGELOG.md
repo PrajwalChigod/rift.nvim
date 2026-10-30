@@ -20,6 +20,13 @@ uses [Semantic Versioning](https://semver.org/).
   there, and which C library the image has. Measured on Rust, the first
   connect to a container went from 574-641 ms to 399-500 ms. Later
   sessions were already asking nothing.
+- Go answers sooner from the second start on. gopls's file cache and Go's
+  build cache used to live inside the tooling container and went with it,
+  so every new Neovim type-checked the project from nothing. They are now
+  kept in rift's cache, under `gocache/`, per project and platform. On a
+  1,000-file module the first hover went from 1.9-2.0 s to 1.2-1.3 s. A
+  `GOCACHE` or `GOPLSCACHE` your container already sets is left alone.
+  `:RiftCleanup` removes them.
 
 ## [0.1.11] - 2026-10-29
 

@@ -1903,10 +1903,17 @@ describe('rift.session', function()
         vim.fn.mkdir(files .. '/usr/lib', 'p')
         local key, other = run.project_key(root), run.project_key(root .. '-b')
         local target = cache .. '/target/linux-arm64/' .. key
+        local gocache = cache .. '/gocache/linux-arm64/' .. key
         local index = cache .. '/index/' .. key
         local dap_state = cache .. '/state/dap/' .. key
         local other_target = cache .. '/target/linux-arm64/' .. other
-        for _, dir in ipairs({ target .. '/debug', index, dap_state, other_target }) do
+        for _, dir in ipairs({
+          target .. '/debug',
+          gocache .. '/gopls',
+          index,
+          dap_state,
+          other_target,
+        }) do
           vim.fn.mkdir(dir, 'p')
         end
         vim.fn.mkdir(cache .. '/bin/linux-arm64', 'p')
@@ -1923,6 +1930,7 @@ describe('rift.session', function()
         assert.equals(0, vim.fn.isdirectory(run.env_dir(root)))
         assert.equals(0, vim.fn.isdirectory(files))
         assert.equals(0, vim.fn.isdirectory(target))
+        assert.equals(0, vim.fn.isdirectory(gocache))
         assert.equals(0, vim.fn.isdirectory(index))
         assert.equals(0, vim.fn.isdirectory(dap_state))
         -- Another project's, and shared by every project on the machine.
@@ -1931,7 +1939,13 @@ describe('rift.session', function()
         assert.equals(1, vim.fn.isdirectory(cache .. '/state/biome'))
         local done = notified('run :RiftInit to start again')
         assert.equals(1, #done)
-        for _, what in ipairs({ 'the env files', 'build artifacts', 'the index', 'saved state' }) do
+        for _, what in ipairs({
+          'the env files',
+          'build artifacts',
+          "gopls's caches",
+          'the index',
+          'saved state',
+        }) do
           assert.is_truthy(done[1].msg:find(what, 1, true), what .. ' in: ' .. done[1].msg)
         end
       end

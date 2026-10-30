@@ -1404,6 +1404,7 @@ end
 --- How `cleanup` names each kind of per-project directory it removes.
 local CACHE_KINDS = {
   target = 'build artifacts',
+  gocache = "gopls's caches",
   index = 'the index',
   state = 'saved state',
 }

@@ -122,7 +122,8 @@ end
 function M.project_dirs(root)
   local key = run.project_key(root)
   local found = {}
-  for _, pattern in ipairs({ 'target/*/' .. key, 'index/' .. key, 'state/*/' .. key }) do
+  local patterns = { 'target/*/' .. key, 'gocache/*/' .. key, 'index/' .. key, 'state/*/' .. key }
+  for _, pattern in ipairs(patterns) do
     for _, dir in ipairs(vim.fn.glob(run.cache_dir() .. '/' .. pattern, true, true)) do
       if vim.fn.isdirectory(dir) == 1 then
         found[#found + 1] = dir

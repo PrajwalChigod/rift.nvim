@@ -374,6 +374,8 @@ describe('rift.provision', function()
         'target/linux-arm64/' .. key,
         'target/linux-amd64/' .. key,
         'target/linux-arm64/' .. other,
+        'gocache/linux-arm64/' .. key,
+        'gocache/linux-arm64/' .. other,
         'index/' .. key,
         'index/' .. other,
         'state/dap/' .. key,
@@ -390,6 +392,7 @@ describe('rift.provision', function()
       table.sort(dirs)
 
       assert.same({
+        cache .. '/gocache/linux-arm64/' .. key,
         cache .. '/index/' .. key,
         cache .. '/state/dap/' .. key,
         cache .. '/target/linux-amd64/' .. key,
