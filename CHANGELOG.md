@@ -27,6 +27,14 @@ uses [Semantic Versioning](https://semver.org/).
   1,000-file module the first hover went from 1.9-2.0 s to 1.2-1.3 s. A
   `GOCACHE` or `GOPLSCACHE` your container already sets is left alone.
   `:RiftCleanup` removes them.
+- A JavaScript or TypeScript project whose `node_modules` is part of the
+  bind mount connects about 200 ms sooner from the second start on. Which
+  TypeScript the project is on was asked with a throwaway container on
+  every connect; rift now saves the answer and only checks, on the host,
+  that the `package.json` it came from has not changed. The same goes for
+  a project with a `package.json` and no TypeScript, such as a Python
+  project with front-end tooling. With `node_modules` on a volume rift
+  still asks every time, because the host cannot see it change.
 
 ## [0.1.11] - 2026-10-29
 

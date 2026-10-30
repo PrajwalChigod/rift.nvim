@@ -258,7 +258,8 @@ still running waits for it to finish, and says so.
         - the `.rift.json` line in `.git/info/exclude`
         - the project's env files, copies of its container's environment
           that may hold secrets, and what rift saved about its image (which
-          tools are on its `PATH`, its C library)
+          tools are on its `PATH`, its C library, the TypeScript version
+          it found)
         - dependency files fetched out of the bound image
         - the project's build artifacts (cargo's `target/`, for every
           platform), which can run to gigabytes
@@ -493,6 +494,13 @@ JavaScript and TypeScript~
         rift chooses between `tsc` and `ts_ls` from the TypeScript your
         project depends on, read from inside the container -- with the
         image's `node`, or with rift's own when the image has none.
+
+        Asking costs a container, about 200 ms. When `node_modules` is part
+        of the project's bind mount, the host sees the same files, so rift
+        saves the answer and a later Neovim only checks that the
+        `package.json` it came from is unchanged. With `node_modules` on a
+        volume, which `npm install` in the container changes out of the
+        host's sight, it asks on every connect.
 
         With TypeScript 7 the language server *is* the compiler:
         `tsc --lsp --stdio` is a single static binary that needs no

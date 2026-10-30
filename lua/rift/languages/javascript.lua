@@ -7,6 +7,7 @@
 --- report diagnostics the project's own CI disagrees with, which is worse
 --- than attaching nothing. So the project's declared TypeScript decides both
 --- which server attaches and which version of it -- see `M.default_servers`.
+local languages = require('rift.languages')
 local log = require('rift.log')
 local path = require('rift.path')
 local provision = require('rift.provision')
@@ -20,7 +21,14 @@ M.name = 'javascript'
 --- resolution rules rather than by reading a lockfile: `require.resolve`
 --- answers with what would actually load, including a hoisted or pnpm-linked
 --- copy that no lockfile position would reveal.
-local PROBE = 'console.log(require("typescript/package.json").version)'
+---
+--- The version first, then the file it came from, so the answer can be
+--- checked against that file on a later start (`saved_answer`).
+local PROBE = 'const p = require.resolve("typescript/package.json");'
+  .. ' console.log(require(p).version); console.log(p)'
+
+--- The key the TypeScript answer is saved under, for `run.recall`.
+local SAVED = 'typescript'
 
 --- Lockfiles, for messages only.
 local LOCKFILES = {
@@ -136,6 +144,84 @@ local function extra_mounts(nm, root)
   }
 end
 
+--- `size:mtime` of `p` on the host, or `"absent"`.
+---@param p string
+---@return string
+local function stamp(p)
+  local st = vim.uv.fs_stat(p)
+  if not st then
+    return 'absent'
+  end
+  return string.format('%d:%d.%d', st.size, st.mtime.sec, st.mtime.nsec)
+end
+
+--- Whether the host sees exactly the files the TypeScript probe resolves
+--- against, so a change to them can be noticed with a `stat` rather than a
+--- container.
+---
+--- Only when `node_modules` is part of the project's own bind mount. On a
+--- volume -- the common Compose shape -- `npm install` inside the container
+--- changes it without the host seeing anything, and the probe runs every
+--- time. Not when a parent of the project is mounted too, where a hoisted
+--- copy above the root could appear unseen, nor with `NODE_PATH` set,
+--- which resolves from wherever it says.
+---@param app table
+---@param root string
+---@param info table
+---@return boolean
+local function host_checkable(app, root, info)
+  local nm = info.node_modules
+  if not nm.project_bound or #info.extra_mounts > 0 then
+    return false
+  end
+  if (languages.env(app, 'NODE_PATH') or '') ~= '' then
+    return false
+  end
+  return path.new(app.mounts):to_container(vim.fs.dirname(root)) == nil
+end
+
+--- What the files an answer depends on look like now: the `package.json`
+--- the probe resolved, or with no TypeScript found, the project's
+--- `package.json` and its `node_modules`, which installing anything changes.
+---@param root string
+---@param resolved_from string? the in-container path the probe resolved
+---@return string? nil when the answer cannot be checked from the host
+local function fingerprint(root, resolved_from)
+  if resolved_from then
+    -- The same path on both sides, under path parity -- but only inside the
+    -- project, which is all the host shares with the container.
+    if not path.under(resolved_from, root) then
+      return nil
+    end
+    return 'file=' .. stamp(resolved_from)
+  end
+  return 'package.json='
+    .. stamp(root .. '/package.json')
+    .. ' node_modules='
+    .. stamp(root .. '/node_modules')
+end
+
+--- The answer an earlier session saved, if the files it came from have not
+--- changed since. The answer is still the toolchain's own -- a probe made
+--- it -- and the host only says whether it can be reused.
+---@param app table
+---@param root string
+---@return table? saved `{ typescript, node, asked }`
+local function saved_answer(app, root)
+  local raw = run.recall(root, app, SAVED)
+  if not raw then
+    return nil
+  end
+  local ok, saved = pcall(vim.json.decode, raw)
+  if not ok or type(saved) ~= 'table' or type(saved.stamp) ~= 'string' then
+    return nil
+  end
+  if fingerprint(root, saved.from) ~= saved.stamp then
+    return nil
+  end
+  return saved
+end
+
 ---@param cfg table
 ---@param app table from `container.inspect`
 ---@param root string host project path
@@ -161,8 +247,19 @@ function M.resolve(cfg, app, root)
   -- about dependencies from a working directory where they are not: a
   -- tooling container puts the project at its host path, and a volume
   -- `node_modules` arrives at the *app's* path instead.
+  --
+  -- The one probe a connect still needs, so it is saved where the host can
+  -- tell it still holds (`host_checkable`): ~200 ms a start.
+  local checkable = host_checkable(app, root, info)
+  local saved = checkable and saved_answer(app, root)
+  if saved then
+    info.typescript, info.node, info.asked = saved.typescript, saved.node, saved.asked
+    log.debug('rift: typescript ' .. tostring(info.typescript) .. ' (saved)')
+    return { env = {}, workdir = root, info = info }
+  end
+
   local probe_opts = { extra_mounts = info.extra_mounts }
-  local stdout, err = run.probe(cfg, app, root, 'node', { '-e', PROBE }, probe_opts)
+  local stdout, err, code = run.probe(cfg, app, root, 'node', { '-e', PROBE }, probe_opts)
 
   -- Whether `node` is in the image at all, which is a different fact from
   -- whether it found a TypeScript. Docker answers 127/126 before anything in
@@ -179,18 +276,39 @@ function M.resolve(cfg, app, root)
     -- Node never downloads rift's for this.
     local rift_node, nerr = provision.node(cfg, app, root)
     if rift_node then
-      stdout, err = run.probe(cfg, app, root, rift_node, { '-e', PROBE }, probe_opts)
+      stdout, err, code = run.probe(cfg, app, root, rift_node, { '-e', PROBE }, probe_opts)
       info.asked = not (err == 'missing' or err == 'not-executable')
     else
       log.debug("rift: no node in the image, and none of rift's to ask with: " .. tostring(nerr))
     end
   end
 
+  local from
   if stdout then
-    info.typescript = vim.trim(stdout):match('^%d+%.%d+%.%S*')
+    local lines = vim.split(vim.trim(stdout), '\n')
+    info.typescript = (lines[1] or ''):match('^%d+%.%d+%.%S*')
+    from = info.typescript and lines[2] and vim.trim(lines[2]) or nil
   end
   if not info.typescript then
     log.debug('rift: typescript probe found nothing: ' .. tostring(err or stdout))
+  end
+
+  -- Saved only when some node answered -- found it, or ran and found none
+  -- (`require` throws: exit 1) -- never when docker could not say.
+  local stamp_now = checkable and info.asked and run.answered(code) and fingerprint(root, from)
+  if stamp_now and (info.typescript == nil) == (from == nil) then
+    run.remember(
+      root,
+      app,
+      SAVED,
+      vim.json.encode({
+        typescript = info.typescript,
+        from = from,
+        node = info.node,
+        asked = info.asked,
+        stamp = stamp_now,
+      })
+    )
   end
 
   return { env = {}, workdir = root, info = info }
