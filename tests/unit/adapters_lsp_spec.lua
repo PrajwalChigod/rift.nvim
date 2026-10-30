@@ -1263,7 +1263,7 @@ describe('rift.lsp', function()
     assert.same({}, calls.config)
   end)
 
-  it('stops a client whose cmd no longer matches, then re-triggers attach', function()
+  it('stops a client whose cmd no longer matches', function()
     place_binary()
     stub_system()
 
@@ -1271,23 +1271,116 @@ describe('rift.lsp', function()
     vim.bo[buf].filetype = 'python'
     stub_lsp({ fake_client(7, { 'docker', 'run', 'stale' }) })
 
-    local fired = 0
-    local group = vim.api.nvim_create_augroup('rift_test_ft', { clear = true })
-    vim.api.nvim_create_autocmd('FileType', {
-      group = group,
-      buffer = buf,
-      callback = function()
-        fired = fired + 1
-      end,
-    })
-
     lsp.attach(cfg(), APP, ROOT, 'ty')
 
+    -- The attach that follows on the buffer: 're-triggering attach' below.
     assert.same({ 7 }, calls.stop)
-    assert.equals(1, fired)
-
-    vim.api.nvim_del_augroup_by_id(group)
     vim.api.nvim_buf_delete(buf, { force = true })
+  end)
+
+  describe('re-triggering attach on open buffers', function()
+    -- Neovim's own group for the `FileType` that starts enabled configs, and
+    -- one standing for everything else on that event: ftplugins, syntax,
+    -- treesitter, the user's autocmds. Both on this test's buffer only: a
+    -- Python buffer another test left open would be counted too.
+    local enable_group, other_group, counts, buf
+
+    before_each(function()
+      place_binary()
+      stub_system()
+      stub_lsp()
+      buf = vim.api.nvim_create_buf(false, true)
+      vim.bo[buf].filetype = 'python'
+
+      counts = { enable = 0, other = 0 }
+      -- Replaces Neovim's own, if an earlier test made it: its callback would
+      -- run against the stubbed `vim.lsp`.
+      enable_group = vim.api.nvim_create_augroup('nvim.lsp.enable', { clear = true })
+      vim.api.nvim_create_autocmd('FileType', {
+        group = enable_group,
+        buffer = buf,
+        callback = function()
+          counts.enable = counts.enable + 1
+        end,
+      })
+      other_group = vim.api.nvim_create_augroup('rift_test_ftplugin', { clear = true })
+      vim.api.nvim_create_autocmd('FileType', {
+        group = other_group,
+        buffer = buf,
+        callback = function()
+          counts.other = counts.other + 1
+        end,
+      })
+    end)
+
+    after_each(function()
+      pcall(vim.api.nvim_del_augroup_by_id, enable_group)
+      pcall(vim.api.nvim_del_augroup_by_id, other_group)
+      vim.api.nvim_buf_delete(buf, { force = true })
+    end)
+
+    it("runs only Neovim's LSP attach, not every FileType autocmd", function()
+      -- The whole event re-ran ftplugins, syntax and treesitter on every
+      -- open buffer, once per server: 85 ms at 41 buffers, measured.
+      lsp.attach(cfg(), APP, ROOT, 'ty')
+
+      assert.equals(1, counts.enable)
+      assert.equals(0, counts.other)
+    end)
+
+    it('keeps the options the user set on the buffer', function()
+      -- A re-run ftplugin sets them back to the filetype's defaults.
+      vim.api.nvim_create_autocmd('FileType', {
+        group = other_group,
+        buffer = buf,
+        callback = function(args)
+          vim.bo[args.buf].shiftwidth = 4
+        end,
+      })
+      vim.bo[buf].shiftwidth = 2
+
+      lsp.attach(cfg(), APP, ROOT, 'ty')
+
+      assert.equals(2, vim.bo[buf].shiftwidth)
+    end)
+
+    it("does not apply the buffer's modeline again", function()
+      -- `nvim_exec_autocmds` applies it after the event by default, which
+      -- sets back what `:setlocal` changed as surely as an ftplugin does.
+      vim.api.nvim_buf_set_lines(buf, 0, -1, false, { 'x = 1', '# vim: shiftwidth=8' })
+      vim.bo[buf].modeline = true
+      -- Neovim applies a modeline to the current buffer only.
+      local previous = vim.api.nvim_get_current_buf()
+      vim.api.nvim_set_current_buf(buf)
+      vim.bo[buf].shiftwidth = 2
+
+      lsp.attach(cfg(), APP, ROOT, 'ty')
+      vim.api.nvim_set_current_buf(previous)
+
+      assert.equals(2, vim.bo[buf].shiftwidth)
+    end)
+
+    it('falls back to the whole event when Neovim has no such group', function()
+      -- The group name is Neovim's, not documented: if it is ever renamed,
+      -- rift still attaches, as it did before.
+      vim.api.nvim_del_augroup_by_id(enable_group)
+
+      lsp.attach(cfg(), APP, ROOT, 'ty')
+
+      assert.equals(1, counts.other)
+    end)
+
+    it('touches no buffer of another filetype', function()
+      -- One with no ftplugin, so setting it runs nothing of Neovim's.
+      vim.bo[buf].filetype = 'rifttest'
+      -- Setting it fired `FileType` itself.
+      counts = { enable = 0, other = 0 }
+
+      lsp.attach(cfg(), APP, ROOT, 'ty')
+
+      assert.equals(0, counts.enable)
+      assert.equals(0, counts.other)
+    end)
   end)
 
   it('leaves a client alone when its cmd still matches', function()

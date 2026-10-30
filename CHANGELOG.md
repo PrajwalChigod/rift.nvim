@@ -4,6 +4,22 @@ All notable changes to rift.nvim are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/).
 
+## [0.1.10] - 2026-10-29
+
+### Fixed
+
+- Connecting no longer resets the options you set on open buffers. When a
+  server attached, rift re-ran every `FileType` autocmd on each open buffer
+  of that server's filetypes, so ftplugins and the file's modeline were
+  applied again and a `:setlocal shiftwidth=2` went back to the filetype's
+  default. It happened on every connect and reconnect: startup, a container
+  restart or rebuild, a `.rift.json` change, `:RiftSnapshot`. rift now
+  re-runs only Neovim's own LSP attach on those buffers.
+- Connecting with many files open is faster. Re-running every `FileType`
+  autocmd also ran syntax and treesitter again on each buffer, once per
+  server: 85 ms with 41 buffers open and a minimal config, during which the
+  editor was blocked.
+
 ## [0.1.9] - 2026-10-29
 
 ### Fixed
@@ -202,6 +218,7 @@ committed file in your project changes.
 - Docker on this machine: Docker Engine, Docker Desktop or colima. A remote
   Docker engine is refused, and Podman is not supported.
 
+[0.1.10]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.10
 [0.1.9]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.9
 [0.1.8]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.8
 [0.1.7]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.7

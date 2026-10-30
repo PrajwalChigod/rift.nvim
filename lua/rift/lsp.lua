@@ -93,10 +93,40 @@ function M.owns_cmd(cfg, cmd)
   return true
 end
 
+--- The group Neovim's `vim.lsp.enable` puts its `FileType` autocmd in, which
+--- starts enabled configs on a buffer (0.12, `vim/lsp.lua`). Not documented,
+--- hence the fallback in `refire`.
+local ENABLE_GROUP = 'nvim.lsp.enable'
+
+--- Run the `FileType` that starts LSP clients on `buf`, and nothing else on
+--- that event.
+---
+--- The whole event re-runs ftplugins, syntax, treesitter and every autocmd
+--- the user has on it: measured at 2 ms a buffer with a bare config, on the
+--- main loop, once per server attached -- and the ftplugins set back the
+--- options the user changed with `:setlocal`. Only Neovim's own group is
+--- needed. Should Neovim rename it, the whole event still attaches, as it
+--- always did.
+---
+--- No modeline either, which the event applies again by default: that too
+--- sets back what `:setlocal` changed. `guard.release_all` does the same.
+---@param buf integer
+local function refire(buf)
+  if pcall(vim.api.nvim_get_autocmds, { group = ENABLE_GROUP }) then
+    vim.api.nvim_exec_autocmds('FileType', { group = ENABLE_GROUP, buffer = buf, modeline = false })
+    return
+  end
+  log.debug(string.format('rift: no `%s` group; re-firing every FileType autocmd', ENABLE_GROUP))
+  vim.api.nvim_exec_autocmds('FileType', { buffer = buf, modeline = false })
+end
+
 --- Re-trigger attach on buffers that are already open.
 ---
---- `vim.lsp.enable()` only attaches on the next `FileType`, so without this
---- `:RiftConnect` would do nothing until the user reopened the file.
+--- `vim.lsp.enable()` does this itself, but not enough for rift: only once
+--- `v:vim_did_enter` is set (not under `nvim -c`, which is how the tests
+--- run), and before the stale clients below are stopped, so the client it
+--- reuses for the buffer can be one of them. Without this `:RiftConnect`
+--- would do nothing until the user reopened the file.
 ---
 --- Every client of this name whose `cmd` is not the one just registered is
 --- stopped first, or that `FileType` would reuse it: Neovim reuses a client
@@ -139,7 +169,7 @@ local function refresh_open_buffers(cfg, server_name, conf)
   local filetypes = conf.filetypes or {}
   for _, buf in ipairs(vim.api.nvim_list_bufs()) do
     if vim.api.nvim_buf_is_loaded(buf) and vim.tbl_contains(filetypes, vim.bo[buf].filetype) then
-      vim.api.nvim_exec_autocmds('FileType', { buffer = buf })
+      refire(buf)
     end
   end
 end
