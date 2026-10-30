@@ -476,4 +476,65 @@ describe('rift.run', function()
       assert.is_not_nil(run.name('/Users/me/proj/', 'ty'):match('^rift%-proj%-ty%-%d+%-%x+$'))
     end)
   end)
+  describe('saved probe answers', function()
+    -- What a probe found that a later session can reuse: kept beside the
+    -- container's env files, so a recreate prunes them and `:RiftCleanup`
+    -- removes them with the rest.
+
+    it('answers what was saved for the same container and image', function()
+      run.remember(PROJECT, APP, 'requires:go', 'present')
+      assert.equals('present', run.recall(PROJECT, APP, 'requires:go'))
+    end)
+
+    it('answers nothing that was never saved', function()
+      assert.is_nil(run.recall(PROJECT, APP, 'requires:go'))
+    end)
+
+    it('keeps several answers side by side', function()
+      run.remember(PROJECT, APP, 'requires:go', 'present')
+      run.remember(PROJECT, APP, 'libc', 'gnu')
+      assert.equals('present', run.recall(PROJECT, APP, 'requires:go'))
+      assert.equals('gnu', run.recall(PROJECT, APP, 'libc'))
+    end)
+
+    it('answers nothing for another image of the same container', function()
+      -- A snapshot keeps the container id and changes the image.
+      run.remember(PROJECT, APP, 'requires:go', 'present')
+      local other = vim.tbl_extend('force', APP, { image = 'sha256:' .. string.rep('b', 64) })
+      assert.is_nil(run.recall(PROJECT, other, 'requires:go'))
+    end)
+
+    it('answers nothing for another container', function()
+      run.remember(PROJECT, APP, 'requires:go', 'present')
+      local other = vim.tbl_extend('force', APP, { id = string.rep('c', 64) })
+      assert.is_nil(run.recall(PROJECT, other, 'requires:go'))
+    end)
+
+    it("keeps them in the container's env directory, private", function()
+      run.remember(PROJECT, APP, 'libc', 'gnu')
+      local file = cache .. ENV_DIR .. '/probes.json'
+      assert.equals(1, vim.fn.filereadable(file))
+      assert.equals('rw-------', vim.fn.getfperm(file))
+    end)
+
+    it('treats a file it cannot read as nothing saved', function()
+      run.remember(PROJECT, APP, 'libc', 'gnu')
+      vim.fn.writefile({ 'not json' }, cache .. ENV_DIR .. '/probes.json')
+      assert.is_nil(run.recall(PROJECT, APP, 'libc'))
+      -- and writing replaces it
+      run.remember(PROJECT, APP, 'libc', 'musl')
+      assert.equals('musl', run.recall(PROJECT, APP, 'libc'))
+    end)
+
+    it("forget_answers() drops every container's answers for the project", function()
+      local other = vim.tbl_extend('force', APP, { id = string.rep('c', 64) })
+      run.remember(PROJECT, APP, 'libc', 'gnu')
+      run.remember(PROJECT, other, 'libc', 'gnu')
+
+      run.forget_answers(PROJECT)
+
+      assert.is_nil(run.recall(PROJECT, APP, 'libc'))
+      assert.is_nil(run.recall(PROJECT, other, 'libc'))
+    end)
+  end)
 end)

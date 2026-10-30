@@ -4,6 +4,33 @@ All notable changes to rift.nvim are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/).
 
+## [0.1.11] - 2026-10-29
+
+### Changed
+
+- Connecting starts fewer throwaway containers, so servers start sooner.
+  Each one rift ran to ask the image a question cost 130-280 ms, one after
+  another, before the server could start.
+  - Rust and C/C++ no longer ask the image for `rustc`'s sysroot or the
+    compiler's version: nothing used the answer. About 150 ms sooner.
+  - Python and Go no longer ask the interpreter or `go env` on connect: the
+    servers find the toolchain themselves. About 150 ms sooner. A missing
+    Python interpreter is no longer warned about on connect; a server that
+    needs one still refuses, and says why.
+  - What rift found that holds as long as the container and its image do
+    -- that `cargo`, `go` or `cc` is on the image's `PATH`, and which C
+    library it has -- is now saved, so the next Neovim asks nothing. About
+    300 ms sooner for Rust and C/C++, 150 ms for Go, `pyright`,
+    `basedpyright` and `ts_ls`. A recreated or rebuilt container is asked
+    again, and so is one after `:RiftInit` or `:RiftDisconnect`.
+    `:RiftCleanup` removes what was saved.
+
+### Fixed
+
+- A C library check that timed out no longer counts as a musl (Alpine)
+  image. rift now falls back to glibc, as it already did when docker could
+  not run the check.
+
 ## [0.1.10] - 2026-10-29
 
 ### Fixed
@@ -218,6 +245,7 @@ committed file in your project changes.
 - Docker on this machine: Docker Engine, Docker Desktop or colima. A remote
   Docker engine is refused, and Podman is not supported.
 
+[0.1.11]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.11
 [0.1.10]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.10
 [0.1.9]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.9
 [0.1.8]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.8

@@ -257,7 +257,8 @@ still running waits for it to finish, and says so.
         - `.rift.json`
         - the `.rift.json` line in `.git/info/exclude`
         - the project's env files, copies of its container's environment
-          that may hold secrets
+          that may hold secrets, and what rift saved about its image (which
+          tools are on its `PATH`, its C library)
         - dependency files fetched out of the bound image
         - the project's build artifacts (cargo's `target/`, for every
           platform), which can run to gigabytes
@@ -404,6 +405,8 @@ languages.python.interpreter~
         own environment, then `python3`, then `python`. An explicit path
         is taken verbatim and is the only candidate tried, so a typo is an
         error rather than a silent fallback to a different interpreter.
+        No language server rift runs reads it: `ty`, `pyright`,
+        `basedpyright` and `ruff` find the interpreter themselves.
 
 adapters.lsp.servers.<language>~
         The server, or list of servers, to attach for a language --

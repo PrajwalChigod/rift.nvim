@@ -1,11 +1,14 @@
---- Python toolchain introspection.
+--- Python.
 ---
---- Everything comes from one `-c` round trip against the image's own
---- interpreter: `sys.path`, `sys.prefix` and the version are what that
---- interpreter reports, never a path rift assembled. Missing Python is not
---- an error here — `ty` and `pyright` are self-contained binaries and do not
---- need one. Servers that do (pylsp) declare `python` in their `requires`,
---- and the preflight produces the error.
+--- Starting a server asks the image nothing (`resolve`): `ty`, `pyright` and
+--- `ruff` find the interpreter and `site-packages` themselves.
+---
+--- `introspect` is one `-c` round trip against the image's own interpreter:
+--- `sys.path`, `sys.prefix` and the version are what that interpreter
+--- reports, never a path rift assembled. For a debug adapter, which runs the
+--- program with that interpreter. Missing Python is not an error here.
+--- Servers that need it declare `python` in their `requires`, and the
+--- preflight produces the error.
 local languages = require('rift.languages')
 local log = require('rift.log')
 local run = require('rift.run')
@@ -62,11 +65,23 @@ local function parse(stdout)
   }
 end
 
+--- `env` stays empty: the interpreter is already the image's own, and
+--- PYTHONPATH additions arrive with `python_package` delivery.
+---@param _cfg table
+---@param _app table from `container.inspect`
+---@param root string host project path
+---@return table resolved partial: `env` and `info`
+function M.resolve(_cfg, _app, root)
+  return { env = {}, workdir = root, info = {} }
+end
+
+--- What the image's interpreter reports about itself.
 ---@param cfg table
 ---@param app table from `container.inspect`
 ---@param root string host project path
----@return table resolved partial: `env` and `info`
-function M.resolve(cfg, app, root)
+---@return table info `interpreter` (nil when none answered), `sys_path`,
+---  `prefix`, `version`
+function M.introspect(cfg, app, root)
   local tried = candidates(cfg, app)
 
   for _, interpreter in ipairs(tried) do
@@ -76,9 +91,7 @@ function M.resolve(cfg, app, root)
       local info = parse(stdout)
       if info then
         info.interpreter = interpreter
-        -- `env` stays empty: the interpreter is already the image's own, and
-        -- PYTHONPATH additions arrive with `python_package` delivery.
-        return { env = {}, workdir = root, info = info }
+        return info
       end
       log.debug(
         string.format(
@@ -101,7 +114,7 @@ function M.resolve(cfg, app, root)
     )
   )
 
-  return { env = {}, workdir = root, info = { interpreter = nil } }
+  return {}
 end
 
 return M

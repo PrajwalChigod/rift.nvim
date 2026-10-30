@@ -19,13 +19,8 @@ local APP = {
 }
 
 local ROOT = '/Users/me/proj'
-local SYSROOT = '/usr/local/rustup/toolchains/1.83.0-aarch64-unknown-linux-gnu'
 
 local cfg = H.cfg
-
-local index_of = H.index_of
-
-local entrypoint = H.entrypoint
 
 local stub_system = H.stub_system
 
@@ -59,46 +54,24 @@ describe('rift.languages.rust', function()
     vim.fn.delete(cache, 'rf')
   end)
 
-  it('asks the image toolchain for its sysroot', function()
+  it('asks the image nothing: cargo finds its own toolchain', function()
+    -- rust-analyzer resolves the toolchain through `cargo` on the image's
+    -- `PATH`, and the preflight already checked `cargo` is there. Nothing
+    -- read a probe of `rustc --print sysroot`, and it cost a container on
+    -- every start (~150 ms measured).
     local calls
-    calls, restore = stub_system({ { entrypoint = 'rustc', stdout = SYSROOT .. '\n' } })
+    calls, restore = stub_system({})
 
     local resolved = languages.resolve(cfg(), APP, ROOT, 'rust')
 
-    assert.equals('rustc', resolved.info.rustc)
-    assert.equals(SYSROOT, resolved.info.sysroot)
+    assert.same({}, calls)
     assert.equals('/usr/local/cargo', resolved.info.cargo_home)
     assert.equals(ROOT, resolved.workdir)
-
-    local argv = calls[1].argv
-    assert.equals('rustc', entrypoint(argv))
-    assert.is_truthy(index_of(argv, '--print'))
-    assert.equals('sysroot', argv[index_of(argv, '--print') + 1])
-  end)
-
-  it('reports no toolchain without failing when `rustc` is missing', function()
-    _, restore = stub_system({})
-
-    local resolved = languages.resolve(cfg(), APP, ROOT, 'rust')
-
-    -- Not an error: the adapter's `requires` preflight is what refuses, and
-    -- it can say which server wanted `cargo` and why.
-    assert.is_truthy(resolved)
-    assert.is_nil(resolved.info.rustc)
-    assert.is_nil(resolved.info.sysroot)
-  end)
-
-  it('treats an empty sysroot as no toolchain', function()
-    _, restore = stub_system({ { entrypoint = 'rustc', stdout = '\n' } })
-
-    local resolved = languages.resolve(cfg(), APP, ROOT, 'rust')
-
-    assert.is_nil(resolved.info.rustc)
   end)
 
   describe('the build directory', function()
     it("points cargo at a directory in rift's host cache", function()
-      _, restore = stub_system({ { entrypoint = 'rustc', stdout = SYSROOT } })
+      _, restore = stub_system({})
 
       local resolved = languages.resolve(cfg(), APP, ROOT, 'rust')
 
@@ -115,7 +88,7 @@ describe('rift.languages.rust', function()
     end)
 
     it('keys the directory by project and platform', function()
-      _, restore = stub_system({ { entrypoint = 'rustc', stdout = SYSROOT } })
+      _, restore = stub_system({})
 
       local mine = languages.resolve(cfg(), APP, ROOT, 'rust').info.extra_mounts[1].source
       languages.forget()
@@ -138,7 +111,7 @@ describe('rift.languages.rust', function()
     end)
 
     it('yields to a CARGO_TARGET_DIR the app already sets', function()
-      _, restore = stub_system({ { entrypoint = 'rustc', stdout = SYSROOT } })
+      _, restore = stub_system({})
 
       local app = with_env({ 'PATH=/usr/bin', 'CARGO_TARGET_DIR=/build/target' })
       local resolved = languages.resolve(cfg(), app, ROOT, 'rust')
@@ -151,7 +124,7 @@ describe('rift.languages.rust', function()
     end)
 
     it('is writable by a container running as another uid', function()
-      _, restore = stub_system({ { entrypoint = 'rustc', stdout = SYSROOT } })
+      _, restore = stub_system({})
 
       local source = languages.resolve(cfg(), APP, ROOT, 'rust').info.extra_mounts[1].source
       local mode = assert(vim.uv.fs_stat(source)).mode

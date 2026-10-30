@@ -1635,6 +1635,24 @@ describe('rift.session', function()
       session.disconnect(root)
       assert.equals('myapp-app-1', config.load(root).container.name)
     end)
+
+    it("drops what rift worked out about the project's image, saved answers too", function()
+      -- With the root: the probe answers saved on disk for later sessions
+      -- go as well, so the next connect asks the image again.
+      write_config(bound_config())
+      assert.is_true(session.connect(root))
+      local forgot = {}
+      local original = lsp.forget
+      lsp.forget = function(r)
+        forgot[#forgot + 1] = r or 'no root'
+        return original(r)
+      end
+
+      session.disconnect(root)
+      lsp.forget = original
+
+      assert.same({ root }, forgot)
+    end)
   end)
 
   describe('snapshot()', function()
@@ -2332,6 +2350,27 @@ describe('rift.session', function()
   end)
 
   describe('init()', function()
+    it("drops what rift worked out about the project's image, saved answers too", function()
+      write_config({ version = 1 })
+      container.discover = function()
+        return app_table(), nil
+      end
+      session.connect = function()
+        return true
+      end
+      local forgot = {}
+      local original = lsp.forget
+      lsp.forget = function(r)
+        forgot[#forgot + 1] = r or 'no root'
+        return original(r)
+      end
+
+      session.init(nil, root)
+      lsp.forget = original
+
+      assert.same({ root }, forgot)
+    end)
+
     it('writes the binding, preferring the compose service over the name', function()
       write_config({ version = 1 })
       container.discover = function()

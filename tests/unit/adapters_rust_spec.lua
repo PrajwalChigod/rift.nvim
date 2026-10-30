@@ -242,6 +242,37 @@ describe('rift.adapters.lsp.rust_analyzer', function()
       restore()
     end)
 
+    it('treats a probe that timed out as could not tell', function()
+      -- 124 is the timeout's code, not the loader's: no evidence of musl.
+      local app, restore = image_answering(124, 'f')
+      assert.equals('gnu', provision.libc(cfg(), app, ROOT))
+      restore()
+    end)
+
+    it('saves its answer, and a later session asks the image nothing', function()
+      local app, restore = image_answering(1, '1')
+      assert.equals('musl', provision.libc(cfg(), app, ROOT))
+      restore()
+
+      provision.forget() -- a new Neovim: no memo, the same cache
+      local calls, restore_stub = H.stub_system({})
+      assert.equals('musl', provision.libc(cfg(), app, ROOT))
+      restore_stub()
+      assert.same({}, calls)
+    end)
+
+    it('saves nothing it could not tell', function()
+      local app, restore = image_answering(125, '2')
+      assert.equals('gnu', provision.libc(cfg(), app, ROOT))
+      restore()
+
+      provision.forget()
+      local calls, restore_stub = H.stub_system({})
+      provision.libc(cfg(), app, ROOT)
+      restore_stub()
+      assert.equals(1, #calls)
+    end)
+
     it('asks once per image, then answers from memory', function()
       local app, restore = image_answering(1, 'e')
       assert.equals('musl', provision.libc(cfg(), app, ROOT))

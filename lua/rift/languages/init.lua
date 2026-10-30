@@ -1,10 +1,20 @@
---- Language registry: one module per language, each introspecting the
---- toolchain **inside a throwaway tooling container** and returning a
---- generic `resolved` table.
+--- Language registry: one module per language, each returning a generic
+--- `resolved` table.
+---
+--- Two questions, kept apart because one is asked on every server start and
+--- the other almost never:
+---
+--- * `resolve`: what starting a server needs -- environment, mounts, the
+---   compilation database. Answered on the host wherever it can be, because a
+---   probe container costs 130-280 ms. JavaScript is the one language that
+---   probes here: the project's TypeScript decides which server runs.
+--- * `introspect`: what the image's toolchain says about itself -- the
+---   interpreter and `sys.path`, `go env`. For whoever reads it (a debug
+---   adapter), never on the LSP path.
 ---
 --- Nothing here knows about a language server. Adapters consume `resolved`;
---- they never introspect for themselves, and no value in it is ever guessed
---- host-side — every fact came out of the toolchain's own mouth, through
+--- they never introspect for themselves, and no toolchain fact is ever
+--- guessed host-side -- it comes out of the toolchain's own mouth, through
 --- `run.probe`.
 local M = {}
 
@@ -62,23 +72,35 @@ end
 --- `<container id>\0<image id>\0<language>\0<root>`.
 ---
 --- A probe costs a container, and `lsp.attach` runs once per *server*: with
---- `ty` and `ruff` on one project that is the same `sys.path` question asked
---- twice, and the JavaScript version rule asks a third time before it even
---- picks a server. Keyed on what the answer depends on: the image, and the
---- container's mounts, which a recreate can change while the image stays
+--- `tsc` and `biome` on one project that is the same TypeScript question
+--- asked twice, and the JavaScript version rule asks a third time before it
+--- even picks a server. Keyed on what the answer depends on: the image, and
+--- the container's mounts, which a recreate can change while the image stays
 --- (a `node_modules` volume added to the Compose file). A rebuild or a
 --- recreate changes the key and retires the entry by itself; a snapshot
 --- keeps the id and changes the image.
 local resolved_cache = {}
 
+--- `introspect` answers, keyed like `resolved_cache`.
+local introspected_cache = {}
+
+---@param app table
+---@param root string
+---@param name string
+---@return string
+local function cache_key(app, root, name)
+  return table.concat({ tostring(app.id), tostring(app.image), name, root }, '\0')
+end
+
 --- Drop the memoised resolutions so the next attach probes again. Called
 --- alongside `adapters.forget()` and `lsp.forget()`.
 function M.forget()
   resolved_cache = {}
+  introspected_cache = {}
 end
 
---- Introspect `name`'s toolchain in `app` and return `resolved`, with the
---- defaults every adapter can rely on filled in.
+--- What starting a server for `name` needs, with the defaults every adapter
+--- can rely on filled in. Costs no container except for JavaScript.
 ---@param cfg table
 ---@param app table
 ---@param root string host project path
@@ -91,7 +113,7 @@ function M.resolve(cfg, app, root, name)
     return nil, err
   end
 
-  local key = table.concat({ tostring(app.id), tostring(app.image), name, root }, '\0')
+  local key = cache_key(app, root, name)
   if resolved_cache[key] then
     return vim.deepcopy(resolved_cache[key]), nil
   end
@@ -106,6 +128,37 @@ function M.resolve(cfg, app, root, name)
   }
   resolved_cache[key] = out
   return vim.deepcopy(out), nil
+end
+
+--- `resolve`, plus what the image's toolchain says about itself, merged into
+--- `info`: Python's interpreter, `sys.path` and version, Go's `go env`. A
+--- language with nothing to ask answers what `resolve` does.
+---
+--- One probe container per language and container for the session.
+---@param cfg table
+---@param app table
+---@param root string host project path
+---@param name string language name
+---@return rift.Resolved? resolved
+---@return string? err set only when the language has no module
+function M.introspect(cfg, app, root, name)
+  local resolved, err = M.resolve(cfg, app, root, name)
+  if not resolved then
+    return nil, err
+  end
+
+  local mod = M.get(name)
+  if not mod or type(mod.introspect) ~= 'function' then
+    return resolved, nil
+  end
+
+  local key = cache_key(app, root, name)
+  if not introspected_cache[key] then
+    introspected_cache[key] = mod.introspect(cfg, app, root) or {}
+  end
+
+  resolved.info = vim.tbl_extend('force', resolved.info, vim.deepcopy(introspected_cache[key]))
+  return resolved, nil
 end
 
 --- The servers a language would attach by default, when the language itself
