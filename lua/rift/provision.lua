@@ -212,6 +212,11 @@ local MUSL_LOADER = {
 --- Which C library the image provides, keyed by image id.
 local libc_cache = {}
 
+--- Drop the memoised C library answers. `lsp.forget` calls it.
+function M.forget()
+  libc_cache = {}
+end
+
 --- `"musl"` or `"gnu"`: which C library `app`'s image provides.
 ---
 --- Asked because "prefer the musl asset, it is static" is not true of every
@@ -225,9 +230,14 @@ local libc_cache = {}
 --- anything, and every other code means the loader was there and ran. musl's
 --- loader exits **1** on `--version`, so success is the wrong signal.
 ---
---- glibc is the fallback for "could not tell": it is what every mainstream
---- base image ships, and an image with no libc at all has no toolchain
---- either, which the adapter's `requires` preflight has already refused.
+--- glibc is the fallback for "could not tell" -- docker failing, or the
+--- probe timing out (`run.answered`): it is what every mainstream base image
+--- ships, and an image with no libc at all has no toolchain either, which
+--- the adapter's `requires` preflight has already refused.
+---
+--- A real answer is also saved on disk for this container and image
+--- (`run.remember`), so a later Neovim asks nothing. "Could not tell" is not
+--- saved.
 ---@param cfg table
 ---@param app table from `container.inspect`
 ---@param root string host project path, for the probe container
@@ -238,14 +248,22 @@ function M.libc(cfg, app, root)
     return libc_cache[key]
   end
 
+  local saved = run.recall(root, app, 'libc')
+  if saved == 'musl' or saved == 'gnu' then
+    log.debug(string.format('rift: image %s provides %s libc (saved)', key, saved))
+    libc_cache[key] = saved
+    return saved
+  end
+
   local platform = M.platform(app)
   local loader = platform and MUSL_LOADER[platform.arch]
 
   local answer = 'gnu'
   if loader then
     local _, _, code = run.probe(cfg, app, root, loader, { '--version' })
-    if code ~= nil and code ~= 127 and code ~= 125 then
-      answer = 'musl'
+    if run.answered(code) then
+      answer = code == 127 and 'gnu' or 'musl'
+      run.remember(root, app, 'libc', answer)
     end
   end
 

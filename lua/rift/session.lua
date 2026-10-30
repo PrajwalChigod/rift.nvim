@@ -1364,7 +1364,7 @@ function M.disconnect(root)
   locations.teardown()
   guard.on_enable(nil)
   adapters.forget()
-  lsp.forget()
+  lsp.forget(root)
   state = nil
   retry = new_retry()
   reported = {}
@@ -1705,7 +1705,7 @@ function M.init(name, root)
   end
 
   adapters.forget()
-  lsp.forget()
+  lsp.forget(root)
 
   if name and name ~= '' then
     adopt_ref(cfg, root, name)

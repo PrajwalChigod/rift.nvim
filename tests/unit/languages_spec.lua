@@ -202,6 +202,55 @@ describe('rift.languages', function()
     end)
   end)
 
+  describe('introspect()', function()
+    it('adds what the toolchain reports to what resolve() knows', function()
+      restore = select(2, stub_system({ { entrypoint = 'python3', stdout = PY_JSON } }))
+
+      local resolved = languages.introspect(cfg(), APP, ROOT, 'python')
+
+      assert.equals('python', resolved.language)
+      assert.equals(ROOT, resolved.workdir)
+      assert.equals('python3', resolved.info.interpreter)
+    end)
+
+    it('asks once per container, then answers from memory', function()
+      local calls
+      calls, restore = stub_system({ { entrypoint = 'python3', stdout = PY_JSON } })
+
+      languages.introspect(cfg(), APP, ROOT, 'python')
+      languages.introspect(cfg(), APP, ROOT, 'python')
+
+      assert.equals(1, #calls)
+    end)
+
+    it('asks again after forget()', function()
+      local calls
+      calls, restore = stub_system({ { entrypoint = 'python3', stdout = PY_JSON } })
+
+      languages.introspect(cfg(), APP, ROOT, 'python')
+      languages.forget()
+      languages.introspect(cfg(), APP, ROOT, 'python')
+
+      assert.equals(2, #calls)
+    end)
+
+    it('is resolve() for a language with nothing to ask', function()
+      local calls
+      calls, restore = stub_system({})
+
+      local resolved = languages.introspect(cfg(), APP, ROOT, 'rust')
+
+      assert.same({}, calls)
+      assert.same(languages.resolve(cfg(), APP, ROOT, 'rust'), resolved)
+    end)
+
+    it('reports an unknown language instead of throwing', function()
+      local resolved, err = languages.introspect(cfg(), APP, ROOT, 'cobol')
+      assert.is_nil(resolved)
+      assert.is_truthy(err:find('cobol', 1, true))
+    end)
+  end)
+
   describe('warnings()', function()
     it('is empty for a language that has nothing to say', function()
       restore = select(2, stub_system({ { entrypoint = 'python3', stdout = PY_JSON } }))
@@ -244,11 +293,25 @@ describe('rift.languages.python', function()
     vim.fn.delete(cache, 'rf')
   end)
 
-  it('probes python3 with the JSON payload and parses the answer', function()
+  it('asks the image nothing to start a server', function()
+    -- `ty`, `pyright` and `ruff` resolve imports themselves, and nothing on
+    -- the LSP path read the interpreter's answer, which cost a container on
+    -- every start (~150 ms measured). `introspect` asks when something does.
     local calls
     calls, restore = stub_system({ { entrypoint = 'python3', stdout = PY_JSON } })
 
     local resolved = languages.resolve(cfg(), APP, ROOT, 'python')
+
+    assert.same({}, calls)
+    assert.same({}, resolved.env)
+    assert.same({}, resolved.info)
+  end)
+
+  it('probes python3 with the JSON payload and parses the answer', function()
+    local calls
+    calls, restore = stub_system({ { entrypoint = 'python3', stdout = PY_JSON } })
+
+    local resolved = languages.introspect(cfg(), APP, ROOT, 'python')
 
     assert.equals(1, #calls)
     local argv = calls[1].argv
@@ -276,7 +339,7 @@ describe('rift.languages.python', function()
       { entrypoint = 'python', stdout = PY_JSON },
     })
 
-    local resolved = languages.resolve(cfg(), APP, ROOT, 'python')
+    local resolved = languages.introspect(cfg(), APP, ROOT, 'python')
 
     assert.equals(2, #calls)
     assert.equals('python', resolved.info.interpreter)
@@ -286,7 +349,7 @@ describe('rift.languages.python', function()
     local calls
     calls, restore = stub_system({ { entrypoint = '/opt/venv/bin/python', stdout = PY_JSON } })
 
-    local resolved = languages.resolve(cfg(), with_venv('/opt/venv'), ROOT, 'python')
+    local resolved = languages.introspect(cfg(), with_venv('/opt/venv'), ROOT, 'python')
 
     assert.equals(1, #calls)
     assert.equals('/opt/venv/bin/python', entrypoint(calls[1].argv))
@@ -300,7 +363,7 @@ describe('rift.languages.python', function()
       { entrypoint = 'python3', stdout = PY_JSON },
     })
 
-    local resolved = languages.resolve(cfg(), with_venv('/opt/venv'), ROOT, 'python')
+    local resolved = languages.introspect(cfg(), with_venv('/opt/venv'), ROOT, 'python')
 
     assert.equals(2, #calls)
     assert.equals('python3', resolved.info.interpreter)
@@ -311,7 +374,7 @@ describe('rift.languages.python', function()
     calls, restore = stub_system({ { entrypoint = '/usr/bin/python3.9', code = 127 } })
 
     local conf = cfg({ languages = { python = { interpreter = '/usr/bin/python3.9' } } })
-    local resolved = languages.resolve(conf, with_venv('/opt/venv'), ROOT, 'python')
+    local resolved = languages.introspect(conf, with_venv('/opt/venv'), ROOT, 'python')
 
     assert.equals(1, #calls)
     assert.equals('/usr/bin/python3.9', entrypoint(calls[1].argv))
@@ -323,7 +386,7 @@ describe('rift.languages.python', function()
     calls, restore = stub_system({ { entrypoint = 'python3', stdout = PY_JSON } })
 
     local conf = cfg({ languages = { python = { interpreter = 'auto' } } })
-    languages.resolve(conf, APP, ROOT, 'python')
+    languages.introspect(conf, APP, ROOT, 'python')
 
     assert.equals('python3', entrypoint(calls[1].argv))
   end)
@@ -335,7 +398,7 @@ describe('rift.languages.python', function()
       { entrypoint = 'python', code = 127 },
     })
 
-    local resolved, err = languages.resolve(cfg(), APP, ROOT, 'python')
+    local resolved, err = languages.introspect(cfg(), APP, ROOT, 'python')
 
     assert.equals(2, #calls)
     assert.is_nil(err)
@@ -355,7 +418,7 @@ describe('rift.languages.python', function()
       { entrypoint = 'python', stdout = PY_JSON },
     })
 
-    local resolved = languages.resolve(cfg(), APP, ROOT, 'python')
+    local resolved = languages.introspect(cfg(), APP, ROOT, 'python')
 
     assert.equals(2, #calls)
     assert.equals('python', resolved.info.interpreter)

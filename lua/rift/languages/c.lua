@@ -1,8 +1,7 @@
---- C toolchain introspection, shared with C++ (`languages/cpp.lua` sets the
---- compiler and inherits everything else).
+--- C and C++, shared (`languages/cpp.lua` sets the language and inherits
+--- everything else).
 ---
---- Two facts matter here, and neither comes from the toolchain the way
---- Python's `sys.path` or Go's `GOMODCACHE` do:
+--- Two facts matter here, and neither needs a container:
 ---
 --- **Where the compilation database is.** clangd resolves every include and
 --- every flag through `compile_commands.json`. Without one it falls back to
@@ -14,14 +13,10 @@
 --- **Where the background index goes.** See `index_dir`.
 local log = require('rift.log')
 local provision = require('rift.provision')
-local run = require('rift.run')
 
 local M = {}
 
 M.name = 'c'
-
---- The compiler this module probes. `cpp.lua` overrides it.
-M.compiler = 'cc'
 
 --- Where a compilation database is conventionally generated, relative to the
 --- project root. CMake writes it to the build directory; `bear` and meson
@@ -77,18 +72,19 @@ local function compile_commands(cfg, lang, root)
   return nil
 end
 
---- The shared implementation, parameterised by the compiler to ask about.
+--- The shared implementation, parameterised by the language.
 ---
 --- Explicit rather than read off `M`, because `cpp.lua` copies these
 --- functions and they would still close over *this* module's table -- so a
---- `M.compiler` here would always say `cc`, however the caller was reached.
+--- `M.name` here would always say `c`, however the caller was reached.
+---
+--- Asks the image nothing. A `cc --version` probe used to record the
+--- compiler, which nothing read; it cost a container on every start.
 ---@param lang string `c` or `cpp`
----@param compiler string
 ---@param cfg table
----@param app table from `container.inspect`
 ---@param root string host project path
 ---@return table resolved partial: `env` and `info`
-function M.resolve_for(lang, compiler, cfg, app, root)
+function M.resolve_for(lang, cfg, root)
   local info = {
     compile_commands = compile_commands(cfg, lang, root),
     extra_mounts = {
@@ -109,26 +105,17 @@ function M.resolve_for(lang, compiler, cfg, app, root)
     )
   end
 
-  local stdout, err = run.probe(cfg, app, root, compiler, { '--version' })
-  if stdout then
-    info.compiler = compiler
-    -- First line, which is where every cc/c++ puts its identity.
-    info.compiler_version = vim.trim((stdout:gsub('\n.*', '')))
-  else
-    log.debug(string.format('rift: %s probe failed: %s', compiler, tostring(err)))
-  end
-
   -- `env` stays empty: clangd takes its flags from the compilation database
   -- and its own builtin headers from the mount.
   return { env = {}, workdir = root, info = info }
 end
 
 ---@param cfg table
----@param app table
+---@param _app table
 ---@param root string
 ---@return table
-function M.resolve(cfg, app, root)
-  return M.resolve_for(M.name, M.compiler, cfg, app, root)
+function M.resolve(cfg, _app, root)
+  return M.resolve_for(M.name, cfg, root)
 end
 
 return M

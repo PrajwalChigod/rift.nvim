@@ -3,6 +3,7 @@
 --- the app container's inspect table; this module turns that clone spec into
 --- an argv and writes the env file it points at.
 local docker = require('rift.docker')
+local log = require('rift.log')
 
 local M = {}
 
@@ -295,6 +296,104 @@ function M.envfile(_cfg, app, extra, opts)
     error(string.format('rift: failed to write env file %s: %s', path, err))
   end
   return path
+end
+
+--- Probe answers kept between sessions: one file per project and container,
+--- beside that container's env files (a dot keeps it from ever being one).
+--- So a recreate prunes it with them (`session`'s `prune_env`) and
+--- `:RiftCleanup` removes it with them, and nothing else has to know.
+local ANSWERS = 'probes.json'
+
+--- Whether a probe's exit code is the image's answer: anything but docker
+--- failing to run it (125) or the timeout (124). An answer that is not the
+--- image's is never saved -- a later session asks again.
+---@param code integer?
+---@return boolean
+function M.answered(code)
+  return code ~= nil and code ~= 124 and code ~= 125
+end
+
+---@param root string
+---@param app table
+---@return string? path nil when there is nothing to key the answers on
+local function answers_path(root, app)
+  -- `provision` falls back to the cache directory when it has no project;
+  -- answers saved there would belong to no project and never be cleaned up.
+  if type(app) ~= 'table' or not app.id or not app.image or root == M.cache_dir() then
+    return nil
+  end
+  return M.env_dir(root, app.id) .. '/' .. ANSWERS
+end
+
+--- The answers saved for `image`. An unreadable file, or one written for
+--- another image -- a snapshot keeps the container id and changes the image
+--- -- is no answers.
+---@param path string
+---@param image string
+---@return table<string, string>
+local function read_answers(path, image)
+  local fd = io.open(path, 'r')
+  if not fd then
+    return {}
+  end
+  local body = fd:read('*a')
+  fd:close()
+
+  local ok, decoded = pcall(vim.json.decode, body)
+  if not ok or type(decoded) ~= 'table' or decoded.image ~= image then
+    return {}
+  end
+  return type(decoded.answers) == 'table' and decoded.answers or {}
+end
+
+--- What a probe of `app` found under `key` in an earlier session, or nil.
+---
+--- For answers that hold as long as the container and its image do: a
+--- binary on the image's `PATH`, its C library. A probe container costs
+--- 130-280 ms, and the same question asked on every start adds up.
+---@param root string host project path
+---@param app table from `container.inspect`
+---@param key string
+---@return string?
+function M.recall(root, app, key)
+  local path = answers_path(root, app)
+  if not path then
+    return nil
+  end
+  local value = read_answers(path, app.image)[key]
+  return type(value) == 'string' and value or nil
+end
+
+--- Save `value` under `key` for `app`, for `recall` in a later session.
+--- Best effort: a write that fails costs that session's probe again, not
+--- the attach.
+---@param root string host project path
+---@param app table from `container.inspect`
+---@param key string
+---@param value string
+function M.remember(root, app, key, value)
+  local path = answers_path(root, app)
+  if not path then
+    return
+  end
+  local answers = read_answers(path, app.image)
+  answers[key] = value
+
+  local ok, err = pcall(M.mkdir, vim.fs.dirname(path))
+  if ok then
+    ok, err = write_private(path, vim.json.encode({ image = app.image, answers = answers }))
+  end
+  if not ok then
+    log.debug(string.format('rift: could not save %s: %s', path, tostring(err)))
+  end
+end
+
+--- Drop the answers saved for every container of `root`.
+---@param root string host project path
+function M.forget_answers(root)
+  for _, file in ipairs(vim.fn.glob(M.env_dir(root) .. '/*/' .. ANSWERS, true, true)) do
+    vim.fn.delete(file)
+  end
 end
 
 --- Build the argv for a one-shot **builder** container: an arbitrary image,

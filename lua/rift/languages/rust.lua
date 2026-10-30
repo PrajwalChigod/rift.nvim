@@ -1,19 +1,15 @@
---- Rust toolchain introspection.
+--- Rust.
 ---
---- One `rustc --print sysroot` round trip against the image's own toolchain.
---- It is the only question worth a container here: rust-analyzer resolves
---- the crate graph through `cargo` on the image's `PATH`, so there is no
---- path list to assemble and nothing for rift to tell it about dependencies.
----
---- A missing `rustc` is **not** an error here. `cargo` is what the server
---- actually needs, and the preflight in `lsp.lua` is what refuses -- it
---- knows which server wanted it and why, and can say so in one message.
+--- Asks the image nothing. rust-analyzer resolves the crate graph through
+--- `cargo` on the image's `PATH`, so there is no path list to assemble and
+--- nothing for rift to tell it about dependencies, and the preflight in
+--- `lsp.lua` is what refuses an image without `cargo` -- it knows which
+--- server wanted it and why. A `rustc --print sysroot` probe used to record
+--- the sysroot, which nothing read; it cost a container on every start.
 ---
 --- What this module does own is the **build directory**, below.
 local languages = require('rift.languages')
-local log = require('rift.log')
 local provision = require('rift.provision')
-local run = require('rift.run')
 
 local M = {}
 
@@ -57,11 +53,11 @@ local function target_dir(app, root)
   return provision.project_dir('target', root, (app.platform or 'unknown'):gsub('/', '-'))
 end
 
----@param cfg table
+---@param _cfg table
 ---@param app table from `container.inspect`
 ---@param root string host project path
 ---@return table resolved partial: `env` and `info`
-function M.resolve(cfg, app, root)
+function M.resolve(_cfg, app, root)
   local info = { cargo_home = languages.env(app, 'CARGO_HOME') }
   local env = {}
 
@@ -73,19 +69,6 @@ function M.resolve(cfg, app, root)
   else
     info.target_dir = languages.env(app, 'CARGO_TARGET_DIR')
     info.extra_mounts = {}
-  end
-
-  local stdout, err = run.probe(cfg, app, root, 'rustc', { '--print', 'sysroot' })
-  if stdout then
-    local sysroot = vim.trim(stdout)
-    if sysroot ~= '' then
-      info.rustc = 'rustc'
-      info.sysroot = sysroot
-    else
-      log.debug('rift: `rustc --print sysroot` printed nothing')
-    end
-  else
-    log.debug('rift: rustc probe failed: ' .. tostring(err))
   end
 
   return { env = env, workdir = root, info = info }

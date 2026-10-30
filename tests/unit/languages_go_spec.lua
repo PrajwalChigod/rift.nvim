@@ -57,11 +57,25 @@ describe('rift.languages.go', function()
     vim.fn.delete(cache, 'rf')
   end)
 
-  it('asks the image toolchain for the variables it records', function()
+  it('asks the image nothing to start a server', function()
+    -- gopls finds the toolchain itself, and nothing on the LSP path read the
+    -- `go env` answer, which cost a container on every start (~140 ms
+    -- measured). `introspect` asks when something does.
     local calls
     calls, restore = stub_system({ { entrypoint = 'go', stdout = GO_JSON } })
 
     local resolved = languages.resolve(cfg(), APP, ROOT, 'go')
+
+    assert.same({}, calls)
+    assert.same({}, resolved.env)
+    assert.same({}, resolved.info)
+  end)
+
+  it('asks the image toolchain for the variables it records', function()
+    local calls
+    calls, restore = stub_system({ { entrypoint = 'go', stdout = GO_JSON } })
+
+    local resolved = languages.introspect(cfg(), APP, ROOT, 'go')
 
     assert.equals('go', resolved.info.go)
     assert.equals('/go/pkg/mod', resolved.info.gomodcache)
@@ -82,7 +96,7 @@ describe('rift.languages.go', function()
   it('adds no environment of its own: the image env already carries it', function()
     _, restore = stub_system({ { entrypoint = 'go', stdout = GO_JSON } })
 
-    local resolved = languages.resolve(cfg(), APP, ROOT, 'go')
+    local resolved = languages.introspect(cfg(), APP, ROOT, 'go')
 
     assert.same({}, resolved.env)
     assert.equals(ROOT, resolved.workdir)
@@ -91,7 +105,7 @@ describe('rift.languages.go', function()
   it('reports no toolchain without failing when `go` is missing', function()
     _, restore = stub_system({})
 
-    local resolved = languages.resolve(cfg(), APP, ROOT, 'go')
+    local resolved = languages.introspect(cfg(), APP, ROOT, 'go')
 
     -- Not an error: the adapter's `requires` preflight is what refuses, and
     -- it can say which server wanted `go` and why.
@@ -102,7 +116,7 @@ describe('rift.languages.go', function()
   it('treats output that is not `go env -json` as no toolchain', function()
     _, restore = stub_system({ { entrypoint = 'go', stdout = 'go version go1.25.1 linux/arm64' } })
 
-    local resolved = languages.resolve(cfg(), APP, ROOT, 'go')
+    local resolved = languages.introspect(cfg(), APP, ROOT, 'go')
 
     assert.is_nil(resolved.info.go)
   end)
@@ -111,7 +125,7 @@ describe('rift.languages.go', function()
     _, restore =
       stub_system({ { entrypoint = 'go', stdout = vim.json.encode({ GOPATH = '/go' }) } })
 
-    local resolved = languages.resolve(cfg(), APP, ROOT, 'go')
+    local resolved = languages.introspect(cfg(), APP, ROOT, 'go')
 
     assert.is_nil(resolved.info.go)
   end)
@@ -124,7 +138,7 @@ describe('rift.languages.go', function()
       },
     })
 
-    local resolved = languages.resolve(cfg(), APP, ROOT, 'go')
+    local resolved = languages.introspect(cfg(), APP, ROOT, 'go')
 
     assert.equals('/usr/local/go', resolved.info.goroot)
     assert.is_nil(resolved.info.goflags)

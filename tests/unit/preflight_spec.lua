@@ -182,7 +182,7 @@ describe('rift.lsp requires preflight', function()
     assert.is_truthy(msg:match('runtime%-only build stage'), msg)
   end)
 
-  it('gates the language probe and provisioning, not just provisioning', function()
+  it('costs one container when it refuses, and starts nothing after it', function()
     local calls
     calls, restore = stub_system({ compose = COMPOSE_PS })
 
@@ -190,12 +190,13 @@ describe('rift.lsp requires preflight', function()
 
     assert.is_not.equals('provisioning reached', errors[1])
 
-    -- `go env -json` is the language probe. An image with no `go` cannot
-    -- answer it either, so running it would cost a container to learn
-    -- nothing the preflight had not already established.
-    for _, call in ipairs(calls) do
-      assert.is_false(vim.tbl_contains(call.argv, '-json'), 'the language probe still ran')
-    end
+    -- The preflight's own `go version`, and no other container: an image
+    -- with no `go` can answer nothing else either.
+    local runs = vim.tbl_filter(function(call)
+      return vim.tbl_contains(call.argv, 'run')
+    end, calls)
+    assert.equals(1, #runs)
+    assert.equals('go', entrypoint(runs[1].argv))
   end)
 
   it('suggests the sibling compose services', function()
@@ -294,6 +295,74 @@ describe('rift.lsp requires preflight', function()
       end
     end
     assert.equals(2, probes)
+  end)
+
+  --- How many times `go version` ran.
+  ---@param calls table[]
+  ---@return integer
+  local function go_probes(calls)
+    local n = 0
+    for _, call in ipairs(calls) do
+      if entrypoint(call.argv) == 'go' then
+        n = n + 1
+      end
+    end
+    return n
+  end
+
+  it('saves a present bin, and a later session asks the image nothing', function()
+    -- A new Neovim starts with no memo. `go` is in the image as long as the
+    -- container and its image are the same ones: ~150 ms saved per start.
+    local calls
+    calls, restore = stub_system({ go = { code = 0 }, compose = COMPOSE_PS })
+
+    local requires = { { bin = 'go', why = 'it runs `go list`' } }
+    attach(cfg(), APP, requires)
+    lsp.forget() -- the session's memo, not what is on disk
+    local _, errors = attach(cfg(), APP, requires)
+
+    assert.equals(1, go_probes(calls))
+    assert.equals('provisioning reached', errors[1])
+  end)
+
+  it('asks again for a missing bin: a refusal is never saved', function()
+    local calls
+    calls, restore = stub_system({ compose = COMPOSE_PS })
+
+    local requires = { { bin = 'go', why = 'it runs `go list`' } }
+    attach(cfg(), APP, requires)
+    lsp.forget()
+    attach(cfg(), APP, requires)
+
+    assert.equals(2, go_probes(calls))
+  end)
+
+  it('saves nothing docker could not answer', function()
+    -- 125 lets the attach through (see above), but it is not evidence that
+    -- `go` is there, so a later session asks again.
+    local calls
+    calls, restore = stub_system({ go = { code = 125 }, compose = COMPOSE_PS })
+
+    local requires = { { bin = 'go', why = 'it runs `go list`' } }
+    attach(cfg(), APP, requires)
+    lsp.forget()
+    attach(cfg(), APP, requires)
+
+    assert.equals(2, go_probes(calls))
+  end)
+
+  it('forget(root) drops the saved answers too', function()
+    -- `:RiftInit` and `:RiftDisconnect`: the developer asking rift to work it
+    -- out again.
+    local calls
+    calls, restore = stub_system({ go = { code = 0 }, compose = COMPOSE_PS })
+
+    local requires = { { bin = 'go', why = 'it runs `go list`' } }
+    attach(cfg(), APP, requires)
+    lsp.forget(ROOT)
+    attach(cfg(), APP, requires)
+
+    assert.equals(2, go_probes(calls))
   end)
 
   it('costs nothing for an adapter that requires nothing', function()

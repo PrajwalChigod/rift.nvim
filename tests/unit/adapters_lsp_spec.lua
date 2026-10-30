@@ -1016,18 +1016,19 @@ describe('rift.lsp', function()
     assert.equals('/opt/rift', lsp.attached.clangd.mounts[1].dst)
   end)
 
-  it('resolves the language before injecting, in the image', function()
+  it('starts ty without a probe container first', function()
+    -- Nothing `ty` needs comes from asking the image: no `requires`, no
+    -- libc-sensitive build, and the interpreter's answer is not read.
     place_binary()
     stub_system()
     stub_lsp()
 
-    lsp.attach(cfg(), APP, ROOT, 'ty')
+    assert.is_true(lsp.attach(cfg(), APP, ROOT, 'ty'))
 
     local probes = vim.tbl_filter(function(argv)
-      return vim.tbl_contains(argv, '-c')
+      return vim.tbl_contains(argv, 'rift.kind=probe')
     end, calls.system)
-    assert.equals(1, #probes)
-    assert.equals('python3', probes[1][index_of(probes[1], '--entrypoint') + 1])
+    assert.same({}, probes)
   end)
 
   it('lets a .rift.json pin beat the version the adapter derives from the project', function()

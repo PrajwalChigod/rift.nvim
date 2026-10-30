@@ -345,12 +345,19 @@ end
 --- servers requiring the same `go` share one probe.
 local probed = {}
 
---- Drop the memoised preflight results, so the next attach probes again.
---- `:RiftInit` and `:RiftDisconnect` call it alongside `adapters.forget()`:
---- both are the developer saying "work this out again".
-function M.forget()
+--- Drop the memoised preflight and libc results, so the next attach probes
+--- again. `:RiftInit` and `:RiftDisconnect` call it alongside
+--- `adapters.forget()`, with the project's root: both are the developer
+--- saying "work this out again", which includes what was saved on disk for
+--- later sessions. Without `root` only this session's memo goes.
+---@param root string?
+function M.forget(root)
   probed = {}
   require('rift.languages').forget()
+  provision.forget()
+  if root then
+    run.forget_answers(root)
+  end
 end
 
 --- Other compose services the developer could bind instead.
@@ -431,7 +438,12 @@ end
 --- the attach for it would turn one problem into two.
 ---
 --- Memoised per image and bin; `:checkhealth rift.lsp` asks the same
---- question through here, so after a connect it costs no container.
+--- question through here, so after a connect it costs no container. A bin
+--- that is there is also saved on disk for this container and image
+--- (`run.remember`), so a later Neovim asks nothing: the answer holds until
+--- the container is recreated or rebuilt, which changes the key. A refusal
+--- is never saved -- the image is asked again -- and nor is an answer docker
+--- could not give (`run.answered`).
 ---@param cfg table
 ---@param app table
 ---@param root string
@@ -442,12 +454,21 @@ function M.requirement(cfg, app, root, bin)
   local cached = probed[key]
 
   if cached == nil then
-    local _, perr = run.probe(cfg, app, root, bin, { 'version' })
-    cached = { reason = (perr == 'missing' or perr == 'not-executable') and perr or nil }
+    local saved = 'requires:' .. bin
+    if run.recall(root, app, saved) == 'present' then
+      cached = {}
+      log.debug(string.format('rift: preflight `%s` in %s: present (saved)', bin, app.image))
+    else
+      local _, perr, code = run.probe(cfg, app, root, bin, { 'version' })
+      cached = { reason = (perr == 'missing' or perr == 'not-executable') and perr or nil }
+      if not cached.reason and run.answered(code) then
+        run.remember(root, app, saved, 'present')
+      end
+      log.debug(
+        string.format('rift: preflight `%s` in %s: %s', bin, app.image, cached.reason or 'present')
+      )
+    end
     probed[key] = cached
-    log.debug(
-      string.format('rift: preflight `%s` in %s: %s', bin, app.image, cached.reason or 'present')
-    )
   end
 
   return cached.reason

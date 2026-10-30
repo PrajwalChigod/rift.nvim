@@ -205,35 +205,18 @@ describe('rift.languages.c', function()
     end)
   end)
 
-  describe('the compiler probe', function()
-    it('records the first line of what the image reports', function()
-      _, restore = stub_system({
-        { entrypoint = 'cc', stdout = 'cc (Debian 12.2.0-14) 12.2.0\nCopyright (C) 2022\n' },
-      })
-
-      local info = languages.resolve(cfg(), APP, project, 'c').info
-      assert.equals('cc', info.compiler)
-      assert.equals('cc (Debian 12.2.0-14) 12.2.0', info.compiler_version)
-    end)
-
-    it('reports no compiler without failing when there is none', function()
-      _, restore = stub_system({})
-
-      -- Not an error here: the adapter's `requires` preflight is what
-      -- refuses, and it can say which server wanted `cc` and why.
-      assert.is_nil(languages.resolve(cfg(), APP, project, 'c').info.compiler)
-    end)
-
-    it('asks about c++ for the cpp language, not cc', function()
+  it('asks the image nothing, for C or C++', function()
+    -- clangd takes its flags from the compilation database and its builtin
+    -- headers from rift's mount. Nothing read a `cc --version` probe, and it
+    -- cost a container on every start (~150 ms measured).
+    for _, lang in ipairs({ 'c', 'cpp' }) do
+      languages.forget()
       local calls
-      calls, restore = stub_system({ { entrypoint = 'c++', stdout = 'c++ 12.2.0\n' } })
-
-      local info = languages.resolve(cfg(), APP, project, 'cpp').info
-
-      -- Copying the C module's functions does not rebind what they close
-      -- over, so this is the assertion that the override actually takes.
-      assert.equals('c++', info.compiler)
-      assert.equals('c++', entrypoint(calls[1]))
-    end)
+      calls, restore = stub_system({})
+      languages.resolve(cfg(), APP, project, lang)
+      restore()
+      restore = nil
+      assert.same({}, calls, lang)
+    end
   end)
 end)
