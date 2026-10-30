@@ -4,7 +4,15 @@ All notable changes to rift.nvim are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.1.12] - 2026-10-30
+
+### Added
+
+- `:checkhealth rift` shows how much memory and how many CPUs Docker has
+  for its containers. In a Rust project on Docker Desktop it adds what that
+  means for rust-analyzer's `cargo check`, the first thing to run out of
+  memory on a large crate (in an 8 GiB VM a 6,000-file crate did), and
+  where to raise it.
 
 ### Changed
 
@@ -35,14 +43,6 @@ uses [Semantic Versioning](https://semver.org/).
   a project with a `package.json` and no TypeScript, such as a Python
   project with front-end tooling. With `node_modules` on a volume rift
   still asks every time, because the host cannot see it change.
-
-### Added
-
-- `:checkhealth rift` shows how much memory and how many CPUs Docker has
-  for its containers. In a Rust project on Docker Desktop it adds what that
-  means for rust-analyzer's `cargo check`, the first thing to run out of
-  memory on a large crate (in an 8 GiB VM a 6,000-file crate did), and
-  where to raise it.
 
 ## [0.1.11] - 2026-10-29
 
@@ -285,6 +285,7 @@ committed file in your project changes.
 - Docker on this machine: Docker Engine, Docker Desktop or colima. A remote
   Docker engine is refused, and Podman is not supported.
 
+[0.1.12]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.12
 [0.1.11]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.11
 [0.1.10]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.10
 [0.1.9]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.9
