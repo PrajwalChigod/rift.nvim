@@ -306,6 +306,62 @@ describe('rift.lsp requires preflight', function()
     assert.equals('present', answers[2][1])
   end)
 
+  it('asks the preflight and the C library question at the same time', function()
+    local async = require('rift.async')
+    local adapters = require('rift.adapters.lsp')
+    local provision = require('rift.provision')
+    local original = vim.system
+    local events = {}
+    vim.system = function(argv, _, on_exit)
+      local what = entrypoint(argv)
+      events[#events + 1] = 'start ' .. tostring(what)
+      -- `go version` answers; the musl loader is not there (glibc).
+      local result = what == 'go' and { code = 0, stdout = 'go1.25', stderr = '' }
+        or { code = 127, stdout = '', stderr = 'not found' }
+      vim.defer_fn(function()
+        events[#events + 1] = 'end ' .. tostring(what)
+        on_exit(result)
+      end, 30)
+      return {
+        wait = function()
+          return result
+        end,
+      }
+    end
+    local original_get, original_ensure = adapters.get, provision.ensure
+    adapters.get = function()
+      local a = adapter({ { bin = 'go', why = 'it runs `go list`' } })
+      a.provision = { kind = 'static_binary', bin = 'gopls', libc_sensitive = true }
+      return a, nil
+    end
+    provision.ensure = function()
+      return nil, 'provisioning reached'
+    end
+    restore = function()
+      vim.system = original
+      adapters.get, provision.ensure = original_get, original_ensure
+    end
+
+    local done
+    async.run(function()
+      lsp.attach(cfg(), APP, ROOT, 'gopls')
+      done = true
+    end)
+    assert(
+      vim.wait(3000, function()
+        return done
+      end, 10),
+      'the attach never finished'
+    )
+
+    assert.same({
+      'start go',
+      'start /lib/ld-musl-aarch64.so.1',
+      'end go',
+      'end /lib/ld-musl-aarch64.so.1',
+    }, events)
+  end)
+
   it('probes again for a rebuilt image', function()
     local calls
     calls, restore = stub_system({ compose = COMPOSE_PS })

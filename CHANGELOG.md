@@ -15,6 +15,11 @@ uses [Semantic Versioning](https://semver.org/).
   attach is done. The first install of `tsc` and `biome` in a TypeScript
   project, or of `ty` and `ruff`, downloads both at once. Two servers that
   need the same answer or rift's own Node still ask and download it once.
+- The first connect to a container asks the image its questions at the
+  same time rather than in turn: whether the toolchain a server needs is
+  there, and which C library the image has. Measured on Rust, the first
+  connect to a container went from 574-641 ms to 399-500 ms. Later
+  sessions were already asking nothing.
 
 ## [0.1.11] - 2026-10-29
 

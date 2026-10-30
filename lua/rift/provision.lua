@@ -279,6 +279,20 @@ function M.libc(cfg, app, root)
   return libc_cache[key]
 end
 
+--- Whether provisioning `adapter` asks which C library the image has: a
+--- libc-sensitive artifact (rust-analyzer, clangd), or a server on rift's
+--- Node, which is one. `lsp.attach` uses it to ask ahead, beside the other
+--- questions the attach puts to the image.
+---@param adapter rift.lsp.Adapter
+---@return boolean
+function M.asks_libc(adapter)
+  local desc = adapter.provision
+  if type(desc) ~= 'table' then
+    return false
+  end
+  return desc.libc_sensitive == true or desc.kind == 'js_bundle'
+end
+
 --- Run a host tool (`curl`, `tar`, `unzip`). Never throws: a missing tool
 --- comes back as a non-zero code with the spawn error in `stderr`.
 ---@param argv string[]

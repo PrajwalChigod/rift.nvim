@@ -498,6 +498,41 @@ function M.preflight(cfg, app, root, adapter)
   return true, nil
 end
 
+--- Put every question `attach` will ask `app`'s image to it at once: the
+--- `requires` preflight, the language's resolve (JavaScript's TypeScript
+--- probe) and the C library. Each is memoised, so the attach that follows,
+--- in its usual order, finds the answers waiting.
+---
+--- One after another the three a Rust connect asked took 524-631 ms; at
+--- once, 292-311 ms. Answers saved by an earlier Neovim cost nothing either
+--- way, so this mostly helps the first connect to a container.
+---
+--- The preflight still decides: a refused server never provisions. All this
+--- can waste is the C library question for an image that turns out to lack
+--- the toolchain, which runs beside the refusing probe anyway.
+---@param cfg table
+---@param app table
+---@param root string
+---@param adapter rift.lsp.Adapter
+---@param lang string
+local function ask_ahead(cfg, app, root, adapter, lang)
+  local asks = {}
+  for _, entry in ipairs(adapter.requires or {}) do
+    asks[#asks + 1] = function()
+      M.requirement(cfg, app, root, entry.bin)
+    end
+  end
+  asks[#asks + 1] = function()
+    languages.resolve(cfg, app, root, lang)
+  end
+  if provision.asks_libc(adapter) then
+    asks[#asks + 1] = function()
+      provision.libc(cfg, app, root)
+    end
+  end
+  async.join(asks)
+end
+
 --- Every mount a server needs on top of the runtime clone, and the writable
 --- directory it was given, if it asked for one.
 ---
@@ -557,6 +592,9 @@ function M.attach(cfg, app, root, server_name)
     log.error(merr)
     return false
   end
+
+  -- The questions below, asked at once rather than in turn.
+  ask_ahead(cfg, app, root, adapter, lang)
 
   -- Before the language probe and well before provisioning: a gopls build
   -- takes minutes, and there is no reason to spend them for an image that
