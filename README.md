@@ -134,7 +134,8 @@ dependencies by shelling out to `go list`, so the image must carry the Go
 toolchain. rift checks before attaching, and if you have bound the
 runtime-only stage of a multi-stage build it says so and names the other
 compose services you could bind instead. `rust-analyzer` is checked the same
-way, for `cargo`.
+way, for `cargo`. gopls's own caches are kept in rift's host cache, so a new
+Neovim does not type-check the project from nothing again.
 
 Rust also *writes*: `rust-analyzer` diagnoses by running `cargo check`. rift
 points it at a build directory in its own host cache rather than your

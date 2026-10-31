@@ -67,8 +67,7 @@ describe('rift.languages.go', function()
     local resolved = languages.resolve(cfg(), APP, ROOT, 'go')
 
     assert.same({}, calls)
-    assert.same({}, resolved.env)
-    assert.same({}, resolved.info)
+    assert.is_nil(resolved.info.goroot)
   end)
 
   it('asks the image toolchain for the variables it records', function()
@@ -93,13 +92,90 @@ describe('rift.languages.go', function()
     assert.is_truthy(index_of(argv, 'GOROOT'))
   end)
 
-  it('adds no environment of its own: the image env already carries it', function()
+  it('adds no toolchain environment of its own: the image env already carries it', function()
     _, restore = stub_system({ { entrypoint = 'go', stdout = GO_JSON } })
 
     local resolved = languages.introspect(cfg(), APP, ROOT, 'go')
 
-    assert.same({}, resolved.env)
+    -- Only where the caches go; `GOFLAGS` and the rest come from the app.
+    assert.same({ 'GOCACHE', 'GOPLSCACHE' }, vim.fn.sort(vim.tbl_keys(resolved.env)))
     assert.equals(ROOT, resolved.workdir)
+  end)
+
+  describe('the caches', function()
+    local go = require('rift.languages.go')
+
+    local function with_env(env)
+      return vim.tbl_extend('force', APP, { env = env })
+    end
+
+    it("keeps gopls's file cache and the build cache in rift's host cache", function()
+      _, restore = stub_system({})
+
+      local resolved = languages.resolve(cfg(), APP, ROOT, 'go')
+
+      assert.equals(go.CACHE_DIR .. '/gopls', resolved.env.GOPLSCACHE)
+      assert.equals(go.CACHE_DIR .. '/go-build', resolved.env.GOCACHE)
+      assert.equals(1, #resolved.info.extra_mounts)
+
+      local mount = resolved.info.extra_mounts[1]
+      assert.equals(go.CACHE_DIR, mount.dst)
+      -- Never the project, never the app container: rift's own cache.
+      assert.is_truthy(mount.source:match('^' .. vim.pesc(cache) .. '/gocache/'))
+      assert.equals(1, vim.fn.isdirectory(mount.source))
+      assert.is_nil(mount.readonly)
+    end)
+
+    it('keys the directory by project and platform', function()
+      _, restore = stub_system({})
+
+      local mine = languages.resolve(cfg(), APP, ROOT, 'go').info.extra_mounts[1].source
+      languages.forget()
+      local other =
+        languages.resolve(cfg(), APP, '/Users/me/other/proj', 'go').info.extra_mounts[1].source
+      languages.forget()
+      local amd = languages.resolve(
+        cfg(),
+        vim.tbl_extend('force', APP, { platform = 'linux/amd64' }),
+        ROOT,
+        'go'
+      ).info.extra_mounts[1].source
+
+      assert.are_not.equals(mine, other)
+      assert.are_not.equals(mine, amd)
+      assert.is_truthy(mine:match('/proj%-'))
+    end)
+
+    it('leaves a cache the app already places where it is', function()
+      _, restore = stub_system({})
+
+      local app = with_env({ 'PATH=/usr/bin', 'GOCACHE=/build/cache' })
+      local resolved = languages.resolve(cfg(), app, ROOT, 'go')
+
+      assert.is_nil(resolved.env.GOCACHE)
+      assert.equals(go.CACHE_DIR .. '/gopls', resolved.env.GOPLSCACHE)
+    end)
+
+    it('mounts nothing when the app places both', function()
+      _, restore = stub_system({})
+
+      local app = with_env({ 'GOCACHE=/build/cache', 'GOPLSCACHE=/build/gopls' })
+      local resolved = languages.resolve(cfg(), app, ROOT, 'go')
+
+      assert.same({}, resolved.env)
+      assert.same({}, resolved.info.extra_mounts)
+      assert.same({}, vim.fn.glob(cache .. '/gocache/*', true, true))
+    end)
+
+    it('is writable by a container running as another uid', function()
+      _, restore = stub_system({})
+
+      local source = languages.resolve(cfg(), APP, ROOT, 'go').info.extra_mounts[1].source
+      local mode = assert(vim.uv.fs_stat(source)).mode
+
+      assert.equals(7, bit.band(bit.rshift(mode, 3), 7))
+      assert.equals(7, bit.band(mode, 7))
+    end)
   end)
 
   it('reports no toolchain without failing when `go` is missing', function()

@@ -4,6 +4,46 @@ All notable changes to rift.nvim are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/).
 
+## [0.1.12] - 2026-10-30
+
+### Added
+
+- `:checkhealth rift` shows how much memory and how many CPUs Docker has
+  for its containers. In a Rust project on Docker Desktop it adds what that
+  means for rust-analyzer's `cargo check`, the first thing to run out of
+  memory on a large crate (in an 8 GiB VM a 6,000-file crate did), and
+  where to raise it.
+
+### Changed
+
+- A project with more than one server connects sooner: the servers now
+  attach side by side instead of one after another. What one server waits
+  on -- a question rift asks the image, a download on first use -- no
+  longer holds up the next, and each server starts as soon as its own
+  attach is done. The first install of `tsc` and `biome` in a TypeScript
+  project, or of `ty` and `ruff`, downloads both at once. Two servers that
+  need the same answer or rift's own Node still ask and download it once.
+- The first connect to a container asks the image its questions at the
+  same time rather than in turn: whether the toolchain a server needs is
+  there, and which C library the image has. Measured on Rust, the first
+  connect to a container went from 574-641 ms to 399-500 ms. Later
+  sessions were already asking nothing.
+- Go answers sooner from the second start on. gopls's file cache and Go's
+  build cache used to live inside the tooling container and went with it,
+  so every new Neovim type-checked the project from nothing. They are now
+  kept in rift's cache, under `gocache/`, per project and platform. On a
+  1,000-file module the first hover went from 1.9-2.0 s to 1.2-1.3 s. A
+  `GOCACHE` or `GOPLSCACHE` your container already sets is left alone.
+  `:RiftCleanup` removes them.
+- A JavaScript or TypeScript project whose `node_modules` is part of the
+  bind mount connects about 200 ms sooner from the second start on. Which
+  TypeScript the project is on was asked with a throwaway container on
+  every connect; rift now saves the answer and only checks, on the host,
+  that the `package.json` it came from has not changed. The same goes for
+  a project with a `package.json` and no TypeScript, such as a Python
+  project with front-end tooling. With `node_modules` on a volume rift
+  still asks every time, because the host cannot see it change.
+
 ## [0.1.11] - 2026-10-29
 
 ### Changed
@@ -245,6 +285,7 @@ committed file in your project changes.
 - Docker on this machine: Docker Engine, Docker Desktop or colima. A remote
   Docker engine is refused, and Podman is not supported.
 
+[0.1.12]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.12
 [0.1.11]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.11
 [0.1.10]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.10
 [0.1.9]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.9

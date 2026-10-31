@@ -258,10 +258,12 @@ still running waits for it to finish, and says so.
         - the `.rift.json` line in `.git/info/exclude`
         - the project's env files, copies of its container's environment
           that may hold secrets, and what rift saved about its image (which
-          tools are on its `PATH`, its C library)
+          tools are on its `PATH`, its C library, the TypeScript version
+          it found)
         - dependency files fetched out of the bound image
         - the project's build artifacts (cargo's `target/`, for every
           platform), which can run to gigabytes
+        - gopls's caches for the project (see |rift-go|)
         - the project's index (clangd's background index)
         - the project's |:RiftSnapshot| images
         - state a debug or test adapter saved for the project
@@ -493,6 +495,13 @@ JavaScript and TypeScript~
         project depends on, read from inside the container -- with the
         image's `node`, or with rift's own when the image has none.
 
+        Asking costs a container, about 200 ms. When `node_modules` is part
+        of the project's bind mount, the host sees the same files, so rift
+        saves the answer and a later Neovim only checks that the
+        `package.json` it came from is unchanged. With `node_modules` on a
+        volume, which `npm install` in the container changes out of the
+        host's sight, it asks on every connect.
+
         With TypeScript 7 the language server *is* the compiler:
         `tsc --lsp --stdio` is a single static binary that needs no
         `node` in your image and no Node on the mount. So a project on 7
@@ -560,6 +569,25 @@ JavaScript and TypeScript~
         so rift prunes them: on each connect it deletes files in that
         directory older than a week. Recent logs stay, which is what you
         want when a server misbehaved yesterday.
+
+                                                                *rift-go*
+Go~
+        `gopls` needs the Go toolchain in the image: it resolves
+        dependencies by running `go list`. rift preflights that and
+        refuses to attach when the image has none (see |rift-faq|).
+
+        gopls keeps a file cache of what it has type-checked, and its
+        `go list` calls fill Go's build cache. Inside a tooling container
+        both would be lost when Neovim exits, and every start would check
+        the project from nothing. rift keeps them in its own cache
+        instead, under `stdpath('cache')/rift/gocache/`, keyed by project
+        and image platform, and points `GOPLSCACHE` and `GOCACHE` there.
+        Nothing is written to your project or your container. The first
+        start fills it; on a 1,000-file module every later start answered
+        about 0.7 s sooner.
+
+        A `GOCACHE` or `GOPLSCACHE` your app container's environment
+        already sets is left alone: you have already said where it goes.
 
                                                                  *rift-c*
 C and C++~
@@ -724,6 +752,9 @@ Everything rift downloads or caches lives under `stdpath('cache')/rift/`:
                          the id of the container it was cloned from
     target/<platform>/<project>/
                          cargo's build output (see |rift-rust|)
+    gocache/<platform>/<project>/
+                         gopls's file cache and Go's build cache (see
+                         |rift-go|)
     index/<project>/     clangd's index (see |rift-c|)
     state/<server>/      scratch space a server writes to, mounted at
                          `/opt/rift-state/<server>`; a debug or test
@@ -784,6 +815,15 @@ run". Later phases add `rift.dap` and `rift.neotest` beside them.
             The daemon reports an init binary. Without one, servers still
             run but nothing reaps zombie processes inside the tooling
             container.
+
+    memory and CPUs
+            What the daemon has for all of its containers: Docker
+            Desktop's VM, or the host on Linux. In a Rust project on
+            Docker Desktop it also says what that means for
+            rust-analyzer's `cargo check`, which runs out of memory on a
+            large crate first: in an 8 GiB VM a 6,000-file crate did, and
+            a 3,000-file one did not. Raise it under Docker Desktop →
+            Settings → Resources → Memory.
 
     .rift.json is valid
             It parses. If it does not, fix it by hand or delete it and

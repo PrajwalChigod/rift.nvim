@@ -444,6 +444,9 @@ end
 --- the container is recreated or rebuilt, which changes the key. A refusal
 --- is never saved -- the image is asked again -- and nor is an answer docker
 --- could not give (`run.answered`).
+---
+--- Two attaches running at once that need the same `bin` ask once: the
+--- second waits for the first's answer (`async.exclusive`).
 ---@param cfg table
 ---@param app table
 ---@param root string
@@ -451,27 +454,29 @@ end
 ---@return string? reason `missing` or `not-executable`
 function M.requirement(cfg, app, root, bin)
   local key = app.image .. '\0' .. bin
-  local cached = probed[key]
 
-  if cached == nil then
+  async.exclusive('requires\0' .. key, function()
+    if probed[key] ~= nil then
+      return
+    end
+
     local saved = 'requires:' .. bin
     if run.recall(root, app, saved) == 'present' then
-      cached = {}
+      probed[key] = {}
       log.debug(string.format('rift: preflight `%s` in %s: present (saved)', bin, app.image))
-    else
-      local _, perr, code = run.probe(cfg, app, root, bin, { 'version' })
-      cached = { reason = (perr == 'missing' or perr == 'not-executable') and perr or nil }
-      if not cached.reason and run.answered(code) then
-        run.remember(root, app, saved, 'present')
-      end
-      log.debug(
-        string.format('rift: preflight `%s` in %s: %s', bin, app.image, cached.reason or 'present')
-      )
+      return
     end
-    probed[key] = cached
-  end
 
-  return cached.reason
+    local _, perr, code = run.probe(cfg, app, root, bin, { 'version' })
+    local reason = (perr == 'missing' or perr == 'not-executable') and perr or nil
+    if not reason and run.answered(code) then
+      run.remember(root, app, saved, 'present')
+    end
+    log.debug(string.format('rift: preflight `%s` in %s: %s', bin, app.image, reason or 'present'))
+    probed[key] = { reason = reason }
+  end)
+
+  return probed[key].reason
 end
 
 --- Check everything `adapter.requires` says the image must already contain.
@@ -491,6 +496,41 @@ function M.preflight(cfg, app, root, adapter)
   end
 
   return true, nil
+end
+
+--- Put every question `attach` will ask `app`'s image to it at once: the
+--- `requires` preflight, the language's resolve (JavaScript's TypeScript
+--- probe) and the C library. Each is memoised, so the attach that follows,
+--- in its usual order, finds the answers waiting.
+---
+--- One after another the three a Rust connect asked took 524-631 ms; at
+--- once, 292-311 ms. Answers saved by an earlier Neovim cost nothing either
+--- way, so this mostly helps the first connect to a container.
+---
+--- The preflight still decides: a refused server never provisions. All this
+--- can waste is the C library question for an image that turns out to lack
+--- the toolchain, which runs beside the refusing probe anyway.
+---@param cfg table
+---@param app table
+---@param root string
+---@param adapter rift.lsp.Adapter
+---@param lang string
+local function ask_ahead(cfg, app, root, adapter, lang)
+  local asks = {}
+  for _, entry in ipairs(adapter.requires or {}) do
+    asks[#asks + 1] = function()
+      M.requirement(cfg, app, root, entry.bin)
+    end
+  end
+  asks[#asks + 1] = function()
+    languages.resolve(cfg, app, root, lang)
+  end
+  if provision.asks_libc(adapter) then
+    asks[#asks + 1] = function()
+      provision.libc(cfg, app, root)
+    end
+  end
+  async.join(asks)
 end
 
 --- Every mount a server needs on top of the runtime clone, and the writable
@@ -552,6 +592,9 @@ function M.attach(cfg, app, root, server_name)
     log.error(merr)
     return false
   end
+
+  -- The questions below, asked at once rather than in turn.
+  ask_ahead(cfg, app, root, adapter, lang)
 
   -- Before the language probe and well before provisioning: a gopls build
   -- takes minutes, and there is no reason to spend them for an image that

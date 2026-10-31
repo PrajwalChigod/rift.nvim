@@ -244,6 +244,155 @@ describe('rift.languages.javascript', function()
     end)
   end)
 
+  describe('the saved TypeScript answer', function()
+    --- A container that bind-mounts the project, `node_modules` and all.
+    local function bound(over)
+      return vim.tbl_extend('force', APP, {
+        mounts = { { type = 'bind', source = root, destination = '/app' } },
+      }, over or {})
+    end
+
+    --- What the probe prints for a TypeScript in the project's own
+    --- `node_modules`: the version, then the file it read.
+    local function found(version)
+      return { stdout = version .. '\n' .. root .. '/node_modules/typescript/package.json\n' }
+    end
+
+    --- A later Neovim: nothing memoised, only what was saved on disk.
+    local function next_session()
+      languages.forget()
+    end
+
+    local function installed(version)
+      return project({
+        ['package.json'] = '{}',
+        ['node_modules/typescript/package.json'] = '{"version":"' .. version .. '"}',
+      })
+    end
+
+    it('asks the image nothing in a later session', function()
+      root = installed('7.0.2')
+      local calls
+      calls, restore = stub_system({ node = found('7.0.2') })
+
+      assert.equals('7.0.2', languages.resolve(cfg(), bound(), root, 'javascript').info.typescript)
+      next_session()
+      local resolved = languages.resolve(cfg(), bound(), root, 'javascript')
+
+      assert.equals(1, #calls)
+      assert.equals('7.0.2', resolved.info.typescript)
+      assert.is_true(resolved.info.node)
+      assert.is_true(resolved.info.asked)
+    end)
+
+    it('asks again once the TypeScript it read has changed', function()
+      root = installed('5.8.3')
+      _, restore = stub_system({ node = found('5.8.3') })
+      languages.resolve(cfg(), bound(), root, 'javascript')
+      next_session()
+
+      -- `npm install typescript@7` rewrites the file.
+      vim.fn.writefile(
+        { '{"version":"7.0.2","x":1}' },
+        root .. '/node_modules/typescript/package.json'
+      )
+      restore()
+      local calls
+      calls, restore = stub_system({ node = found('7.0.2') })
+      local resolved = languages.resolve(cfg(), bound(), root, 'javascript')
+
+      assert.equals(1, #calls)
+      assert.equals('7.0.2', resolved.info.typescript)
+    end)
+
+    it('saves "no TypeScript" too, until something is installed', function()
+      -- A Python project with a `package.json` for its front-end tooling:
+      -- the probe ran on every start, though nothing is TypeScript.
+      root = project({ ['package.json'] = '{}' })
+      local calls
+      calls, restore = stub_system({ node = { code = 1 } })
+      languages.resolve(cfg(), bound(), root, 'javascript')
+      next_session()
+      local again = languages.resolve(cfg(), bound(), root, 'javascript')
+      assert.equals(1, #calls)
+      assert.is_nil(again.info.typescript)
+      assert.is_true(again.info.asked)
+
+      next_session()
+      vim.fn.mkdir(root .. '/node_modules/typescript', 'p')
+      languages.resolve(cfg(), bound(), root, 'javascript')
+      assert.equals(2, #calls)
+    end)
+
+    it('probes every time when node_modules is on a volume', function()
+      -- `npm install` in the container changes it, and the host never sees.
+      root = installed('7.0.2')
+      local calls
+      calls, restore = stub_system({ node = found('7.0.2') })
+      local app = bound({
+        mounts = {
+          { type = 'bind', source = root, destination = '/app' },
+          { type = 'volume', name = 'nm', destination = '/app/node_modules' },
+        },
+      })
+
+      languages.resolve(cfg(), app, root, 'javascript')
+      next_session()
+      languages.resolve(cfg(), app, root, 'javascript')
+
+      assert.equals(2, #calls)
+    end)
+
+    it('probes every time when a parent of the project is mounted as well', function()
+      -- A TypeScript hoisted above the root could appear without the
+      -- project's files changing.
+      root = installed('7.0.2')
+      local calls
+      calls, restore = stub_system({ node = found('7.0.2') })
+      local app = bound({
+        mounts = { { type = 'bind', source = vim.fs.dirname(root), destination = '/repo' } },
+      })
+
+      languages.resolve(cfg(), app, root, 'javascript')
+      next_session()
+      languages.resolve(cfg(), app, root, 'javascript')
+
+      assert.equals(2, #calls)
+    end)
+
+    it('probes every time with NODE_PATH set, or a TypeScript outside the project', function()
+      root = installed('7.0.2')
+      local calls
+      calls, restore = stub_system({ node = found('7.0.2') })
+      local node_path = bound({ env = { 'PATH=/usr/bin', 'NODE_PATH=/opt/lib' } })
+      languages.resolve(cfg(), node_path, root, 'javascript')
+      next_session()
+      languages.resolve(cfg(), node_path, root, 'javascript')
+      assert.equals(2, #calls)
+
+      restore()
+      calls, restore =
+        stub_system({ node = { stdout = '7.0.2\n/usr/lib/node_modules/typescript/package.json' } })
+      next_session()
+      languages.resolve(cfg(), bound(), root, 'javascript')
+      next_session()
+      languages.resolve(cfg(), bound(), root, 'javascript')
+      assert.equals(2, #calls)
+    end)
+
+    it('saves nothing docker could not answer', function()
+      root = installed('7.0.2')
+      local calls
+      calls, restore = stub_system({ node = { code = 125 } })
+
+      languages.resolve(cfg(), bound(), root, 'javascript')
+      next_session()
+      languages.resolve(cfg(), bound(), root, 'javascript')
+
+      assert.equals(2, #calls)
+    end)
+  end)
+
   describe('extra_mounts', function()
     it('mounts a volume node_modules a second time at the host path', function()
       root = project({})

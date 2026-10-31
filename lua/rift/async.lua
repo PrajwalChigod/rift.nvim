@@ -12,6 +12,13 @@ local log = require('rift.log')
 
 local M = {}
 
+--- `table.pack`, which LuaJIT does not have: the values plus their count,
+--- so a trailing nil survives.
+---@return table
+local function pack(...)
+  return { n = select('#', ...), ... }
+end
+
 --- The coroutines rift started, each with what to call once it ends. A
 --- coroutine rift did not start -- a test runner's, a plugin's -- is not a
 --- task, and never yields from here.
@@ -102,6 +109,108 @@ function M.sleep(ms)
     resume(co)
   end, ms)
   coroutine.yield()
+end
+
+--- Run every function in `fns` as a task of its own and wait for all of
+--- them, so their docker calls overlap instead of queueing behind each
+--- other. The daemon runs them side by side: three probe containers took
+--- 524-631 ms one after another and 292-311 ms at once.
+---
+--- Returns each function's results, packed (`{ n = count, ... }`), in the order
+--- given. An error in one is raised here once all of them have ended, so no
+--- task is left running behind a caller that has given up on it.
+---
+--- Outside a task the functions run one after another, blocking, as the
+--- rest of this module does.
+---@param fns (fun(): ...)[]
+---@return table[] results
+function M.join(fns)
+  local results = {}
+  if not M.in_task() then
+    for i, fn in ipairs(fns) do
+      results[i] = pack(fn())
+    end
+    return results
+  end
+
+  local parent = coroutine.running()
+  local left, failure, waiting = #fns, nil, false
+  for i, fn in ipairs(fns) do
+    M.run(function()
+      results[i] = pack(fn())
+    end, function(ok, err)
+      if not ok and not failure then
+        failure = err
+      end
+      left = left - 1
+      -- A task that never yielded ends inside `run`, before the parent has
+      -- yielded: only resume a parent that is waiting.
+      if left == 0 and waiting then
+        vim.schedule(function()
+          resume(parent)
+        end)
+      end
+    end)
+  end
+
+  if left > 0 then
+    waiting = true
+    coroutine.yield()
+  end
+  if failure then
+    error(failure, 0)
+  end
+  return results
+end
+
+--- Tasks waiting for a key `exclusive` holds, by key. A key is present
+--- while some task holds it.
+---@type table<string, thread[]>
+local held = {}
+
+--- Run `fn` while no other task runs `exclusive` under the same `key`: a
+--- second task asking meanwhile waits for the first to finish, then runs.
+---
+--- For work two tasks would otherwise do at the same time and get wrong,
+--- or do twice. Two servers on rift's Node unpacking it into the same
+--- staging directory; two attaches asking the same image the same question,
+--- where the second should find the first one's memoised answer instead of
+--- starting a container of its own.
+---
+--- Not re-entrant: a task that calls this under a key it already holds
+--- waits for itself forever. Outside a task there is nothing to wait with,
+--- so `fn` simply runs, as it did before there were tasks.
+---@param key string
+---@param fn fun(): ...
+---@return ... what `fn` returns
+function M.exclusive(key, fn)
+  if not M.in_task() then
+    return fn()
+  end
+
+  if held[key] then
+    table.insert(held[key], coroutine.running())
+    -- Resumed by the holder once it is done, with the key handed over.
+    coroutine.yield()
+  else
+    held[key] = {}
+  end
+
+  local out = pack(pcall(fn))
+
+  local next_task = table.remove(held[key], 1)
+  if next_task then
+    vim.schedule(function()
+      resume(next_task)
+    end)
+  else
+    held[key] = nil
+  end
+
+  if not out[1] then
+    error(out[2], 0)
+  end
+  return unpack(out, 2, out.n)
 end
 
 --- `vim.wait`, yielding between polls inside a task. `condition` may itself

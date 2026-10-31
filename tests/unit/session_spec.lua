@@ -333,6 +333,38 @@ describe('rift.session', function()
       assert.same({ 'ty' }, attached)
     end)
 
+    it('attaches the servers side by side, not one after another', function()
+      local async = require('rift.async')
+      write_config(bound_config())
+      vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
+      vim.fn.writefile({ '[package]' }, root .. '/Cargo.toml')
+
+      -- An attach that waits on docker, as a probe or a download does.
+      local order = {}
+      local stubbed = lsp.attach
+      lsp.attach = function(cfg, app, r, server)
+        order[#order + 1] = server .. ' starts'
+        async.sleep(50)
+        order[#order + 1] = server .. ' ends'
+        return stubbed(cfg, app, r, server)
+      end
+
+      local ok
+      async.run(function()
+        ok = session.connect(root)
+      end)
+      assert(
+        vim.wait(3000, function()
+          return ok ~= nil
+        end, 10),
+        'connect never finished'
+      )
+
+      assert.is_true(ok)
+      assert.same({ 'ty starts', 'rust_analyzer starts', 'ty ends', 'rust_analyzer ends' }, order)
+      assert.same({ 'ty', 'rust_analyzer' }, attached)
+    end)
+
     it('attaches with a binding that carries only an id', function()
       write_config({
         version = 1,
@@ -1871,10 +1903,17 @@ describe('rift.session', function()
         vim.fn.mkdir(files .. '/usr/lib', 'p')
         local key, other = run.project_key(root), run.project_key(root .. '-b')
         local target = cache .. '/target/linux-arm64/' .. key
+        local gocache = cache .. '/gocache/linux-arm64/' .. key
         local index = cache .. '/index/' .. key
         local dap_state = cache .. '/state/dap/' .. key
         local other_target = cache .. '/target/linux-arm64/' .. other
-        for _, dir in ipairs({ target .. '/debug', index, dap_state, other_target }) do
+        for _, dir in ipairs({
+          target .. '/debug',
+          gocache .. '/gopls',
+          index,
+          dap_state,
+          other_target,
+        }) do
           vim.fn.mkdir(dir, 'p')
         end
         vim.fn.mkdir(cache .. '/bin/linux-arm64', 'p')
@@ -1891,6 +1930,7 @@ describe('rift.session', function()
         assert.equals(0, vim.fn.isdirectory(run.env_dir(root)))
         assert.equals(0, vim.fn.isdirectory(files))
         assert.equals(0, vim.fn.isdirectory(target))
+        assert.equals(0, vim.fn.isdirectory(gocache))
         assert.equals(0, vim.fn.isdirectory(index))
         assert.equals(0, vim.fn.isdirectory(dap_state))
         -- Another project's, and shared by every project on the machine.
@@ -1899,7 +1939,13 @@ describe('rift.session', function()
         assert.equals(1, vim.fn.isdirectory(cache .. '/state/biome'))
         local done = notified('run :RiftInit to start again')
         assert.equals(1, #done)
-        for _, what in ipairs({ 'the env files', 'build artifacts', 'the index', 'saved state' }) do
+        for _, what in ipairs({
+          'the env files',
+          'build artifacts',
+          "gopls's caches",
+          'the index',
+          'saved state',
+        }) do
           assert.is_truthy(done[1].msg:find(what, 1, true), what .. ' in: ' .. done[1].msg)
         end
       end

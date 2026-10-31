@@ -377,6 +377,15 @@ describe('rift integration (javascript, tsc)', function()
     local cached = require('rift.remote').cache_dir({ image = image }) .. '/src/node_modules'
     assert.equals(0, vim.fn.isdirectory(cached), 'the volume file was cached at ' .. cached)
 
+    -- The server joins the declaration buffer too, so a jump from inside it
+    -- works. Neovim schedules that start; waiting for it here keeps it from
+    -- landing in the next test, after that test has stopped the client: a
+    -- start then would run a second container under the stopping one's name,
+    -- which docker refuses (exit 125).
+    wait_for('tsc to join the declaration buffer', function()
+      return tsc() ~= nil and vim.lsp.buf_is_attached(decl, tsc().id)
+    end)
+
     vim.api.nvim_set_current_buf(main_buf)
   end)
 

@@ -122,7 +122,8 @@ end
 function M.project_dirs(root)
   local key = run.project_key(root)
   local found = {}
-  for _, pattern in ipairs({ 'target/*/' .. key, 'index/' .. key, 'state/*/' .. key }) do
+  local patterns = { 'target/*/' .. key, 'gocache/*/' .. key, 'index/' .. key, 'state/*/' .. key }
+  for _, pattern in ipairs(patterns) do
     for _, dir in ipairs(vim.fn.glob(run.cache_dir() .. '/' .. pattern, true, true)) do
       if vim.fn.isdirectory(dir) == 1 then
         found[#found + 1] = dir
@@ -238,38 +239,59 @@ end
 --- A real answer is also saved on disk for this container and image
 --- (`run.remember`), so a later Neovim asks nothing. "Could not tell" is not
 --- saved.
+---
+--- Asked once however many servers attach at the same time: the others
+--- wait for the first's answer (`async.exclusive`).
 ---@param cfg table
 ---@param app table from `container.inspect`
 ---@param root string host project path, for the probe container
 ---@return string libc `"musl"` or `"gnu"`
 function M.libc(cfg, app, root)
   local key = tostring(app.image)
-  if libc_cache[key] then
-    return libc_cache[key]
-  end
 
-  local saved = run.recall(root, app, 'libc')
-  if saved == 'musl' or saved == 'gnu' then
-    log.debug(string.format('rift: image %s provides %s libc (saved)', key, saved))
-    libc_cache[key] = saved
-    return saved
-  end
-
-  local platform = M.platform(app)
-  local loader = platform and MUSL_LOADER[platform.arch]
-
-  local answer = 'gnu'
-  if loader then
-    local _, _, code = run.probe(cfg, app, root, loader, { '--version' })
-    if run.answered(code) then
-      answer = code == 127 and 'gnu' or 'musl'
-      run.remember(root, app, 'libc', answer)
+  async.exclusive('libc\0' .. key, function()
+    if libc_cache[key] then
+      return
     end
-  end
 
-  log.debug(string.format('rift: image %s provides %s libc', key, answer))
-  libc_cache[key] = answer
-  return answer
+    local saved = run.recall(root, app, 'libc')
+    if saved == 'musl' or saved == 'gnu' then
+      log.debug(string.format('rift: image %s provides %s libc (saved)', key, saved))
+      libc_cache[key] = saved
+      return
+    end
+
+    local platform = M.platform(app)
+    local loader = platform and MUSL_LOADER[platform.arch]
+
+    local answer = 'gnu'
+    if loader then
+      local _, _, code = run.probe(cfg, app, root, loader, { '--version' })
+      if run.answered(code) then
+        answer = code == 127 and 'gnu' or 'musl'
+        run.remember(root, app, 'libc', answer)
+      end
+    end
+
+    log.debug(string.format('rift: image %s provides %s libc', key, answer))
+    libc_cache[key] = answer
+  end)
+
+  return libc_cache[key]
+end
+
+--- Whether provisioning `adapter` asks which C library the image has: a
+--- libc-sensitive artifact (rust-analyzer, clangd), or a server on rift's
+--- Node, which is one. `lsp.attach` uses it to ask ahead, beside the other
+--- questions the attach puts to the image.
+---@param adapter rift.lsp.Adapter
+---@return boolean
+function M.asks_libc(adapter)
+  local desc = adapter.provision
+  if type(desc) ~= 'table' then
+    return false
+  end
+  return desc.libc_sensitive == true or desc.kind == 'js_bundle'
 end
 
 --- Run a host tool (`curl`, `tar`, `unzip`). Never throws: a missing tool
@@ -1109,7 +1131,15 @@ function M.ensure(cfg, app, adapter, opts)
     return nil, cerr
   end
 
-  local host_bin, err, extra = kind.ensure(ctx)
+  -- One install of a server at a time in this Neovim. Staging directories
+  -- and downloads are named by pid (`stage_version`, `download_path`), which
+  -- keeps two Neovims apart but not two tasks in one.
+  local host_bin, err, extra = async.exclusive(
+    'ensure\0' .. ctx.bin_dir .. '\0' .. adapter.name,
+    function()
+      return kind.ensure(ctx)
+    end
+  )
   if not host_bin then
     return nil, err
   end
