@@ -1,15 +1,21 @@
 --- Rust.
 ---
---- Asks the image nothing. rust-analyzer resolves the crate graph through
---- `cargo` on the image's `PATH`, so there is no path list to assemble and
---- nothing for rift to tell it about dependencies, and the preflight in
---- `lsp.lua` is what refuses an image without `cargo` -- it knows which
---- server wanted it and why. A `rustc --print sysroot` probe used to record
---- the sysroot, which nothing read; it cost a container on every start.
+--- rust-analyzer resolves the crate graph through `cargo` on the image's
+--- `PATH`, so there is no path list to assemble and nothing for rift to tell
+--- it about dependencies, and the preflight in `lsp.lua` is what refuses an
+--- image without `cargo` -- it knows which server wanted it and why.
 ---
---- What this module does own is the **build directory**, below.
+--- What this module does own: the **build directory**, and **std's
+--- source** (both below). The second is the one thing it asks the image:
+--- which toolchain `rustc` is, and whether it already has its source. Asked
+--- once per container and toolchain file, then saved (`run.remember`), so a
+--- later Neovim asks nothing.
+local async = require('rift.async')
 local languages = require('rift.languages')
+local log = require('rift.log')
 local provision = require('rift.provision')
+local run = require('rift.run')
+local rust_src = require('rift.provision.rust_src')
 
 local M = {}
 
@@ -53,12 +59,156 @@ local function target_dir(app, root)
   return provision.project_dir('target', root, (app.platform or 'unknown'):gsub('/', '-'))
 end
 
----@param _cfg table
+--- The files rustup reads to pick a project's toolchain. Which `rustc`
+--- answers depends on them, so the saved answer is keyed on their content.
+local TOOLCHAIN_FILES = { 'rust-toolchain.toml', 'rust-toolchain' }
+
+--- A key for the saved toolchain answer: the toolchain file's content, or
+--- `none`. Only the project root is read; rustup also looks in its parents,
+--- and a toolchain file there that changes is missed until the container is
+--- recreated.
+---@param root string
+---@return string
+local function toolchain_key(root)
+  for _, name in ipairs(TOOLCHAIN_FILES) do
+    local fd = io.open(root .. '/' .. name, 'r')
+    if fd then
+      local body = fd:read('*a') or ''
+      fd:close()
+      return 'rust-src:' .. vim.fn.sha256(name .. '\0' .. body):sub(1, 16)
+    end
+  end
+  return 'rust-src:none'
+end
+
+--- `rustc -vV` as a toolchain, or nil when it is not one rift can match a
+--- source to: a distro build that reports `commit-hash: unknown`, say.
+---@param stdout string
+---@return rift.RustToolchain?
+function M.parse_version(stdout)
+  local fields = {}
+  for line in stdout:gmatch('[^\n]+') do
+    local k, v = line:match('^([%w%-]+):%s*(.-)%s*$')
+    if k then
+      fields[k] = v
+    end
+  end
+  local release, commit = fields['release'], fields['commit-hash']
+  if not release or not commit or not commit:match('^%x+$') or #commit < 40 then
+    return nil
+  end
+  return { release = release, commit = commit, date = fields['commit-date'] }
+end
+
+--- What `rustc` is and whether its sysroot has std's source.
+---
+--- Two questions to `rustc` at once (`-vV` has the version, `--print
+--- sysroot` the path; it will not print both), then one to the sysroot: a
+--- probe whose entrypoint is a source file docker answers 126 for when the
+--- file is there (not executable) and 127 when it is not, without anything
+--- in the image running.
+---@param cfg table
+---@param app table
+---@param root string
+---@return string? answer `image`, or `rift\t<release>\t<commit>\t<date>`;
+---  nil when the image could not be asked or rift cannot help
+local function ask_toolchain(cfg, app, root)
+  local version, sysroot = unpack(async.join({
+    function()
+      return { run.probe(cfg, app, root, 'rustc', { '-vV' }) }
+    end,
+    function()
+      return { run.probe(cfg, app, root, 'rustc', { '--print', 'sysroot' }) }
+    end,
+  }))
+  version, sysroot = version[1], sysroot[1]
+
+  local vout, verr, vcode = version[1], version[2], version[3]
+  local sout = sysroot[1]
+  if not vout or not sout then
+    log.debug(
+      string.format(
+        'rift: rustc in %s did not answer (%s): %s',
+        app.image,
+        tostring(vcode),
+        tostring(verr)
+      )
+    )
+    return nil
+  end
+
+  local toolchain = M.parse_version(vout)
+  sout = vim.trim(sout)
+  if not toolchain or sout == '' then
+    log.debug('rift: rustc -vV gave no toolchain rift can match a source to: ' .. vim.trim(vout))
+    return nil
+  end
+
+  local probe_file = sout .. '/lib/rustlib/src/rust/library/core/Cargo.toml'
+  local _, _, code = run.probe(
+    cfg,
+    app,
+    root,
+    probe_file,
+    {},
+    { name = run.name(root, 'probe-rust-src') }
+  )
+  if code == 126 then
+    return 'image'
+  end
+  if code ~= 127 then
+    -- Docker could not answer; ask again next time rather than guess.
+    return nil
+  end
+  return table.concat({ 'rift', toolchain.release, toolchain.commit, toolchain.date or '' }, '\t')
+end
+
+--- Where rust-analyzer's std source comes from, as `info` fields:
+--- `std_source` (`image`, `rift`, `app_env`, or nil when unknown) and, for
+--- `rift`, the `toolchain` to fetch it for.
+---@param cfg table
+---@param app table
+---@param root string
+---@return table
+local function std_source(cfg, app, root)
+  local configured = languages.env(app, 'RUST_SRC_PATH')
+  if configured and configured ~= '' then
+    -- The developer pointed rust-analyzer at a source already.
+    return { std_source = 'app_env' }
+  end
+
+  local key = toolchain_key(root)
+  local answer = run.recall(root, app, key)
+  if not answer then
+    answer = ask_toolchain(cfg, app, root)
+    if answer then
+      run.remember(root, app, key, answer)
+    end
+  end
+
+  if answer == 'image' then
+    return { std_source = 'image' }
+  end
+  local release, commit, date = (answer or ''):match('^rift\t([^\t]+)\t(%x+)\t([^\t]*)$')
+  if not release then
+    return {}
+  end
+  return {
+    std_source = 'rift',
+    toolchain = { release = release, commit = commit, date = date ~= '' and date or nil },
+  }
+end
+
+---@param cfg table
 ---@param app table from `container.inspect`
 ---@param root string host project path
 ---@return table resolved partial: `env` and `info`
-function M.resolve(_cfg, app, root)
-  local info = { cargo_home = languages.env(app, 'CARGO_HOME') }
+function M.resolve(cfg, app, root)
+  local info = vim.tbl_extend(
+    'force',
+    { cargo_home = languages.env(app, 'CARGO_HOME') },
+    std_source(cfg, app, root)
+  )
   local env = {}
 
   local host_target = target_dir(app, root)
@@ -72,6 +222,59 @@ function M.resolve(_cfg, app, root)
   end
 
   return { env = env, workdir = root, info = info }
+end
+
+--- Toolchains whose source could not be fetched this session, so a
+--- reconnect does not retry a download that just failed, nor say so twice.
+local unavailable = {}
+
+--- Give rust-analyzer std's source when the image has none: the toolchain's
+--- `rust-src`, fetched once into rift's cache (`provision.rust_src`),
+--- mounted read-only, and named by `RUST_SRC_PATH`, which rust-analyzer
+--- reads before it looks in the sysroot -- and before it would run `rustup
+--- component add rust-src` in a container that forgets it on exit.
+---
+--- When the source cannot be fetched the server starts as before, and
+--- fetches it itself if it can.
+---@param _cfg table
+---@param _app table
+---@param _root string
+---@param resolved rift.Resolved
+---@return rift.Resolved
+function M.deliver(_cfg, _app, _root, resolved)
+  local toolchain = resolved.info.toolchain
+  if resolved.info.std_source ~= 'rift' or not toolchain then
+    return resolved
+  end
+
+  local key = rust_src.dir(toolchain)
+  if unavailable[key] then
+    return resolved
+  end
+
+  local host, err = rust_src.ensure(toolchain)
+  if not host then
+    unavailable[key] = true
+    log.warn(
+      string.format(
+        'rift: could not fetch std source for Rust %s (%s); rust-analyzer will try to '
+          .. 'fetch it on each start. Add `rust-src` to the image (`rustup component add '
+          .. 'rust-src` in the Dockerfile) to avoid this.',
+        toolchain.release,
+        tostring(err)
+      )
+    )
+    return resolved
+  end
+
+  resolved.env.RUST_SRC_PATH = rust_src.SRC_PATH
+  table.insert(resolved.info.extra_mounts, { source = host, dst = rust_src.MOUNT, readonly = true })
+  return resolved
+end
+
+--- Forget this session's failed fetches. With `languages.forget`.
+function M.forget()
+  unavailable = {}
 end
 
 return M

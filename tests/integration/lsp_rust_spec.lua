@@ -1,7 +1,8 @@
 --- End-to-end for rust-analyzer: a `.gz` release asset delivered to the host
 --- cache, a crate graph resolved through the image's own cargo, `gd` into a
---- registry source that exists nowhere on the host, and the build directory
---- staying out of the developer's project.
+--- registry source that exists nowhere on the host, std resolved from rift's
+--- copy of the toolchain's source, and the build directory staying out of the
+--- developer's project.
 ---
 --- Requires `tests/integration/setup.sh` to have run. Skipped unless
 --- `RIFT_INTEGRATION` is set; `make test-integration` sets it.
@@ -279,6 +280,66 @@ describe('rift integration (rust, rust-analyzer)', function()
   --
   -- Last but one: a server that lost the variable is taken down below, and
   -- the tests that read diagnostics expect the long-running one.
+  it("resolves std from rift's copy of the toolchain's source", function()
+    ensure_attached()
+
+    local position
+    for i, line in ipairs(vim.api.nvim_buf_get_lines(main_buf, 0, -1, false)) do
+      local col = line:find('println!', 1, true)
+      if col then
+        position = { line = i - 1, character = col + 1 }
+        break
+      end
+    end
+    assert.is_truthy(position, '`println!` is not in the fixture')
+
+    local location
+    wait_for('a definition for println!', function()
+      local responses = vim.lsp.buf_request_sync(main_buf, 'textDocument/definition', {
+        textDocument = { uri = vim.uri_from_bufnr(main_buf) },
+        position = position,
+      }, 20000)
+      for _, response in pairs(responses or {}) do
+        local result = response.result
+        if result and not vim.tbl_isempty(result) then
+          location = vim.islist(result) and result[1] or result
+          return true
+        end
+      end
+      return false
+    end)
+
+    -- `rust:1-slim` has no `rust-src`. Without rift's copy rust-analyzer
+    -- would run `rustup component add rust-src` in its throwaway container
+    -- on every start, and land in the sysroot instead.
+    local uri = location.uri or location.targetUri
+    assert.is_truthy(
+      uri:match('^file:///opt/rift%-rust%-src/library/std/'),
+      "expected std's source under /opt/rift-rust-src, got " .. uri
+    )
+
+    local names = tooling_containers()
+    assert.equals(1, #names)
+    local fetched = sh(
+      'docker',
+      'exec',
+      names[1],
+      'sh',
+      '-c',
+      'test -d "$(rustc --print sysroot)/lib/rustlib/src/rust/library" && echo fetched || echo none'
+    )
+    assert.equals('none', fetched, 'rust-analyzer fetched rust-src into its container itself')
+
+    -- From the host copy, read-only, through the shim's tooling mounts.
+    vim.lsp.util.show_document(location, 'utf-8', { focus = true })
+    local std = vim.api.nvim_get_current_buf()
+    assert.equals(vim.uri_to_fname(uri), vim.api.nvim_buf_get_name(std))
+    assert.is_true(vim.bo[std].readonly, 'the std buffer is writable')
+    assert.is_true(vim.api.nvim_buf_line_count(std) > 1, 'the std buffer is empty')
+
+    vim.api.nvim_set_current_buf(main_buf)
+  end)
+
   it('keeps CARGO_TARGET_DIR when Neovim restarts the server after :RiftConnect', function()
     ensure_attached()
     local target_dir = require('rift.languages.rust').TARGET_DIR

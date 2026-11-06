@@ -238,16 +238,29 @@ describe('rift.languages', function()
       local calls
       calls, restore = stub_system({})
 
-      local resolved = languages.introspect(cfg(), APP, ROOT, 'rust')
+      local resolved = languages.introspect(cfg(), APP, ROOT, 'c')
 
       assert.same({}, calls)
-      assert.same(languages.resolve(cfg(), APP, ROOT, 'rust'), resolved)
+      assert.same(languages.resolve(cfg(), APP, ROOT, 'c'), resolved)
     end)
 
     it('reports an unknown language instead of throwing', function()
       local resolved, err = languages.introspect(cfg(), APP, ROOT, 'cobol')
       assert.is_nil(resolved)
       assert.is_truthy(err:find('cobol', 1, true))
+    end)
+  end)
+
+  describe('deliver()', function()
+    it('hands resolved back unchanged for a language with nothing to deliver', function()
+      local calls
+      calls, restore = stub_system({})
+
+      local resolved = languages.resolve(cfg(), APP, ROOT, 'c')
+      local delivered = languages.deliver(cfg(), APP, ROOT, 'c', vim.deepcopy(resolved))
+
+      assert.same({}, calls)
+      assert.same(resolved, delivered)
     end)
   end)
 

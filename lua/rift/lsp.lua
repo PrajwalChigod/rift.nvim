@@ -621,6 +621,10 @@ function M.attach(cfg, app, root, server_name)
     return false
   end
 
+  -- After the server's own install, so a server that cannot be provisioned
+  -- downloads nothing else either.
+  resolved = languages.deliver(cfg, app, root, lang, resolved)
+
   local mounts, state = M.mounts(resolved, adapter)
 
   -- A server attached again while its client is up -- connect restoring

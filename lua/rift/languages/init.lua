@@ -103,6 +103,17 @@ end
 function M.forget()
   resolved_cache = {}
   introspected_cache = {}
+  -- A language may keep session state of its own (Rust's failed fetches);
+  -- only modules already loaded can hold any.
+  for name, mod in pairs(package.loaded) do
+    if
+      name:match('^rift%.languages%.[%w_]+$')
+      and type(mod) == 'table'
+      and type(mod.forget) == 'function'
+    then
+      mod.forget()
+    end
+  end
 end
 
 --- What starting a server for `name` needs, with the defaults every adapter
@@ -134,6 +145,29 @@ function M.resolve(cfg, app, root, name)
     }
   end)
   return vim.deepcopy(resolved_cache[key]), nil
+end
+
+--- `resolved` with whatever the language delivers from rift's cache for a
+--- server to start with: Rust's std source. The third question, after
+--- `resolve` and `introspect`, and the only one that may download, so only
+--- an attach asks it -- never `:checkhealth` or `:RiftUpdate`, which
+--- `resolve` also serves. A language with nothing to deliver hands
+--- `resolved` back as it is.
+---
+--- Not memoised here: a language that downloads keeps its own artifact in
+--- the cache, so every attach after the first is a `stat`.
+---@param cfg table
+---@param app table
+---@param root string host project path
+---@param name string language name
+---@param resolved rift.Resolved from `resolve`, this attach's own copy
+---@return rift.Resolved
+function M.deliver(cfg, app, root, name, resolved)
+  local mod = M.get(name)
+  if not mod or type(mod.deliver) ~= 'function' then
+    return resolved
+  end
+  return mod.deliver(cfg, app, root, resolved) or resolved
 end
 
 --- `resolve`, plus what the image's toolchain says about itself, merged into
