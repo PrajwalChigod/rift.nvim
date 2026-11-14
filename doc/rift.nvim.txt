@@ -597,12 +597,13 @@ C and C++~
         image about, `cc` or `c++`.
 
         clangd **writes**: `--background-index` persists an index to
-        `<project>/.cache/clangd/index/`, and no flag moves it. rift
-        mounts a directory from its own cache over that path, so the
-        index lands in `stdpath('cache')/rift/index/` instead. Docker
-        creates the mountpoint, so an empty `.cache/clangd` appears in
-        your project -- nothing is ever written into it, and git does not
-        track empty directories.
+        `.cache/clangd/index/` beside the `compile_commands.json` it
+        reads -- `<project>/build/` for a CMake project -- and no flag
+        moves it. rift mounts a directory from its own cache over that
+        path, so the index lands in `stdpath('cache')/rift/index/`
+        instead. The mountpoint is an empty `.cache/clangd` next to your
+        compilation database, which rift creates as you -- nothing is
+        ever written into it, and git does not track empty directories.
 
         Upstream publishes exactly one Linux build, x86_64 and
         glibc-linked. On an arm64 image, or a musl one such as Alpine,
@@ -769,7 +770,12 @@ on Apple Silicon gets amd64 binaries. rift reads it from
 Downloads run on the host with `curl`. Where the project publishes a
 checksum -- npm's for every JS server and `tsc`, Node's `SHASUMS256.txt`,
 the `.sha256` beside each `ty` and `ruff` asset -- the download is checked
-against it and refused on a mismatch. A version appears in the cache only
+against it and refused on a mismatch. `clangd` publishes none, so its zip
+is checked against the sha256 GitHub records for the asset, read from the
+release's asset page; a page with no digest for it refuses the download.
+GitHub records digests only for assets uploaded since June 2025, so a
+`clangd` pinned before 20.1.8 cannot be installed: pin 20.1.8 or later.
+A version appears in the cache only
 once it is complete, so two Neovims installing the same server at once
 do not trip over each other. What a crash can leave behind is a
 `downloads/<pid>-<asset>` while a download lasts, or a

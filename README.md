@@ -88,8 +88,8 @@ working.
   `.git/info/exclude` rather than the shared `.gitignore`. A server that
   insists on writing beside your source gets a directory from rift's cache
   mounted over the path it wants, so only the empty mountpoint is left behind
-  — `clangd` leaves an empty `.cache/clangd`, and git does not track empty
-  directories.
+  — `clangd` leaves an empty `.cache/clangd` next to your
+  `compile_commands.json`, and git does not track empty directories.
 - **Your container** — nothing. rift never writes into it, and never recreates
   it.
 - **The repo** — nothing. No Dockerfile, Compose, `.dockerignore` or

@@ -13,6 +13,7 @@
 --- **Where the background index goes.** See `index_dir`.
 local log = require('rift.log')
 local provision = require('rift.provision')
+local run = require('rift.run')
 
 local M = {}
 
@@ -25,15 +26,18 @@ local BUILD_DIRS = { '.', 'build', 'out', 'cmake-build-debug' }
 
 --- Where clangd's background index is written.
 ---
---- clangd persists it to `<project>/.cache/clangd/index/`, and no flag moves
+--- clangd persists it to `.cache/clangd/index/` **beside the
+--- `compile_commands.json` it reads** (see `index_mount`), and no flag moves
 --- it -- verified against 22.1.6, whose `--help` offers `--background-index`
 --- with no path option at all. Under path parity that directory is the
 --- developer's own, so rift mounts one of its own over it and the index
 --- lands in the host cache instead.
 ---
---- Docker creates the mountpoint, so two **empty** directories appear in the
---- project (`.cache/clangd`). Nothing is ever written into them, and git
---- does not track empty directories, so nothing reaches the repo.
+--- The mountpoint is two **empty** directories in the project
+--- (`.cache/clangd`, in the build directory when the database is there).
+--- Nothing is ever written into them, and git does not track empty
+--- directories, so nothing reaches the repo. rift creates them itself, as
+--- the developer: see `resolve_for`.
 ---@param root string host project path
 ---@return string host_dir
 function M.index_dir(root)
@@ -44,10 +48,19 @@ end
 
 --- Where clangd writes inside the container -- the path it would have used
 --- anyway, which is the point of mounting over it.
+---
+--- That is the directory of the compilation database, not the project root:
+--- clangd keeps one index per database, beside it. With
+--- `--compile-commands-dir=<project>/build` -- every CMake project -- it
+--- writes `<project>/build/.cache/clangd/index/` (verified 2026-11-06,
+--- 22.1.6, abseil-cpp), so a mount at the root stayed empty while the index
+--- went into the developer's build directory. Without a database clangd has
+--- no project to index; the root is as good as anywhere.
 ---@param root string host project path
+---@param db_dir string? the directory holding `compile_commands.json`
 ---@return string
-function M.index_mount(root)
-  return root .. '/.cache/clangd'
+function M.index_mount(root, db_dir)
+  return (db_dir or root) .. '/.cache/clangd'
 end
 
 --- The compilation database for this project, or nil.
@@ -85,12 +98,21 @@ end
 ---@param root string host project path
 ---@return table resolved partial: `env` and `info`
 function M.resolve_for(lang, cfg, root)
+  local db_dir = compile_commands(cfg, lang, root)
+  local mount = M.index_mount(root, db_dir)
   local info = {
-    compile_commands = compile_commands(cfg, lang, root),
+    compile_commands = db_dir,
     extra_mounts = {
-      { source = M.index_dir(root), dst = M.index_mount(root) },
+      { source = M.index_dir(root), dst = mount },
     },
   }
+
+  -- Created here, as the developer, before Docker gets to it. A native Linux
+  -- daemon creates a missing mountpoint as root, inside the developer's own
+  -- build directory, and a plain `rm -rf build` then fails on it
+  -- (verified 2026-11-14, Docker 27.5). An existing directory is mounted
+  -- over as it is.
+  run.mkdir(mount)
 
   if not info.compile_commands then
     log.warn(
