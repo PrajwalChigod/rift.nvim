@@ -15,9 +15,10 @@
 --- already supports and which Docker Desktop emulates.
 ---
 --- **It writes.** `--background-index` persists an index to
---- `<project>/.cache/clangd/index/`, with no flag to move it, so
---- `languages/c.lua` mounts a directory from the host cache over that path.
---- The index lands in rift's cache and the repo stays clean.
+--- `.cache/clangd/index/` beside the compilation database (`<project>/build/`
+--- for CMake), with no flag to move it, so `languages/c.lua` mounts a
+--- directory from the host cache over that path. The index lands in rift's
+--- cache and the repo stays clean.
 local adapters = require('rift.adapters.lsp')
 local c = require('rift.languages.c')
 local path = require('rift.path')
@@ -57,6 +58,9 @@ M.provision = {
     end
     return string.format('clangd-linux-%s.zip', platform.tag)
   end,
+  -- clangd publishes no checksum file, so the zip is checked against the
+  -- sha256 GitHub records for the asset: see `provision.release_checksum`.
+  checksum = 'github_digest',
   -- Neither build is static, so a cached artifact from a project on the
   -- other C library must not be reused: see `provision.wrong_libc`.
   libc_sensitive = true,
@@ -116,8 +120,8 @@ function M.inject(ctx)
     args[#args + 1] = string.format('--path-mappings=%s=%s', mount.source, mount.destination)
   end
 
-  -- The index directory mounted over `<project>/.cache/clangd` arrives
-  -- through `ctx.extra_mounts`, from `languages/c.lua`.
+  -- The index directory, mounted over `.cache/clangd` beside the database,
+  -- arrives through `ctx.extra_mounts`, from `languages/c.lua`.
   return adapters.config(ctx, M, { args = args })
 end
 

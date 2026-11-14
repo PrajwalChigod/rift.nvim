@@ -81,12 +81,12 @@ end
 --- A writable per-project directory in the host cache, created on demand.
 ---
 --- For the servers that insist on writing beside the source: cargo builds
---- into `<project>/target`, clangd's background index into
---- `<project>/.cache/clangd`. Under path parity those are the developer's
---- own directories, so rift points each server at one of its own instead and
---- mounts it where the server expects to write. Nothing lands in the repo,
---- a host-run `cargo build` and the container never fight over the same
---- artifacts, and the cache outlives both the tooling container and a
+--- into `<project>/target`, clangd's background index into `.cache/clangd`
+--- beside the compilation database. Under path parity those are the
+--- developer's own directories, so rift points each server at one of its own
+--- instead and mounts it where the server expects to write. Nothing lands in
+--- the repo, a host-run `cargo build` and the container never fight over the
+--- same artifacts, and the cache outlives both the tooling container and a
 --- `docker compose down -v`.
 ---
 --- Keyed by `run.project_key`, the same segment the env files use.
@@ -493,13 +493,69 @@ function M.download(url, dest, opts)
   return true, nil
 end
 
+--- The sha256 GitHub lists for `asset` on a release's asset page, from the
+--- page's HTML.
+---
+--- Each asset on the page is a download link followed by its digest
+--- (`sha256:<hex>`, recorded by GitHub when the file was uploaded). Only the
+--- stretch from this asset's own link to the next asset's link is read, so a
+--- neighbour's digest is never taken for this one; the closing quote keeps
+--- `x.tar.xz` from matching `x.tar.xz.sig`. Anything but exactly one digest
+--- there is an error: a page GitHub has reshaped must refuse the download,
+--- not skip the check.
+---@param html string
+---@param repo string `owner/name`
+---@param tag string
+---@param asset string
+---@return string? hex
+---@return string? err
+function M.parse_github_digest(html, repo, tag, asset)
+  local prefix = string.format('href="/%s/releases/download/%s/', repo, tag)
+  local _, start = html:find(prefix .. asset .. '"', 1, true)
+  if not start then
+    return nil, string.format('%s is not on the release page', asset)
+  end
+  local stop = html:find(prefix, start + 1, true) or #html + 1
+  local found = {}
+  for hex in html:sub(start + 1, stop - 1):gmatch('sha256:(%x+)') do
+    if #hex == 64 then
+      found[hex:lower()] = true
+    end
+  end
+  local hexes = vim.tbl_keys(found)
+  if #hexes == 0 then
+    -- GitHub started recording digests in June 2025 and did not backfill
+    -- them: for clangd, 20.1.8 is the first release that has one.
+    return nil,
+      string.format(
+        'the release page lists no sha256 for %s. GitHub records one only for assets '
+          .. 'uploaded since June 2025, so an older release cannot be verified: '
+          .. 'pin a newer version',
+        asset
+      )
+  end
+  if #hexes > 1 then
+    return nil, string.format('the release page lists more than one sha256 for %s', asset)
+  end
+  return hexes[1], nil
+end
+
 --- The checksum a GitHub release publishes for `url`, as `download` takes
 --- it, or nil when the descriptor declares none.
 ---
 --- `checksum = 'sha256_file'`: a `<asset>.sha256` beside each asset holding
---- `<hex>  <asset>`, as cargo-dist writes them (ty, ruff). A descriptor that
---- declares one and a file that cannot be fetched is a refusal, not an
---- unverified install.
+--- `<hex>  <asset>`, as cargo-dist writes them (ty, ruff).
+---
+--- `checksum = 'github_digest'`: the sha256 GitHub records for every release
+--- asset, for a project that publishes no checksum file of its own (clangd).
+--- Read from the release's asset page
+--- (`github.com/<repo>/releases/expanded_assets/<tag>`), a web page like the
+--- `releases/latest` redirect `github_latest` reads, not the REST API with
+--- its 60-requests-an-hour budget. Same trust as a `.sha256`: both are
+--- served by GitHub beside the asset.
+---
+--- A descriptor that declares a checksum and a checksum that cannot be had
+--- is a refusal, not an unverified install.
 ---@param desc table the descriptor
 ---@param url string the asset's download URL
 ---@return table? sums
@@ -508,6 +564,25 @@ function M.release_checksum(desc, url)
   if desc.checksum == nil then
     return nil, nil
   end
+
+  if desc.checksum == 'github_digest' then
+    local repo, tag, asset =
+      url:match('^https://github%.com/([^/]+/[^/]+)/releases/download/([^/]+)/([^/]+)$')
+    if not repo then
+      return nil, 'not a GitHub release asset: ' .. url
+    end
+    local page = string.format('https://github.com/%s/releases/expanded_assets/%s', repo, tag)
+    local html, ferr = M.fetch(page)
+    if not html then
+      return nil, ferr
+    end
+    local hex, perr = M.parse_github_digest(html, repo, tag, asset)
+    if not hex then
+      return nil, string.format('cannot verify %s: %s (%s)', asset, perr, page)
+    end
+    return { sha256 = hex }, nil
+  end
+
   if desc.checksum ~= 'sha256_file' then
     return nil, string.format('unknown checksum `%s`', tostring(desc.checksum))
   end

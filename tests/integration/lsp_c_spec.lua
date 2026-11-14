@@ -94,6 +94,7 @@ end
 
 local FIXTURE = fixture_dir()
 local MAIN = FIXTURE .. '/main.c'
+local BUILD = FIXTURE .. '/build'
 
 ---@return string[] names
 local function tooling_containers()
@@ -167,7 +168,9 @@ describe('rift integration (c, clangd)', function()
   -- all reports that #error, so the flags assertion below catches it.
   local DEFINE = { ['main.c'] = 'RIFT_MAIN', ['util.c'] = 'RIFT_UTIL' }
 
-  --- Write the compilation database naming the container's paths.
+  --- Write the compilation database naming the container's paths, into
+  --- `build/` as CMake does. clangd keeps its index beside the database, so
+  --- this is also what proves the index mount follows it there.
   ---
   --- It cannot be committed: the host paths the mapping resolves to are
   --- absolute and differ between a laptop and a CI runner. Real projects
@@ -181,7 +184,10 @@ describe('rift integration (c, clangd)', function()
         file = APP_DEST .. '/' .. file,
       }
     end
-    vim.fn.writefile({ vim.json.encode(entries) }, FIXTURE .. '/compile_commands.json')
+    -- One left at the root by an older checkout would be found first.
+    vim.fn.delete(FIXTURE .. '/compile_commands.json')
+    vim.fn.mkdir(BUILD, 'p')
+    vim.fn.writefile({ vim.json.encode(entries) }, BUILD .. '/compile_commands.json')
   end
 
   local function prepare()
@@ -503,8 +509,10 @@ describe('rift integration (c, clangd)', function()
   it("indexes into rift's cache, leaving the project empty", function()
     ensure_attached()
 
+    -- Beside the database in `build/`, where clangd writes it -- not the
+    -- project root's `.cache/clangd`.
     local index = require('rift.languages.c').index_dir(FIXTURE)
-    local mount = index .. ':' .. FIXTURE .. '/.cache/clangd'
+    local mount = index .. ':' .. BUILD .. '/.cache/clangd'
 
     -- 1. rift redirects the index out of the project...
     assert.is_nil(index:match('^' .. vim.pesc(FIXTURE)), 'the index directory is in the project')
@@ -515,7 +523,7 @@ describe('rift integration (c, clangd)', function()
 
     -- 2. ...and clangd really writes through it. Its own storage directory
     -- appearing on the host side of the mount is the proof: clangd creates
-    -- `<project>/.cache/clangd/index` only once it has a project to persist,
+    -- `<build>/.cache/clangd/index` only once it has a project to persist,
     -- and that path is the mount, so the bytes land in rift's cache.
     local ok, err = pcall(wait_for, 'clangd to open its index storage', function()
       assert(clangd(), 'the clangd client exited while waiting')
@@ -532,8 +540,10 @@ describe('rift integration (c, clangd)', function()
       )
     )
 
-    -- 3. ...and nothing lands in the project. Docker created `.cache/clangd`
-    -- as the mountpoint; it must stay empty.
+    -- 3. ...and nothing lands in the project. Docker created
+    -- `build/.cache/clangd` as the mountpoint; it must stay empty, and so must
+    -- the root's, where an index used to be looked for.
+    assert.same({}, vim.fn.glob(BUILD .. '/.cache/clangd/*', false, true))
     assert.same({}, vim.fn.glob(FIXTURE .. '/.cache/clangd/*', false, true))
 
     -- Deliberately not asserted: that clangd leaves `*.idx` shards behind.

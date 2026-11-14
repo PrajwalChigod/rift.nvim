@@ -4,6 +4,31 @@ All notable changes to rift.nvim are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/).
 
+## [0.1.13] - 2026-11-14
+
+### Fixed
+
+- clangd's index no longer lands in a CMake project's build directory.
+  clangd keeps its index beside the `compile_commands.json` it reads, and
+  rift redirected only the one at the project root, so with the database
+  in `build/` (CMake's layout) the index was written to
+  `build/.cache/clangd/index/` in your tree, and `:RiftCleanup` left it
+  there. rift now redirects the index wherever the database is. An index
+  already in your build directory is no longer used or updated; delete
+  `build/.cache/clangd` to reclaim the space.
+- clangd's download is verified. clangd publishes no checksum file, so its
+  zip was unpacked as it arrived. It is now checked against the sha256
+  GitHub records for every release asset, read from the release's asset
+  page, and refused on a mismatch or when the page lists no digest for it.
+  GitHub records digests only for files uploaded since June 2025, so a
+  clangd pinned before 20.1.8 can no longer be installed; pin 20.1.8 or
+  later.
+- clangd's empty `.cache/clangd` mountpoint no longer blocks deleting your
+  build directory. On a native Linux Docker the daemon created it as root,
+  so a plain `rm -rf build` failed with "Permission denied"; rift now
+  creates it as you. The one earlier versions left at your project root
+  is still root's: remove it with `sudo rm -rf .cache/clangd`.
+
 ## [0.1.12] - 2026-10-30
 
 ### Added
@@ -285,6 +310,7 @@ committed file in your project changes.
 - Docker on this machine: Docker Engine, Docker Desktop or colima. A remote
   Docker engine is refused, and Podman is not supported.
 
+[0.1.13]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.13
 [0.1.12]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.12
 [0.1.11]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.11
 [0.1.10]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.10

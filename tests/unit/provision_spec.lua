@@ -280,6 +280,67 @@ describe('rift.provision', function()
     end)
   end)
 
+  describe('parse_github_digest()', function()
+    local A, B, C = string.rep('a', 64), string.rep('b', 64), string.rep('c', 64)
+
+    --- A release's asset page reduced to what is read: each asset's link,
+    --- then its digest (GitHub shows it twice: the text and a copy button).
+    local function page(assets)
+      local out = {}
+      for _, a in ipairs(assets) do
+        out[#out + 1] = string.format(
+          '<a href="/o/r/releases/download/v1/%s" rel="nofollow">%s</a>%s',
+          a[1],
+          a[1],
+          a[2] and string.format('<span>sha256:%s</span><b value="sha256:%s"></b>', a[2], a[2])
+            or ''
+        )
+      end
+      return table.concat(out, '\n')
+    end
+
+    it("takes the asset's own digest, not a neighbour's", function()
+      local html = page({ { 'a.zip.sig', A }, { 'a.zip', B }, { 'b.zip', C } })
+      assert.equals(B, provision.parse_github_digest(html, 'o/r', 'v1', 'a.zip'))
+    end)
+
+    it('does not match an asset whose name extends this one', function()
+      local html = page({ { 'a.tar.xz.sig', A }, { 'a.tar.xz', B } })
+      assert.equals(B, provision.parse_github_digest(html, 'o/r', 'v1', 'a.tar.xz'))
+      assert.equals(A, provision.parse_github_digest(html, 'o/r', 'v1', 'a.tar.xz.sig'))
+    end)
+
+    it('refuses an asset the page does not list', function()
+      local hex, err = provision.parse_github_digest(page({ { 'b.zip', A } }), 'o/r', 'v1', 'a.zip')
+      assert.is_nil(hex)
+      assert.is_truthy(err:find('not on the release page', 1, true), err)
+    end)
+
+    it('refuses an asset listed with no digest, without reading the next one', function()
+      local html = page({ { 'a.zip', nil }, { 'b.zip', A } })
+      local hex, err = provision.parse_github_digest(html, 'o/r', 'v1', 'a.zip')
+      assert.is_nil(hex)
+      assert.is_truthy(err:find('no sha256', 1, true), err)
+      -- Most often a release from before GitHub recorded digests: say so.
+      assert.is_truthy(err:find('pin a newer version', 1, true), err)
+    end)
+
+    it('refuses two different digests for one asset', function()
+      local html =
+        page({ { 'a.zip', A } }):gsub('<b value="sha256:%x+">', '<b value="sha256:' .. B .. '">')
+      local hex, err = provision.parse_github_digest(html, 'o/r', 'v1', 'a.zip')
+      assert.is_nil(hex)
+      assert.is_truthy(err:find('more than one', 1, true), err)
+    end)
+
+    it('refuses a release_checksum for a URL that is not a release asset', function()
+      local sums, err =
+        provision.release_checksum({ checksum = 'github_digest' }, 'https://example.com/a.zip')
+      assert.is_nil(sums)
+      assert.is_truthy(err:find('not a GitHub release asset', 1, true), err)
+    end)
+  end)
+
   describe('host_tools()', function()
     --- `{ tool = { servers } }`, for asserting without caring about order.
     local function by_tool(list)

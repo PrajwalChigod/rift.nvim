@@ -182,11 +182,48 @@ describe('rift.languages.c', function()
       local mount = resolved.info.extra_mounts[1]
 
       -- clangd has no flag to move its index, so rift mounts over the path
-      -- it insists on using.
+      -- it insists on using: the root's, with no database to sit beside.
       assert.equals(project .. '/.cache/clangd', mount.dst)
       assert.is_truthy(mount.source:match('^' .. vim.pesc(cache) .. '/index/'))
       assert.is_nil(mount.source:match('^' .. vim.pesc(project)))
       assert.equals(1, vim.fn.isdirectory(mount.source))
+    end)
+
+    it('follows the compilation database into the build directory', function()
+      -- clangd keeps its index beside the database it reads. With the
+      -- database in `build/` (every CMake project) a mount at the root stayed
+      -- empty and the index went into the developer's build directory.
+      local dir = write_db('build')
+      _, restore = stub_system({ { entrypoint = 'cc', stdout = 'cc\n' } })
+
+      local mount = languages.resolve(cfg(), APP, project, 'c').info.extra_mounts[1]
+
+      assert.equals(dir .. '/.cache/clangd', mount.dst)
+      assert.equals(c.index_dir(project), mount.source)
+    end)
+
+    it('follows a configured build_dir', function()
+      local dir = write_db('out/debug')
+      _, restore = stub_system({ { entrypoint = 'c++', stdout = 'c++\n' } })
+
+      local conf = cfg({ languages = { cpp = { build_dir = 'out/debug' } } })
+      local mount = languages.resolve(conf, APP, project, 'cpp').info.extra_mounts[1]
+
+      assert.equals(dir .. '/.cache/clangd', mount.dst)
+    end)
+
+    it('creates the mountpoint itself, before Docker can', function()
+      -- A native Linux daemon creates a missing mountpoint as root, and the
+      -- developer's `rm -rf build` then fails on it.
+      local dir = write_db('build')
+      _, restore = stub_system({ { entrypoint = 'cc', stdout = 'cc\n' } })
+      assert.equals(0, vim.fn.isdirectory(dir .. '/.cache/clangd'))
+
+      local mount = languages.resolve(cfg(), APP, project, 'c').info.extra_mounts[1]
+
+      assert.equals(1, vim.fn.isdirectory(mount.dst))
+      assert.same({}, vim.fn.glob(mount.dst .. '/*', false, true))
+      assert.equals(vim.uv.getuid(), assert(vim.uv.fs_stat(mount.dst)).uid)
     end)
 
     it('is writable by a container running as another uid', function()

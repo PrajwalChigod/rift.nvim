@@ -239,6 +239,9 @@ describe('rift.adapters.lsp.clangd', function()
   end)
 
   describe('release_dir', function()
+    --- The asset pages the last `stub` was asked for.
+    local fetched = {}
+
     it('climbs out of the binary to find the package root', function()
       assert.equals(
         '/x/clangd_22.1.6',
@@ -272,11 +275,55 @@ describe('rift.adapters.lsp.clangd', function()
       return archive
     end
 
-    --- Stub the network (release lookup, download) and the one docker call
-    --- provisioning makes -- the musl loader probe behind `provision.libc`.
+    --- The sha256 of `path`, as GitHub would list it.
+    ---@param path string
+    ---@return string
+    local function sha256(path)
+      return original_system({ 'shasum', '-a', '256', path }):wait().stdout:match('^(%x+)')
+    end
+
+    --- The release's asset page as GitHub serves it, reduced to what rift
+    --- reads: each asset's link followed by its digest. `hex` is the zip's;
+    --- a neighbour on either side, one whose name extends the zip's, carries
+    --- a different digest that must never be taken for it.
+    ---@param hex string? nil: the zip is listed with no digest
+    ---@return string
+    local function release_page(hex)
+      local function entry(name, digest)
+        return string.format(
+          '<a href="/clangd/clangd/releases/download/22.1.6/%s" rel="nofollow">'
+            .. '<span class="text-bold">%s</span></a>%s',
+          name,
+          name,
+          digest
+              and string.format(
+                '<span class="Truncate-text">sha256:%s</span>'
+                  .. '<clipboard-copy value="sha256:%s"></clipboard-copy>',
+                digest,
+                digest
+              )
+            or ''
+        )
+      end
+      return table.concat({
+        entry('clangd-debug-symbols-windows-22.1.6.7z', string.rep('1', 64)),
+        entry('clangd-linux-22.1.6.zip', hex),
+        entry('clangd-linux-22.1.6.zip.sig', string.rep('2', 64)),
+      }, '\n')
+    end
+
+    --- Stub the network (release lookup, asset page, download) and the one
+    --- docker call provisioning makes -- the musl loader probe behind
+    --- `provision.libc`. The asset page lists `page_hex`, the archive's own
+    --- digest unless given.
     ---@param archive string
     ---@param loader_code integer 127 when the image has no musl loader
-    local function stub(archive, loader_code)
+    ---@param page_hex string|false? false: the page lists no digest for it
+    local function stub(archive, loader_code, page_hex)
+      if page_hex == nil then
+        page_hex = sha256(archive)
+      end
+      fetched = {}
       vim.system = function(argv, ...)
         if argv[1] == 'docker' then
           return {
@@ -293,6 +340,14 @@ describe('rift.adapters.lsp.clangd', function()
           if a == '-o' then
             dest = argv[i + 1]
           end
+        end
+        if argv[#argv]:match('/releases/expanded_assets/') then
+          fetched[#fetched + 1] = argv[#argv]
+          return {
+            wait = function()
+              return { code = 0, stdout = release_page(page_hex or nil), stderr = '' }
+            end,
+          }
         end
         -- `-I` is the release lookup, which also names `-o /dev/null`.
         if dest and not vim.tbl_contains(argv, '-I') then
@@ -362,6 +417,49 @@ describe('rift.adapters.lsp.clangd', function()
       assert.is_truthy(err:match('glibc'), err)
 
       vim.fn.delete(archive)
+    end)
+
+    describe('verification', function()
+      -- clangd publishes no checksum file; the zip is checked against the
+      -- sha256 GitHub lists for it on the release's asset page.
+      it('checks the zip against the digest on the release page', function()
+        local archive = fixture_zip()
+        stub(archive, 127)
+
+        local bin, err =
+          provision.ensure(cfg(), APP, assert(adapters.get('clangd')), { root = ROOT })
+
+        assert.is_nil(err)
+        assert.equals('/opt/rift/clangd/bin/clangd', bin)
+        assert.same({ 'https://github.com/clangd/clangd/releases/expanded_assets/22.1.6' }, fetched)
+        vim.fn.delete(archive)
+      end)
+
+      it('rejects a zip whose digest does not match, and links nothing', function()
+        local archive = fixture_zip()
+        stub(archive, 127, string.rep('0', 64))
+
+        local bin, err =
+          provision.ensure(cfg(), APP, assert(adapters.get('clangd')), { root = ROOT })
+
+        assert.is_nil(bin)
+        assert.is_truthy(err:find('sha256 mismatch', 1, true), err)
+        assert.equals(nil, vim.uv.fs_lstat(cache .. '/bin/linux-amd64/clangd'))
+        vim.fn.delete(archive)
+      end)
+
+      it('refuses, rather than installing unverified, when the page lists no digest', function()
+        local archive = fixture_zip()
+        stub(archive, 127, false)
+
+        local bin, err =
+          provision.ensure(cfg(), APP, assert(adapters.get('clangd')), { root = ROOT })
+
+        assert.is_nil(bin)
+        assert.is_truthy(err:find('cannot verify clangd-linux-22.1.6.zip', 1, true), err)
+        assert.equals(nil, vim.uv.fs_lstat(cache .. '/bin/linux-amd64/clangd'))
+        vim.fn.delete(archive)
+      end)
     end)
   end)
 end)
