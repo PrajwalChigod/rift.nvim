@@ -237,11 +237,14 @@ describe('rift.languages', function()
     it('is resolve() for a language with nothing to ask', function()
       local calls
       calls, restore = stub_system({})
+      -- c's resolve creates clangd's index mountpoint, so it needs a real root.
+      local root = vim.fs.joinpath(cache, 'proj')
+      vim.fn.mkdir(root, 'p')
 
-      local resolved = languages.introspect(cfg(), APP, ROOT, 'c')
+      local resolved = languages.introspect(cfg(), APP, root, 'c')
 
       assert.same({}, calls)
-      assert.same(languages.resolve(cfg(), APP, ROOT, 'c'), resolved)
+      assert.same(languages.resolve(cfg(), APP, root, 'c'), resolved)
     end)
 
     it('reports an unknown language instead of throwing', function()
@@ -256,8 +259,11 @@ describe('rift.languages', function()
       local calls
       calls, restore = stub_system({})
 
-      local resolved = languages.resolve(cfg(), APP, ROOT, 'c')
-      local delivered = languages.deliver(cfg(), APP, ROOT, 'c', vim.deepcopy(resolved))
+      local root = vim.fs.joinpath(cache, 'proj')
+      vim.fn.mkdir(root, 'p')
+
+      local resolved = languages.resolve(cfg(), APP, root, 'c')
+      local delivered = languages.deliver(cfg(), APP, root, 'c', vim.deepcopy(resolved))
 
       assert.same({}, calls)
       assert.same(resolved, delivered)
