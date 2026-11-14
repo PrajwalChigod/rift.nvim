@@ -4,7 +4,7 @@ All notable changes to rift.nvim are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.1.14] - 2026-11-14
 
 ### Changed
 
@@ -327,6 +327,7 @@ committed file in your project changes.
 - Docker on this machine: Docker Engine, Docker Desktop or colima. A remote
   Docker engine is refused, and Podman is not supported.
 
+[0.1.14]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.14
 [0.1.13]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.13
 [0.1.12]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.12
 [0.1.11]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.11
