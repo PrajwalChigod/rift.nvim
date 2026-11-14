@@ -1,7 +1,10 @@
---- Rust toolchain introspection, and the build directory that keeps
---- rust-analyzer's `cargo check` out of the developer's own `target/`.
+--- Rust toolchain introspection, the build directory that keeps
+--- rust-analyzer's `cargo check` out of the developer's own `target/`, and
+--- the std source rift delivers when the image has none.
 local languages = require('rift.languages')
+local log = require('rift.log')
 local rust = require('rift.languages.rust')
+local rust_src = require('rift.provision.rust_src')
 local run = require('rift.run')
 local H = require('tests.helpers')
 
@@ -20,6 +23,31 @@ local APP = {
 
 local ROOT = '/Users/me/proj'
 
+local COMMIT = '48a229ceaefd4985c50990b14116b6d856af0985'
+local SYSROOT = '/usr/local/rustup/toolchains/1.98.1-aarch64-unknown-linux-gnu'
+local SRC_PROBE = SYSROOT .. '/lib/rustlib/src/rust/library/core/Cargo.toml'
+
+--- `rustc -vV`, `rustc --print sysroot`, and a sysroot without the source
+--- (docker's 127 for an entrypoint that is not there).
+local RUSTC = {
+  {
+    entrypoint = 'rustc',
+    arg = '-vV',
+    stdout = table.concat({
+      'rustc 1.98.1 (48a229cea 2026-09-01)',
+      'binary: rustc',
+      'commit-hash: ' .. COMMIT,
+      'commit-date: 2026-09-01',
+      'host: aarch64-unknown-linux-gnu',
+      'release: 1.98.1',
+      'LLVM version: 22.1.8',
+      '',
+    }, '\n'),
+  },
+  { entrypoint = 'rustc', arg = '--print', stdout = SYSROOT .. '\n' },
+  { entrypoint = SRC_PROBE, code = 127 },
+}
+
 local cfg = H.cfg
 
 local stub_system = H.stub_system
@@ -32,6 +60,7 @@ end
 
 describe('rift.languages.rust', function()
   local cache, original_cache_dir, restore, _
+  local original_ensure, original_warn = rust_src.ensure, log.warn
 
   before_each(function()
     -- `resolve` memoises per container for the session; without this each test
@@ -51,22 +80,159 @@ describe('rift.languages.rust', function()
       restore = nil
     end
     run.cache_dir = original_cache_dir
+    rust_src.ensure = original_ensure
+    log.warn = original_warn
     vim.fn.delete(cache, 'rf')
   end)
 
-  it('asks the image nothing: cargo finds its own toolchain', function()
+  it('answers from the saved toolchain without asking the image', function()
     -- rust-analyzer resolves the toolchain through `cargo` on the image's
-    -- `PATH`, and the preflight already checked `cargo` is there. Nothing
-    -- read a probe of `rustc --print sysroot`, and it cost a container on
-    -- every start (~150 ms measured).
-    local calls
-    calls, restore = stub_system({})
+    -- `PATH`, and the preflight already checked `cargo` is there. The one
+    -- question this module asks -- which `rustc`, and whether it has std's
+    -- source -- is asked once per container and saved.
+    _, restore = stub_system(RUSTC)
+    languages.resolve(cfg(), APP, ROOT, 'rust')
+    restore()
+    languages.forget()
 
+    local calls
+    calls, restore = stub_system(RUSTC)
     local resolved = languages.resolve(cfg(), APP, ROOT, 'rust')
 
     assert.same({}, calls)
     assert.equals('/usr/local/cargo', resolved.info.cargo_home)
     assert.equals(ROOT, resolved.workdir)
+    assert.equals('rift', resolved.info.std_source)
+  end)
+
+  describe("std's source", function()
+    it('asks rustc which toolchain it is and whether its sysroot has the source', function()
+      local calls
+      calls, restore = stub_system(RUSTC)
+
+      local resolved = languages.resolve(cfg(), APP, ROOT, 'rust')
+
+      -- `rustc -vV` and `rustc --print sysroot`, then the sysroot's source.
+      assert.equals(3, #calls)
+      assert.equals(SRC_PROBE, H.entrypoint(calls[3].argv))
+      assert.equals('rift', resolved.info.std_source)
+      assert.same(
+        { release = '1.98.1', commit = COMMIT, date = '2026-09-01' },
+        resolved.info.toolchain
+      )
+      -- Nothing is downloaded or mounted by resolve: `:checkhealth` asks it too.
+      assert.is_nil(resolved.env.RUST_SRC_PATH)
+    end)
+
+    it('leaves std to the image when its sysroot has the source', function()
+      _, restore = stub_system({ RUSTC[1], RUSTC[2], { entrypoint = SRC_PROBE, code = 126 } })
+
+      local resolved = languages.resolve(cfg(), APP, ROOT, 'rust')
+      local ensured = 0
+      rust_src.ensure = function()
+        ensured = ensured + 1
+      end
+      resolved = languages.deliver(cfg(), APP, ROOT, 'rust', resolved)
+
+      assert.equals('image', resolved.info.std_source)
+      assert.equals(0, ensured)
+      assert.is_nil(resolved.env.RUST_SRC_PATH)
+    end)
+
+    it('leaves a RUST_SRC_PATH the app sets alone, and asks nothing', function()
+      local calls
+      calls, restore = stub_system(RUSTC)
+
+      local app = with_env({ 'PATH=/usr/bin', 'RUST_SRC_PATH=/src/rust/library' })
+      local resolved = languages.resolve(cfg(), app, ROOT, 'rust')
+
+      assert.same({}, calls)
+      assert.equals('app_env', resolved.info.std_source)
+    end)
+
+    it('saves nothing when docker could not run the probe', function()
+      _, restore = stub_system({ { entrypoint = 'rustc', code = 125, stderr = 'daemon gone' } })
+      local resolved = languages.resolve(cfg(), APP, ROOT, 'rust')
+      restore()
+      languages.forget()
+
+      assert.is_nil(resolved.info.std_source)
+
+      local calls
+      calls, restore = stub_system(RUSTC)
+      resolved = languages.resolve(cfg(), APP, ROOT, 'rust')
+      assert.equals(3, #calls)
+      assert.equals('rift', resolved.info.std_source)
+    end)
+
+    it('asks again when the project changes its toolchain file', function()
+      local root = H.scratch()
+      _, restore = stub_system(RUSTC)
+      languages.resolve(cfg(), APP, root, 'rust')
+      restore()
+      languages.forget()
+
+      -- rustup picks the toolchain from this file, so the saved answer may
+      -- be another toolchain's.
+      vim.fn.writefile({ '[toolchain]', 'channel = "1.97.0"' }, root .. '/rust-toolchain.toml')
+      local calls
+      calls, restore = stub_system(RUSTC)
+      languages.resolve(cfg(), APP, root, 'rust')
+      vim.fn.delete(root, 'rf')
+
+      assert.equals(3, #calls)
+    end)
+
+    it('cannot match a source to a rustc without a commit hash', function()
+      assert.is_nil(rust.parse_version('rustc 1.85.0\nrelease: 1.85.0\ncommit-hash: unknown\n'))
+      assert.same(
+        { release = '1.98.1', commit = COMMIT, date = '2026-09-01' },
+        rust.parse_version(RUSTC[1].stdout)
+      )
+    end)
+
+    it('mounts the source read-only and names it in RUST_SRC_PATH', function()
+      _, restore = stub_system(RUSTC)
+      local resolved = languages.resolve(cfg(), APP, ROOT, 'rust')
+      rust_src.ensure = function(toolchain)
+        assert.equals('1.98.1', toolchain.release)
+        return '/cache/rust-src/1.98.1/rust'
+      end
+
+      resolved = languages.deliver(cfg(), APP, ROOT, 'rust', resolved)
+
+      assert.equals('/opt/rift-rust-src/library', resolved.env.RUST_SRC_PATH)
+      local mount = resolved.info.extra_mounts[#resolved.info.extra_mounts]
+      assert.same(
+        { source = '/cache/rust-src/1.98.1/rust', dst = '/opt/rift-rust-src', readonly = true },
+        mount
+      )
+      -- The build directory is still there beside it.
+      assert.equals(rust.TARGET_DIR, resolved.info.extra_mounts[1].dst)
+    end)
+
+    it('starts the server without it when it cannot be fetched, and says so once', function()
+      _, restore = stub_system(RUSTC)
+      local resolved = languages.resolve(cfg(), APP, ROOT, 'rust')
+      local ensured, warned = 0, {}
+      rust_src.ensure = function()
+        ensured = ensured + 1
+        return nil, 'offline'
+      end
+      log.warn = function(msg)
+        warned[#warned + 1] = msg
+      end
+
+      local first = languages.deliver(cfg(), APP, ROOT, 'rust', vim.deepcopy(resolved))
+      local second = languages.deliver(cfg(), APP, ROOT, 'rust', vim.deepcopy(resolved))
+
+      assert.is_nil(first.env.RUST_SRC_PATH)
+      assert.is_nil(second.env.RUST_SRC_PATH)
+      assert.equals(1, ensured)
+      assert.equals(1, #warned)
+      assert.is_truthy(warned[1]:find('offline', 1, true))
+      assert.is_truthy(warned[1]:find('rust-src', 1, true))
+    end)
   end)
 
   describe('the build directory', function()

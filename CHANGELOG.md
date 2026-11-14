@@ -4,6 +4,23 @@ All notable changes to rift.nvim are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/).
 
+## [0.1.14] - 2026-11-14
+
+### Changed
+
+- Rust resolves std without a download on every start. rust-analyzer needs
+  std's source, and when the image has none -- the `rust:*-slim` images do
+  not -- it ran `rustup component add rust-src` inside its tooling
+  container, which is thrown away with Neovim: 9 MB fetched and 78 MB
+  unpacked each time, and std never resolved offline or behind a proxy.
+  rift now asks the image's `rustc` which toolchain it is, downloads that
+  toolchain's source once into its cache, checked against the published
+  checksum and the compiler's own commit, and mounts it read-only. An image
+  with its own source, or a `RUST_SRC_PATH` the container sets, is left
+  alone. On a Docker Desktop Mac, std definitions and diagnostics on an
+  axum service came about 0.45 s sooner; on Linux, with no file sharing
+  in the way, the saving should be closer to the 1.7 s the download took.
+
 ## [0.1.13] - 2026-11-14
 
 ### Fixed
@@ -310,6 +327,7 @@ committed file in your project changes.
 - Docker on this machine: Docker Engine, Docker Desktop or colima. A remote
   Docker engine is refused, and Podman is not supported.
 
+[0.1.14]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.14
 [0.1.13]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.13
 [0.1.12]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.12
 [0.1.11]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.11

@@ -80,8 +80,10 @@ end
 --- Fake `vim.system`, dispatching on the container entrypoint.
 ---
 --- `results` is a list of `{ entrypoint = "python3", code = 0, stdout = ... }`
---- consulted in order; the first whose entrypoint matches wins. An argv
---- nothing matches exits 127, as docker does for a missing entrypoint.
+--- consulted in order; the first whose entrypoint matches wins. `arg`, when
+--- given, must also be one of the argv's elements, for two probes of the
+--- same entrypoint (`rustc -vV`, `rustc --print sysroot`). An argv nothing
+--- matches exits 127, as docker does for a missing entrypoint.
 ---@param results table[]
 ---@return table calls every `{ argv, opts }` passed to `vim.system`, in order
 ---@return function restore
@@ -92,7 +94,7 @@ function H.stub_system(results)
   vim.system = function(argv, opts)
     calls[#calls + 1] = { argv = argv, opts = opts }
     for _, r in ipairs(results) do
-      if r.entrypoint == H.entrypoint(argv) then
+      if r.entrypoint == H.entrypoint(argv) and (r.arg == nil or vim.tbl_contains(argv, r.arg)) then
         return {
           wait = function()
             return { code = r.code or 0, stdout = r.stdout or '', stderr = r.stderr or '' }

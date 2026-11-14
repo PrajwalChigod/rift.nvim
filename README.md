@@ -141,7 +141,10 @@ Rust also *writes*: `rust-analyzer` diagnoses by running `cargo check`. rift
 points it at a build directory in its own host cache rather than your
 project's `target/`, so a `cargo build` on the host and the server in the
 container never clobber each other's artifacts — and the cache survives a
-`docker compose down -v`, so the cold check is paid once.
+`docker compose down -v`, so the cold check is paid once. When your image has no
+std source (the `rust:*-slim` images do not), rift downloads the one for your
+image's exact toolchain once, instead of rust-analyzer fetching it into a
+throwaway container on every start.
 
 For JavaScript and TypeScript, rift picks the server from **the TypeScript
 your project depends on**, because with TypeScript 7 the server *is* the

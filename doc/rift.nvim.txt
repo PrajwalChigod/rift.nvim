@@ -632,6 +632,21 @@ Rust~
         `CARGO_TARGET_DIR`, rift leaves it alone and mounts nothing: you
         have already said where your builds go.
 
+        rust-analyzer needs std's source to resolve anything in std. When
+        your image has none -- the `rust:*-slim` images do not -- it runs
+        `rustup component add rust-src` itself, which in a container that
+        is thrown away with Neovim meant downloading it on every start, and
+        no std at all offline. rift asks your image's `rustc` which
+        toolchain it is, downloads that toolchain's `rust-src` once into
+        `stdpath('cache')/rift/rust-src/`, checks it against its published
+        checksum and against the commit your `rustc` was built from, and
+        mounts it read-only at `/opt/rift-rust-src` with `RUST_SRC_PATH`
+        pointing at it. An image that has the source keeps using its own,
+        and a `RUST_SRC_PATH` your container sets is left alone. Stable
+        toolchains, and nightly or beta ones whose build can be found by
+        date, are covered; for any other rust-analyzer fetches the source
+        as before.
+
         rust-analyzer ships no statically linked build: its musl and
         glibc releases are both dynamically linked, and neither runs on
         the other's image. rift probes your image for musl's loader and
@@ -696,7 +711,8 @@ buffer works the same way.
 A server can also land in a file only its own container has, under a
 mount rift added: clangd's builtin headers and `tsc`'s `lib.*.d.ts` under
 `/opt/rift`, a `node_modules` volume mounted at the project's path, or
-cargo's build output under `/opt/rift-target`. Those open read-only too --
+cargo's build output under `/opt/rift-target`, std's source under
+`/opt/rift-rust-src`. Those open read-only too --
 read from rift's host cache, or fetched from where your container has the
 volume.
 
@@ -757,6 +773,11 @@ Everything rift downloads or caches lives under `stdpath('cache')/rift/`:
                          gopls's file cache and Go's build cache (see
                          |rift-go|)
     index/<project>/     clangd's index (see |rift-c|)
+    rust-src/<release>-<commit>/
+                         std's source for a Rust toolchain whose image
+                         has none, mounted read-only at /opt/rift-rust-src
+                         (see |rift-rust|); shared by every project on that
+                         toolchain, so |:RiftCleanup| keeps it
     state/<server>/      scratch space a server writes to, mounted at
                          `/opt/rift-state/<server>`; a debug or test
                          adapter keeps a project's state in
@@ -770,12 +791,13 @@ on Apple Silicon gets amd64 binaries. rift reads it from
 Downloads run on the host with `curl`. Where the project publishes a
 checksum -- npm's for every JS server and `tsc`, Node's `SHASUMS256.txt`,
 the `.sha256` beside each `ty` and `ruff` asset -- the download is checked
-against it and refused on a mismatch. `clangd` publishes none, so its zip
-is checked against the sha256 GitHub records for the asset, read from the
-release's asset page; a page with no digest for it refuses the download.
-GitHub records digests only for assets uploaded since June 2025, so a
-`clangd` pinned before 20.1.8 cannot be installed: pin 20.1.8 or later.
-A version appears in the cache only
+against it and refused on a mismatch; std's source for Rust is checked
+against the `.sha256` static.rust-lang.org publishes. `clangd` publishes
+none, so its zip is checked against the sha256 GitHub records for the
+asset, read from the release's asset page; a page with no digest for it
+refuses the download. GitHub records digests only for assets uploaded
+since June 2025, so a `clangd` pinned before 20.1.8 cannot be installed:
+pin 20.1.8 or later. A version appears in the cache only
 once it is complete, so two Neovims installing the same server at once
 do not trip over each other. What a crash can leave behind is a
 `downloads/<pid>-<asset>` while a download lasts, or a
