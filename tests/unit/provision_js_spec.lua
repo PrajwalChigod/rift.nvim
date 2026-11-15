@@ -34,7 +34,7 @@ local scratch = H.scratch
 
 describe('rift.provision js_bundle', function()
   local cache, fixtures, original_system, original_cache_dir, original_libc
-  local curls, tools
+  local curls, tools, probes
   --- What `provision.libc` answers for the image: `gnu` unless a test says.
   local libc
 
@@ -83,9 +83,21 @@ describe('rift.provision js_bundle', function()
   --- `SHASUMS256.txt` answers `sums` or the archive's real hash, a download
   --- copies the archive into place. Everything else runs for real, and is
   --- recorded in `tools`.
-  ---@param opts { registry: table?, archive: string?, fail: boolean?, sums: string? }
+  --- A `docker run` (the probe of rift's Node) answers `opts.probe`, or
+  --- exits 0, and is recorded in `probes`.
+  ---@param opts { registry: table?, archive: string?, fail: boolean?, sums: string?,
+  ---  probe: table? }
   local function stub_curl(opts)
     vim.system = function(argv, ...)
+      if argv[1] == 'docker' then
+        probes[#probes + 1] = argv
+        local r = opts.probe or {}
+        return {
+          wait = function()
+            return { code = r.code or 0, stdout = r.stdout or '', stderr = r.stderr or '' }
+          end,
+        }
+      end
       if argv[1] ~= 'curl' then
         tools[#tools + 1] = argv
         return original_system(argv, ...)
@@ -141,7 +153,7 @@ describe('rift.provision js_bundle', function()
   before_each(function()
     cache, fixtures = scratch(), scratch()
     vim.fn.mkdir(cache .. '/bin/linux-arm64', 'p')
-    curls, tools = {}, {}
+    curls, tools, probes = {}, {}, {}
     libc = 'gnu'
 
     original_system = vim.system
@@ -259,6 +271,57 @@ describe('rift.provision js_bundle', function()
       )
     end)
 
+    it('moves the link back to a build already on disk, downloading nothing', function()
+      -- A glibc project and a musl one on the same machine: each connect to
+      -- the other moves the link. Both builds are unpacked after the first
+      -- round, and that is all a switch needs.
+      stub_curl({ archive = node_tarball('arm64') })
+      node.ensure(ctx())
+      libc = 'musl'
+      node.ensure(ctx())
+      local gnu = cache .. '/bin/linux-arm64/versions/node/gnu/' .. node.VERSION .. '/bin/node'
+      local inode = vim.uv.fs_stat(gnu).ino
+      local before_curls, before_tools = #curls, #tools
+
+      libc = 'gnu'
+      local bin, err = node.ensure(ctx())
+
+      assert.is_nil(err)
+      assert.equals(cache .. '/bin/linux-arm64/node', bin)
+      assert.equals(
+        'versions/node/gnu/' .. node.VERSION .. '/bin/node',
+        vim.uv.fs_readlink(cache .. '/bin/linux-arm64/node')
+      )
+      assert.equals(before_curls, #curls)
+      assert.equals(before_tools, #tools)
+      assert.equals(inode, vim.uv.fs_stat(gnu).ino)
+
+      libc = 'musl'
+      node.ensure(ctx())
+      assert.equals(before_curls, #curls)
+      assert.equals(
+        'versions/node/musl/' .. node.VERSION .. '/bin/node',
+        vim.uv.fs_readlink(cache .. '/bin/linux-arm64/node')
+      )
+    end)
+
+    it('neither downloads nor links in a dry run', function()
+      stub_curl({ archive = node_tarball('arm64') })
+      node.ensure(ctx())
+      libc = 'musl'
+      node.ensure(ctx())
+      libc = 'gnu'
+
+      local bin, err = node.ensure(ctx({ dry_run = true }))
+
+      assert.is_nil(bin)
+      assert.is_truthy(err:find('no node in the cache', 1, true), err)
+      assert.equals(
+        'versions/node/musl/' .. node.VERSION .. '/bin/node',
+        vim.uv.fs_readlink(cache .. '/bin/linux-arm64/node')
+      )
+    end)
+
     it('makes it executable for whatever user the container runs as', function()
       stub_curl({ archive = node_tarball('arm64') })
       node.ensure(ctx())
@@ -340,6 +403,126 @@ describe('rift.provision js_bundle', function()
       assert.is_nil(bin)
       assert.is_truthy(err:find('download failed', 1, true))
       assert.equals(0, vim.fn.filereadable(cache .. '/bin/linux-arm64/node'))
+    end)
+  end)
+
+  describe('a musl image without the C++ runtime', function()
+    -- What musl's loader prints when the image has neither library; it
+    -- stops at the first.
+    local LOADER = table.concat({
+      'Error loading shared library libgcc_s.so.1: No such file or directory '
+        .. '(needed by /opt/rift/node)',
+      'Error relocating /opt/rift/node: _Unwind_SetIP: symbol not found',
+    }, '\n')
+    local ROOT = '/Users/me/api'
+
+    local function musl_ctx(over)
+      return ctx(vim.tbl_extend('force', {
+        root = ROOT,
+        app = vim.tbl_extend('force', APP, { name = 'api-1', image_ref = 'python:3.13-alpine' }),
+      }, over or {}))
+    end
+
+    before_each(function()
+      libc = 'musl'
+    end)
+
+    it('refuses the server, naming the library and the package that brings it', function()
+      stub_curl({ archive = node_tarball('arm64'), probe = { code = 127, stderr = LOADER } })
+
+      local bin, err = node.ensure(musl_ctx())
+
+      assert.is_nil(bin)
+      assert.is_truthy(err:find('pyright cannot run in container `api-1`', 1, true), err)
+      assert.is_truthy(err:find('python:3.13-alpine has no libgcc_s.so.1', 1, true), err)
+      assert.is_truthy(err:find('apk add --no-cache libstdc++', 1, true), err)
+      -- It asked rift's own Node, through the mount, in a probe container.
+      assert.equals(1, #probes)
+      assert.equals('/opt/rift/node', H.entrypoint(probes[1]))
+      assert.is_truthy(
+        vim.tbl_contains(probes[1], cache .. '/bin/linux-arm64:/opt/rift:ro'),
+        vim.inspect(probes[1])
+      )
+      -- Node stays in the cache: the image is what has to change.
+      assert.equals(1, vim.fn.filereadable(cache .. '/bin/linux-arm64/node'))
+    end)
+
+    it('asks the image once: the refusal is saved for it', function()
+      stub_curl({ archive = node_tarball('arm64'), probe = { code = 127, stderr = LOADER } })
+      node.ensure(musl_ctx())
+
+      local bin, err = node.ensure(musl_ctx())
+
+      assert.is_nil(bin)
+      assert.is_truthy(err:find('libgcc_s.so.1', 1, true), err)
+      assert.equals(1, #probes)
+    end)
+
+    it('runs when the image has them, and saves that too', function()
+      stub_curl({ archive = node_tarball('arm64'), probe = { stdout = 'v' .. node.VERSION } })
+
+      local bin, err = node.ensure(musl_ctx())
+      assert.is_nil(err)
+      assert.equals(cache .. '/bin/linux-arm64/node', bin)
+
+      bin, err = node.ensure(musl_ctx())
+      assert.is_nil(err)
+      assert.equals(cache .. '/bin/linux-arm64/node', bin)
+      assert.equals(1, #probes)
+    end)
+
+    it('does not refuse on an answer docker could not give, nor save it', function()
+      stub_curl({ archive = node_tarball('arm64'), probe = { code = 125, stderr = 'daemon' } })
+
+      local bin = node.ensure(musl_ctx())
+      assert.equals(cache .. '/bin/linux-arm64/node', bin)
+
+      node.ensure(musl_ctx())
+      assert.equals(2, #probes)
+    end)
+
+    it('does not take any 127 for a missing library', function()
+      stub_curl({
+        archive = node_tarball('arm64'),
+        probe = { code = 127, stderr = 'exec: "/opt/rift/node": no such file or directory' },
+      })
+
+      local bin = node.ensure(musl_ctx())
+      assert.equals(cache .. '/bin/linux-arm64/node', bin)
+    end)
+
+    it('names no server when there is none, as for a language probe', function()
+      stub_curl({ archive = node_tarball('arm64'), probe = { code = 127, stderr = LOADER } })
+
+      local c = musl_ctx()
+      c.adapter = nil
+
+      local _, err = node.ensure(c)
+
+      assert.is_truthy(err:find("rift: rift's Node cannot run", 1, true), err)
+    end)
+
+    it('asks nothing of a glibc image', function()
+      libc = 'gnu'
+      stub_curl({ archive = node_tarball('arm64'), probe = { code = 127, stderr = LOADER } })
+
+      local bin = node.ensure(musl_ctx())
+
+      assert.equals(cache .. '/bin/linux-arm64/node', bin)
+      assert.equals(0, #probes)
+    end)
+
+    it('asks nothing in a dry run', function()
+      stub_curl({ archive = node_tarball('arm64'), probe = { code = 127, stderr = LOADER } })
+      -- Installed by an attach without a project, which asks nothing.
+      local c = musl_ctx()
+      c.root = nil
+      node.ensure(c)
+
+      local bin = node.ensure(musl_ctx({ dry_run = true }))
+
+      assert.equals(cache .. '/bin/linux-arm64/node', bin)
+      assert.equals(0, #probes)
     end)
   end)
 

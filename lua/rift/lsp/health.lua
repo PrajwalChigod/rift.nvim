@@ -12,6 +12,7 @@ local docker = require('rift.docker')
 local guard = require('rift.lsp.guard')
 local languages = require('rift.languages')
 local lsp = require('rift.lsp')
+local node = require('rift.provision.node')
 local provision = require('rift.provision')
 local session = require('rift.session')
 
@@ -75,7 +76,7 @@ end
 ---@param adapter rift.lsp.Adapter
 local function check_requires(cfg, app, root, adapter)
   for _, req in ipairs(adapter.requires or {}) do
-    local err = lsp.requirement(cfg, app, root, req.bin)
+    local err = lsp.requirement(cfg, app, root, req.bin, req.env)
     if err then
       health.error(
         string.format(
@@ -92,6 +93,31 @@ local function check_requires(cfg, app, root, adapter)
       -- only docker's own 126/127 mean it could not be run at all.
       health.ok(string.format('%s: `%s` present in the image', adapter.name, req.bin))
     end
+  end
+end
+
+--- Report whether rift's Node runs in the image, for a server on it.
+---
+--- The question the attach asks before it enables the server; answered from
+--- what was saved, or by one short-lived container. Only once Node is in
+--- the cache: before that `check_artifact` has already said what to do.
+---@param cfg table
+---@param app table
+---@param root string
+---@param adapter rift.lsp.Adapter
+local function check_runtime(cfg, app, root, adapter)
+  if vim.tbl_get(adapter, 'provision', 'kind') ~= 'js_bundle' then
+    return
+  end
+  local bin_dir = provision.bin_mount(app)
+  if not bin_dir or vim.fn.filereadable(bin_dir .. '/node') == 0 then
+    return
+  end
+
+  local refusal = node.cannot_run(cfg, app, root, bin_dir, adapter.name)
+  if refusal then
+    local lines = vim.split(refusal:gsub('^rift: ', ''), '\n', { plain = true })
+    health.error(lines[1], { vim.trim(lines[2] or '') })
   end
 end
 
@@ -360,6 +386,7 @@ function M.check()
         health.error(aerr)
       else
         check_artifact(cfg, app, root, adapter, resolved)
+        check_runtime(cfg, app, root, adapter)
         check_requires(cfg, app, root, adapter)
         check_registration(cfg, adapter)
       end

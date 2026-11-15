@@ -411,6 +411,30 @@ describe('rift.languages.javascript', function()
       )
     end)
 
+    it("mounts each workspace package's own node_modules at its host path too", function()
+      -- A pnpm workspace in compose: the root's node_modules and each
+      -- package's on a volume of its own. Without the second mount a
+      -- package's own dependencies do not resolve.
+      root = project({})
+      _, restore = stub_system({ node = { stdout = '5.8.3' } })
+      local app = vim.tbl_extend('force', APP, {
+        mounts = {
+          { type = 'bind', source = root, destination = '/app' },
+          { type = 'volume', name = 'b_nm', destination = '/app/packages/b/node_modules' },
+          { type = 'volume', name = 'root_nm', destination = '/app/node_modules' },
+          { type = 'volume', name = 'a_nm', destination = '/app/packages/a/node_modules' },
+        },
+      })
+
+      local resolved = languages.resolve(cfg(), app, root, 'javascript')
+
+      assert.same({
+        { volume = 'root_nm', dst = root .. '/node_modules' },
+        { volume = 'a_nm', dst = root .. '/packages/a/node_modules' },
+        { volume = 'b_nm', dst = root .. '/packages/b/node_modules' },
+      }, resolved.info.extra_mounts)
+    end)
+
     it('emits nothing when node_modules is inside the bind mount', function()
       root = project({})
       _, restore = stub_system({ node = { stdout = '7.0.2' } })
@@ -525,6 +549,79 @@ describe('rift.languages.javascript', function()
       })
 
       assert.equals('nm', javascript.node_modules(app, '/Users/me/web').volume)
+    end)
+
+    describe("a workspace package's own", function()
+      local ROOT = '/Users/me/ws'
+
+      it('is found under the bind mount, by the host path it belongs at', function()
+        local app = vim.tbl_extend('force', APP, {
+          mounts = {
+            { type = 'bind', source = ROOT, destination = '/app' },
+            { type = 'volume', name = 'a_nm', destination = '/app/packages/a/node_modules' },
+          },
+        })
+
+        local nm = javascript.node_modules(app, ROOT)
+
+        assert.is_nil(nm.volume, "a package's node_modules is not the root's")
+        assert.same({
+          {
+            volume = 'a_nm',
+            destination = '/app/packages/a/node_modules',
+            host = ROOT .. '/packages/a/node_modules',
+          },
+        }, nm.nested)
+      end)
+
+      it('is handled like a volume when it is bind-mounted from elsewhere', function()
+        local app = vim.tbl_extend('force', APP, {
+          mounts = {
+            { type = 'bind', source = ROOT, destination = '/app' },
+            {
+              type = 'bind',
+              source = '/Users/me/nm-a',
+              destination = '/app/packages/a/node_modules',
+              rw = false,
+            },
+          },
+        })
+
+        assert.same({
+          {
+            source = '/Users/me/nm-a',
+            destination = '/app/packages/a/node_modules',
+            host = ROOT .. '/packages/a/node_modules',
+            readonly = true,
+          },
+        }, javascript.node_modules(app, ROOT).nested)
+      end)
+
+      it('is found under the workdir when nothing bind-mounts the project', function()
+        local app = vim.tbl_extend('force', APP, {
+          workdir = '/src',
+          mounts = {
+            { type = 'volume', name = 'a_nm', destination = '/src/packages/a/node_modules' },
+          },
+        })
+
+        local nested = javascript.node_modules(app, ROOT).nested
+        assert.equals(1, #nested)
+        assert.equals(ROOT .. '/packages/a/node_modules', nested[1].host)
+      end)
+
+      it("leaves out another service's, outside the project", function()
+        local app = vim.tbl_extend('force', APP, {
+          mounts = {
+            { type = 'bind', source = ROOT, destination = '/app' },
+            { type = 'bind', source = '/Users/me/other', destination = '/other' },
+            { type = 'volume', name = 'o_nm', destination = '/other/pkg/node_modules' },
+            { type = 'volume', name = 'x_nm', destination = '/elsewhere/node_modules' },
+          },
+        })
+
+        assert.same({}, javascript.node_modules(app, ROOT).nested)
+      end)
     end)
 
     it('ignores a node_modules volume belonging to somewhere else', function()

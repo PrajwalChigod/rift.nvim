@@ -451,8 +451,9 @@ end
 ---@param app table
 ---@param root string
 ---@param bin string
+---@param env table<string, string>? for the probe, from the `requires` entry
 ---@return string? reason `missing` or `not-executable`
-function M.requirement(cfg, app, root, bin)
+function M.requirement(cfg, app, root, bin, env)
   local key = app.image .. '\0' .. bin
 
   async.exclusive('requires\0' .. key, function()
@@ -467,7 +468,7 @@ function M.requirement(cfg, app, root, bin)
       return
     end
 
-    local _, perr, code = run.probe(cfg, app, root, bin, { 'version' })
+    local _, perr, code = run.probe(cfg, app, root, bin, { 'version' }, { env = env })
     local reason = (perr == 'missing' or perr == 'not-executable') and perr or nil
     if not reason and run.answered(code) then
       run.remember(root, app, saved, 'present')
@@ -488,7 +489,7 @@ end
 ---@return string? err
 function M.preflight(cfg, app, root, adapter)
   for _, entry in ipairs(adapter.requires or {}) do
-    local reason = M.requirement(cfg, app, root, entry.bin)
+    local reason = M.requirement(cfg, app, root, entry.bin, entry.env)
     if reason then
       return false,
         requires_message(adapter.name, app, entry, reason, sibling_services(cfg, app, root))
@@ -519,7 +520,7 @@ local function ask_ahead(cfg, app, root, adapter, lang)
   local asks = {}
   for _, entry in ipairs(adapter.requires or {}) do
     asks[#asks + 1] = function()
-      M.requirement(cfg, app, root, entry.bin)
+      M.requirement(cfg, app, root, entry.bin, entry.env)
     end
   end
   asks[#asks + 1] = function()

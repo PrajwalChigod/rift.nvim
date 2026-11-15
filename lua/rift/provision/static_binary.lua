@@ -83,6 +83,20 @@ end
 local function install(ctx, tag)
   local desc, name = ctx.descriptor, ctx.adapter.name
 
+  -- Unpacked already. For a libc-sensitive server that is a project on the
+  -- other C library having moved the link since: the release is on disk,
+  -- and only the link needs to move back. Not for a pin, which must not
+  -- move that link (and finds its own version before it gets here).
+  local unpacked = provision.find_file(provision.version_dir(ctx, tag), desc.bin, 2)
+  if unpacked and ctx.version == 'latest' then
+    local linked, lerr = provision.install_bin(ctx, unpacked)
+    if not linked then
+      return nil, lerr
+    end
+    log.debug(string.format('rift: linked %s %s at %s', name, tag, linked))
+    return linked, nil
+  end
+
   local asset, aerr = M.asset_name(desc, provision.platform_for(ctx), tag)
   if not asset then
     return nil, string.format('rift: cannot install %s: %s', name, aerr or 'no asset')

@@ -153,6 +153,28 @@ describe('rift.lsp requires preflight', function()
     assert.equals(APP.image, probe[#probe - 1], 'the probe did not run the app image')
   end)
 
+  it("hands the probe a requirement's own env", function()
+    -- `cargo` is rustup's proxy: without auto-install off, a toolchain file
+    -- naming a toolchain the image lacks makes this probe install it.
+    local calls
+    calls, restore = stub_system({ go = { stdout = GO_JSON }, compose = COMPOSE_PS })
+
+    attach(
+      cfg(),
+      APP,
+      { { bin = 'go', why = 'it runs `go list`', env = { GOTOOLCHAIN = 'local' } } }
+    )
+
+    local probe
+    for _, call in ipairs(calls) do
+      if entrypoint(call.argv) == 'go' and vim.tbl_contains(call.argv, 'version') then
+        probe = call.argv
+      end
+    end
+    local envfile = probe[index_of(probe, '--env-file') + 1]
+    assert.is_true(vim.tbl_contains(vim.fn.readfile(envfile), 'GOTOOLCHAIN=local'), envfile)
+  end)
+
   it('lets a satisfied requirement through to provisioning', function()
     _, restore = stub_system({ go = { stdout = GO_JSON }, compose = COMPOSE_PS })
 

@@ -526,6 +526,34 @@ describe('rift.provision', function()
       assert.equals('/opt/rift/ty', bin)
     end)
 
+    it("moves the link back to the other C library's build on disk, downloading nothing", function()
+      -- rust-analyzer's builds are libc-specific: a glibc project and a musl
+      -- one each move the link. After the first round both are unpacked.
+      local sensitive = vim.deepcopy(ADAPTER)
+      sensitive.provision.libc_sensitive = true
+      local bin_dir = cache .. '/bin/linux-arm64'
+      for _, libc in ipairs({ 'gnu', 'musl' }) do
+        vim.fn.mkdir(bin_dir .. '/versions/ty/' .. libc .. '/v1', 'p')
+        vim.fn.writefile({ libc }, bin_dir .. '/versions/ty/' .. libc .. '/v1/ty')
+      end
+      assert(provision.link(bin_dir .. '/ty', 'versions/ty/musl/v1/ty'))
+      local original_libc = provision.libc
+      provision.libc = function()
+        return 'gnu'
+      end
+      stub_network({ tag = 'v1' })
+
+      local bin, err = provision.ensure(cfg(), APP, sensitive)
+      provision.libc = original_libc
+
+      assert.is_nil(err)
+      assert.equals('/opt/rift/ty', bin)
+      assert.equals('versions/ty/gnu/v1/ty', vim.uv.fs_readlink(bin_dir .. '/ty'))
+      -- The release lookup, and no download.
+      assert.equals(1, #curls())
+      assert.is_true(vim.tbl_contains(curls()[1], '-I'))
+    end)
+
     it('accepts a binary the developer placed by hand', function()
       vim.fn.mkdir(cache .. '/bin/linux-arm64', 'p')
       vim.fn.writefile({ 'bin' }, cache .. '/bin/linux-arm64/ty')

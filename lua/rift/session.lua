@@ -566,7 +566,8 @@ end
 local reported_warnings = {}
 
 --- Say what a language warns about for this project: today, JavaScript
---- dependencies baked into an image that does not mount the project.
+--- dependencies baked into an image that does not mount the project, and a
+--- Rust toolchain file naming a toolchain the image does not have.
 ---
 --- Once per language per session, for the reason `report_selection` gives:
 --- it is about the shape of the project and its container, and `connect`
@@ -669,27 +670,19 @@ end
 --- The servers the enabled languages ask for, deduplicated, in language
 --- order. One adapter can serve two languages (`clangd` is both C and C++),
 --- so a name is attached once however many times it is asked for.
+---
+--- For `:RiftUpdate`, which needs the whole set. A connect chooses per
+--- language instead (`ensure_servers`).
 ---@param cfg table
 ---@param app table from `container.inspect`
 ---@param root string host project path
----@param opts { report: boolean? }?
 ---@return string[] names
 ---@return table<string, boolean> set
-function M.desired_servers(cfg, app, root, opts)
+function M.desired_servers(cfg, app, root)
   local names, set = {}, {}
 
-  local langs = M.languages(cfg, root)
-  if #langs == 0 and opts and opts.report then
-    report_no_language(root)
-  end
-
-  for _, lang in ipairs(langs) do
+  for _, lang in ipairs(M.languages(cfg, root)) do
     local decision = adapters.select(cfg, lang, { app = app, root = root })
-    if opts and opts.report then
-      report_selection(lang, decision)
-      report_note(lang, decision)
-      report_warnings(cfg, app, root, lang)
-    end
     for _, server in ipairs(decision.servers) do
       if not set[server] then
         set[server] = true
@@ -710,45 +703,78 @@ end
 --- `:checkhealth rift.lsp` reports it as healthy because the per-server
 --- checks walk the desired set and never see it.
 ---
---- Detach before attach, in one pass: a server being replaced by another for
---- the same filetype would otherwise leave two clients on the buffer for the
---- window in between.
+--- **Each language on its own**, in a task of its own: it chooses its
+--- servers, then attaches them. A choice may ask the image -- JavaScript's
+--- TypeScript probe decides between `tsc` and `ts_ls`, 300-400 ms -- and
+--- when every language chose first and attached after, a Python server in
+--- the same project waited for that question about TypeScript.
+---
+--- Detach before attach, still: a server being replaced by another for the
+--- same filetype would otherwise leave two clients on the buffer for the
+--- window in between. A server that no language wants any more goes as soon
+--- as every enabled language it serves has chosen -- for `pyright` replaced
+--- by `ty`, when Python has, before `ty` attaches. Waiting for those
+--- languages and no others keeps one that serves two (`clangd`, for C and
+--- C++) from being stopped by the first to drop it while the second still
+--- wants it.
 ---
 --- A server whose client is already up costs one `get_clients` call; only a
 --- missing one pays for the toolchain probe and the cache stat inside
 --- `lsp.attach`.
 ---
---- The servers that need attaching attach **side by side**, each in a task
---- of its own: one server's probes and downloads no longer wait for the
---- previous server's, and the startup hold on each is released as soon as
---- its own attach is done. Only that first half of an attach waits on
---- anything; the half that registers the config, records it in
---- `lsp.attached` and starts clients on open buffers never yields, so no
---- two attaches are ever in it at once. Questions two of them would ask the
---- same image, and rift's Node they would both install, are asked and
---- installed once (`async.exclusive`).
+--- The servers a language attaches attach **side by side** too: one
+--- server's probes and downloads do not wait for another's, and the startup
+--- hold on each is released as soon as its own attach is done. Only that
+--- first half of an attach waits on anything; the half that registers the
+--- config, records it in `lsp.attached` and starts clients on open buffers
+--- never yields, so no two attaches are ever in it at once. Questions two of
+--- them would ask the same image, and rift's Node they would both install,
+--- are asked and installed once (`async.exclusive`).
 ---@param cfg table
 ---@param app table from `container.inspect`
 ---@param root string host project path
 ---@return integer attached
 ---@return integer detached
 local function ensure_servers(cfg, app, root)
-  local wanted, wanted_set = M.desired_servers(cfg, app, root, { report = true })
+  local langs = M.languages(cfg, root)
+  if #langs == 0 then
+    report_no_language(root)
+  end
 
-  -- `attached_servers` returns a fresh list, so detaching while walking it
-  -- is safe.
+  local enabled, chosen, wanted = {}, {}, {}
+  for _, lang in ipairs(langs) do
+    enabled[lang] = true
+  end
+
+  --- Whether every enabled language `name` serves has chosen, so that none
+  --- of them can still ask for it.
+  local function settled(name)
+    local adapter = adapters.get(name)
+    for _, lang in ipairs(adapter and adapter.languages or {}) do
+      if enabled[lang] and not chosen[lang] then
+        return false
+      end
+    end
+    return true
+  end
+
   local detached = 0
-  for _, name in ipairs(lsp.attached_servers()) do
-    if not wanted_set[name] then
-      -- A container vanishing from `docker ps` with nothing said about it is
-      -- the kind of thing that gets reported as a crash.
-      log.info(
-        string.format('rift: %s is no longer configured for this project; stopping it', name)
-      )
-      stop_client(name)
-      -- For good, unlike a restart: the user's own server takes its buffers.
-      guard.hand_back({ name })
-      detached = detached + 1
+  local function detach_unwanted()
+    -- `attached_servers` returns a fresh list, so detaching while walking it
+    -- is safe; and `lsp.detach` forgets a server before it yields, so a
+    -- second language walking it meanwhile does not stop one twice.
+    for _, name in ipairs(lsp.attached_servers()) do
+      if not wanted[name] and settled(name) then
+        -- A container vanishing from `docker ps` with nothing said about it
+        -- is the kind of thing that gets reported as a crash.
+        log.info(
+          string.format('rift: %s is no longer configured for this project; stopping it', name)
+        )
+        stop_client(name)
+        -- For good, unlike a restart: the user's own server takes its buffers.
+        guard.hand_back({ name })
+        detached = detached + 1
+      end
     end
   end
 
@@ -763,8 +789,7 @@ local function ensure_servers(cfg, app, root)
   -- language block are read once, at attach. A `settings`-only change could
   -- go out as `workspace/didChangeConfiguration` instead of a restart; not
   -- worth a second path yet.
-  local missing = {}
-  for _, server in ipairs(wanted) do
+  local function needs_attach(server)
     local owned, registered = lsp.owns_config(server)
     local up = lsp.is_running(server) and owned
     if up and (lsp.attached[server] or {}).fingerprint ~= lsp.fingerprint(cfg, app, server) then
@@ -774,33 +799,76 @@ local function ensure_servers(cfg, app, root)
       stop_client(server)
       up = false
     end
-    if not up then
-      if not owned and vim.tbl_contains(lsp.attached_servers(), server) then
-        log.warn(
-          string.format(
-            'rift: `%s` was configured again after rift connected, so Neovim would start `%s` '
-              .. "instead of rift's container; restoring rift's config",
-            server,
-            docker.describe(registered)
-          )
+    if not up and not owned and vim.tbl_contains(lsp.attached_servers(), server) then
+      log.warn(
+        string.format(
+          'rift: `%s` was configured again after rift connected, so Neovim would start `%s` '
+            .. "instead of rift's container; restoring rift's config",
+          server,
+          docker.describe(registered)
         )
-      end
-      missing[#missing + 1] = server
+      )
     end
+    return not up
   end
 
-  local attaches = {}
-  for i, server in ipairs(missing) do
-    attaches[i] = function()
-      return lsp.attach(cfg, app, root, server)
+  -- One adapter can serve two languages (`clangd` is both C and C++): the
+  -- first language to ask for it attaches it, once.
+  local claimed = {}
+
+  local function language(lang)
+    local decision = adapters.select(cfg, lang, { app = app, root = root })
+    report_selection(lang, decision)
+    report_note(lang, decision)
+
+    local mine = {}
+    for _, server in ipairs(decision.servers) do
+      wanted[server] = true
+      if not claimed[server] then
+        claimed[server] = true
+        mine[#mine + 1] = server
+      end
+    end
+    chosen[lang] = true
+    detach_unwanted()
+
+    local attaches = {}
+    for _, server in ipairs(mine) do
+      if needs_attach(server) then
+        attaches[#attaches + 1] = function()
+          return lsp.attach(cfg, app, root, server)
+        end
+      end
+    end
+
+    local attached = 0
+    for _, result in ipairs(async.join(attaches)) do
+      if result[1] then
+        attached = attached + 1
+      end
+    end
+
+    -- After its own attaches: a language's warnings rest on its resolution,
+    -- which may ask the image (Rust's toolchain), and its servers should not
+    -- wait for that. An attach has asked it already, so this costs nothing
+    -- then.
+    report_warnings(cfg, app, root, lang)
+    return attached
+  end
+
+  -- The servers of a language no longer enabled at all wait for nobody.
+  detach_unwanted()
+
+  local tasks = {}
+  for i, lang in ipairs(langs) do
+    tasks[i] = function()
+      return language(lang)
     end
   end
 
   local attached = 0
-  for _, result in ipairs(async.join(attaches)) do
-    if result[1] then
-      attached = attached + 1
-    end
+  for _, result in ipairs(async.join(tasks)) do
+    attached = attached + result[1]
   end
 
   return attached, detached

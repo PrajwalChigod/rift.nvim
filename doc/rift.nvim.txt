@@ -536,7 +536,10 @@ JavaScript and TypeScript~
         If your `node_modules` is a named volume rather than part of the
         bind mount, rift mounts that volume a second time at your
         project's own path, so the server resolves imports where it
-        looks for them. Nothing about your Compose file changes.
+        looks for them. Nothing about your Compose file changes. The
+        same goes for every `node_modules` below the project root, so in
+        a workspace whose packages each keep theirs on a volume, each
+        package's dependencies resolve too.
 
         A `node_modules` that exists only inside the image is not found.
         When the Dockerfile copies the source and runs `npm ci`, and the
@@ -646,6 +649,23 @@ Rust~
         toolchains, and nightly or beta ones whose build can be found by
         date, are covered; for any other rust-analyzer fetches the source
         as before.
+
+        A `rust-toolchain.toml` (or `rust-toolchain`) that names a
+        toolchain your image does not have leaves rust-analyzer attached
+        but unable to load the workspace: it runs cargo with rustup's
+        auto-install off. rift says so when it connects and in
+        `:checkhealth rift.lsp`, naming the file and the toolchain.
+        Install it in the image (`RUN rustup toolchain install <channel>`)
+        and rift follows the rebuild, or keep `RUSTUP_HOME` on a volume,
+        install it in the container once, then |:RiftDisconnect| and
+        |:RiftConnect|.
+
+        When the crates in `Cargo.lock` are neither in the image nor in a
+        registry on a volume of the app, every tooling container
+        downloads them again, and the workspace does not load offline.
+        rift says that too. Put `$CARGO_HOME/registry` (and
+        `$CARGO_HOME/git`, for git dependencies) on a named volume in the
+        app, or run `cargo fetch` in the app and then |:RiftSnapshot|.
 
         rust-analyzer ships no statically linked build: its musl and
         glibc releases are both dynamically linked, and neither runs on
@@ -1011,6 +1031,15 @@ message names the other services you could bind instead: >
 
     :RiftInit builder
 <
+
+rift refuses pyright, basedpyright or ts_ls on an Alpine image.~
+
+These run on a Node that rift provides. Its musl build links `libgcc_s`
+and `libstdc++` from the image, and plain `alpine`, `python:*-alpine` and
+`golang:*-alpine` have neither. rift checks once per image and, rather
+than attaching a server that cannot start, names the missing library. Add
+`RUN apk add --no-cache libstdc++` to the Dockerfile (it brings `libgcc`
+with it), rebuild, and run |:RiftConnect|.
 
 A dependency I installed in the running container is not resolved.~
 

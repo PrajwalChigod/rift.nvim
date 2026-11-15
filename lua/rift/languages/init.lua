@@ -263,7 +263,7 @@ function M.warnings(cfg, app, root, name)
     return {}
   end
 
-  return mod.warnings(resolved, app, root) or {}
+  return mod.warnings(resolved, app, root, cfg) or {}
 end
 
 return M
