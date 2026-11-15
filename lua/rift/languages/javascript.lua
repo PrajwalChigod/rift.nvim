@@ -76,12 +76,21 @@ end
 --- are not installed yet. In one that is not, they are very likely an image
 --- layer (`npm ci` in the Dockerfile), which nothing can mount at a second
 --- path -- see `M.warnings`.
+---
+--- The fields at the top are the root's `node_modules`, which is what every
+--- other question here is about. A monorepo -- a pnpm or npm workspace with
+--- an install per package -- gives each package a `node_modules` of its own,
+--- often each on its own volume; those are in `nested`, by the host path
+--- they need to be mounted at (`host`), so a package's own dependencies
+--- resolve as well as the root's.
 ---@param app table from `container.inspect`
 ---@param root string host project path
 ---@return { host: boolean, project_bound: boolean, volume: string?,
----           source: string?, destination: string?, readonly: boolean? }
+---           source: string?, destination: string?, readonly: boolean?,
+---           nested: { volume: string?, source: string?, destination: string,
+---                     host: string, readonly: boolean? }[] }
 function M.node_modules(app, root)
-  local info = { host = vim.fn.isdirectory(root .. '/node_modules') == 1 }
+  local info = { host = vim.fn.isdirectory(root .. '/node_modules') == 1, nested = {} }
   local map = path.new(app.mounts)
 
   -- Whether any bind mount covers the project. It decides whether the
@@ -90,6 +99,7 @@ function M.node_modules(app, root)
   -- precisely and the workdir must not be allowed to override it.
   local project_bound = map:to_container(root) ~= nil
   info.project_bound = project_bound
+  local workdir = app.workdir or ''
 
   for _, mount in ipairs(app.mounts or {}) do
     local dest = mount.destination or ''
@@ -101,26 +111,53 @@ function M.node_modules(app, root)
       or nil
 
     if source and vim.fs.basename(dest) == 'node_modules' then
-      -- Only the project's own. A path that merely ends in `node_modules`
-      -- may belong to a sibling service, so require that its parent is where
-      -- this project lives. The workdir is the fallback for the one case the
-      -- mount table cannot answer: a project with no bind mount at all,
-      -- where the source is baked into the image.
+      -- Only the project's own: the root's, or a package's below it. A path
+      -- that merely ends in `node_modules` may belong to a sibling service,
+      -- so require that its parent is where this project lives, or under
+      -- it. The workdir is the fallback for the one case the mount table
+      -- cannot answer: a project with no bind mount at all, where the
+      -- source is baked into the image.
       local parent = vim.fs.dirname(dest)
-      local belongs = map:to_host(parent) == root
-        or (not project_bound and parent == (app.workdir or ''))
+      local belongs = map:to_host(parent) == root or (not project_bound and parent == workdir)
+
+      -- Mirror the app's access, never exceed it. Left unset rather than
+      -- false when read-write, so the mount table stays minimal.
+      local readonly = mount.rw == false or nil
+      local volume = mount.type == 'volume' and mount.name or nil
+      local bind = mount.type == 'bind' and mount.source or nil
 
       if belongs then
-        info.volume = mount.type == 'volume' and mount.name or nil
-        info.source = mount.type == 'bind' and mount.source or nil
+        info.volume, info.source = volume, bind
         info.destination = dest
-        -- Mirror the app's access, never exceed it. Left unset rather than
-        -- false when read-write, so the mount table stays minimal.
-        info.readonly = mount.rw == false or nil
+        info.readonly = readonly
+      else
+        -- A package's own, further down. Its parent's host path, as for the
+        -- root's: a bind-mounted `node_modules` maps to its own source,
+        -- which is not where the server looks.
+        local host_parent
+        if project_bound then
+          host_parent = map:to_host(parent)
+        elseif workdir ~= '' and workdir ~= '/' and path.under(parent, workdir) then
+          host_parent = root .. parent:sub(#workdir + 1)
+        end
+        if host_parent and host_parent ~= root and path.under(host_parent, root) then
+          table.insert(info.nested, {
+            volume = volume,
+            source = bind,
+            destination = dest,
+            host = host_parent .. '/node_modules',
+            readonly = readonly,
+          })
+        end
       end
     end
   end
 
+  -- Stable, so the run argv does not change with the order docker lists
+  -- the mounts in.
+  table.sort(info.nested, function(a, b)
+    return a.host < b.host
+  end)
   return info
 end
 
@@ -131,17 +168,20 @@ end
 ---@param root string
 ---@return table[]
 local function extra_mounts(nm, root)
-  if not (nm.volume or nm.source) then
-    return {}
-  end
-  return {
-    {
+  local mounts = {}
+  if nm.volume or nm.source then
+    mounts[1] = {
       volume = nm.volume,
       source = nm.source,
       dst = root .. '/node_modules',
       readonly = nm.readonly,
-    },
-  }
+    }
+  end
+  for _, n in ipairs(nm.nested or {}) do
+    mounts[#mounts + 1] =
+      { volume = n.volume, source = n.source, dst = n.host, readonly = n.readonly }
+  end
+  return mounts
 end
 
 --- `size:mtime` of `p` on the host, or `"absent"`.
