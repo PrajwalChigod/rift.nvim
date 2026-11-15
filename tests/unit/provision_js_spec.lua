@@ -271,6 +271,57 @@ describe('rift.provision js_bundle', function()
       )
     end)
 
+    it('moves the link back to a build already on disk, downloading nothing', function()
+      -- A glibc project and a musl one on the same machine: each connect to
+      -- the other moves the link. Both builds are unpacked after the first
+      -- round, and that is all a switch needs.
+      stub_curl({ archive = node_tarball('arm64') })
+      node.ensure(ctx())
+      libc = 'musl'
+      node.ensure(ctx())
+      local gnu = cache .. '/bin/linux-arm64/versions/node/gnu/' .. node.VERSION .. '/bin/node'
+      local inode = vim.uv.fs_stat(gnu).ino
+      local before_curls, before_tools = #curls, #tools
+
+      libc = 'gnu'
+      local bin, err = node.ensure(ctx())
+
+      assert.is_nil(err)
+      assert.equals(cache .. '/bin/linux-arm64/node', bin)
+      assert.equals(
+        'versions/node/gnu/' .. node.VERSION .. '/bin/node',
+        vim.uv.fs_readlink(cache .. '/bin/linux-arm64/node')
+      )
+      assert.equals(before_curls, #curls)
+      assert.equals(before_tools, #tools)
+      assert.equals(inode, vim.uv.fs_stat(gnu).ino)
+
+      libc = 'musl'
+      node.ensure(ctx())
+      assert.equals(before_curls, #curls)
+      assert.equals(
+        'versions/node/musl/' .. node.VERSION .. '/bin/node',
+        vim.uv.fs_readlink(cache .. '/bin/linux-arm64/node')
+      )
+    end)
+
+    it('neither downloads nor links in a dry run', function()
+      stub_curl({ archive = node_tarball('arm64') })
+      node.ensure(ctx())
+      libc = 'musl'
+      node.ensure(ctx())
+      libc = 'gnu'
+
+      local bin, err = node.ensure(ctx({ dry_run = true }))
+
+      assert.is_nil(bin)
+      assert.is_truthy(err:find('no node in the cache', 1, true), err)
+      assert.equals(
+        'versions/node/musl/' .. node.VERSION .. '/bin/node',
+        vim.uv.fs_readlink(cache .. '/bin/linux-arm64/node')
+      )
+    end)
+
     it('makes it executable for whatever user the container runs as', function()
       stub_curl({ archive = node_tarball('arm64') })
       node.ensure(ctx())

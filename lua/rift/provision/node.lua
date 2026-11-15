@@ -116,6 +116,21 @@ local function install(ctx)
   end
 
   local libc = provision.libc(ctx.cfg, ctx.app, ctx.root)
+  local dir = string.format('%s/versions/node/%s/%s', ctx.bin_dir, libc, M.VERSION)
+  local target = string.format('versions/node/%s/%s/bin/node', libc, M.VERSION)
+
+  -- Unpacked already, for this C library: a project on the other one moved
+  -- the link since. Downloading it again cost 6-40 s on every switch -- and
+  -- failed offline -- only for `commit_version` to keep the copy on disk.
+  if vim.uv.fs_stat(dir .. '/bin/node') then
+    local lok, lerr = provision.link(link, target)
+    if not lok then
+      return nil, 'rift: ' .. lerr
+    end
+    log.debug(string.format('rift: linked Node %s (%s) at %s', M.VERSION, libc, link))
+    return link, nil
+  end
+
   local musl = libc == 'musl'
   local url = M.url(ctx.platform, musl)
   if not url then
@@ -142,7 +157,6 @@ local function install(ctx)
     return nil, 'rift: ' .. derr
   end
 
-  local dir = string.format('%s/versions/node/%s/%s', ctx.bin_dir, libc, M.VERSION)
   local tmp = provision.stage_version(dir)
 
   -- `strip = 1` drops the `node-v<ver>-linux-<arch>/` wrapper, so the
@@ -167,8 +181,7 @@ local function install(ctx)
   -- The container may run as a different user than the host.
   vim.uv.fs_chmod(dir .. '/bin/node', 493) -- 0755
 
-  local lok, lerr =
-    provision.link(link, string.format('versions/node/%s/%s/bin/node', libc, M.VERSION))
+  local lok, lerr = provision.link(link, target)
   if not lok then
     return nil, 'rift: ' .. lerr
   end
