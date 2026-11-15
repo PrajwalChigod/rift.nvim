@@ -611,7 +611,9 @@ end
 ---@param root string host project path
 ---@param entrypoint string
 ---@param args string[]?
----@param opts { bin_mount: string?, timeout: integer?, name: string?, extra_mounts: table[]? }?
+---@param opts { bin_mount: string?, timeout: integer?, name: string?, extra_mounts: table[]?,
+---  env: table<string, string>? }? `env` goes into the probe's own env file,
+---  over the app's
 ---@return string? stdout
 ---@return string? err `"missing"` (127), `"not-executable"` (126), else stderr
 ---@return integer? code docker's own exit code, for callers that need to
@@ -619,14 +621,29 @@ end
 function M.probe(cfg, app, root, entrypoint, args, opts)
   opts = opts or {}
 
+  -- A file of its own, so a probe never rewrites a server's. Probes run side
+  -- by side, so one with env of its own gets a file named by that env: a
+  -- plain probe rewriting a shared file before docker read it would start
+  -- this one without it.
+  local server = 'probe'
+  if opts.env and next(opts.env) then
+    local keys = vim.tbl_keys(opts.env)
+    table.sort(keys)
+    local lines = {}
+    for _, key in ipairs(keys) do
+      lines[#lines + 1] = key .. '=' .. tostring(opts.env[key])
+    end
+    server = 'probe-' .. vim.fn.sha256(table.concat(lines, '\n')):sub(1, 12)
+  end
+
   local argv = M.argv(cfg, {
     app = app,
     project = root,
     entrypoint = entrypoint,
     args = args or {},
     name = opts.name or M.name(root, 'probe-' .. vim.fs.basename(entrypoint)),
-    -- A file of its own, so a probe never rewrites a server's.
-    server = 'probe',
+    env = opts.env,
+    server = server,
     kind = 'probe',
     -- A probe reads nothing from `/opt/rift`, but `argv` always mounts it.
     bin_mount = opts.bin_mount or M.bin_mount(app),

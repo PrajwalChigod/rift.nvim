@@ -566,7 +566,8 @@ end
 local reported_warnings = {}
 
 --- Say what a language warns about for this project: today, JavaScript
---- dependencies baked into an image that does not mount the project.
+--- dependencies baked into an image that does not mount the project, and a
+--- Rust toolchain file naming a toolchain the image does not have.
 ---
 --- Once per language per session, for the reason `report_selection` gives:
 --- it is about the shape of the project and its container, and `connect`
@@ -675,6 +676,7 @@ end
 ---@param opts { report: boolean? }?
 ---@return string[] names
 ---@return table<string, boolean> set
+---@return string[] langs the languages asked
 function M.desired_servers(cfg, app, root, opts)
   local names, set = {}, {}
 
@@ -688,7 +690,6 @@ function M.desired_servers(cfg, app, root, opts)
     if opts and opts.report then
       report_selection(lang, decision)
       report_note(lang, decision)
-      report_warnings(cfg, app, root, lang)
     end
     for _, server in ipairs(decision.servers) do
       if not set[server] then
@@ -698,7 +699,7 @@ function M.desired_servers(cfg, app, root, opts)
     end
   end
 
-  return names, set
+  return names, set, langs
 end
 
 --- Make the running set of servers match what the project asks for.
@@ -733,7 +734,7 @@ end
 ---@return integer attached
 ---@return integer detached
 local function ensure_servers(cfg, app, root)
-  local wanted, wanted_set = M.desired_servers(cfg, app, root, { report = true })
+  local wanted, wanted_set, langs = M.desired_servers(cfg, app, root, { report = true })
 
   -- `attached_servers` returns a fresh list, so detaching while walking it
   -- is safe.
@@ -801,6 +802,14 @@ local function ensure_servers(cfg, app, root)
     if result[1] then
       attached = attached + 1
     end
+  end
+
+  -- After the attaches, not beside the choice: a language's warnings rest
+  -- on its resolution, which may ask the image (Rust's toolchain), and no
+  -- server should wait for another language's question. An attach has
+  -- asked it already, so this costs nothing then.
+  for _, lang in ipairs(langs) do
+    report_warnings(cfg, app, root, lang)
   end
 
   return attached, detached
