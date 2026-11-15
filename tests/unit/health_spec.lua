@@ -751,6 +751,10 @@ describe('rift.lsp.health', function()
     -- The requires check goes through `lsp.requirement`, memoised per
     -- image: a test that stubs the probe must not inherit an earlier answer.
     lsp.forget()
+    -- No container answers a unit test: docker could not run the probe.
+    run.probe = function()
+      return nil, 'probe exited 125', 125, ''
+    end
 
     docker.run = function(_, args)
       local response = docker_responses[args[1]] or { '', 0 }
@@ -902,6 +906,37 @@ describe('rift.lsp.health', function()
       -- The runtime is the entrypoint; the bundle travels beside it.
       assert.equals(1, #matching('pyright: /opt/rift/node present for'))
       assert.same({}, lines('error'))
+    end)
+
+    it("is red when rift's Node cannot run in a musl image, with the package to add", function()
+      assert.is_true(
+        config.save(
+          root,
+          bound_config({ adapters = { lsp = { servers = { python = 'pyright' } } } })
+        )
+      )
+      local dir = cache .. '/bin/linux-arm64'
+      vim.fn.mkdir(dir .. '/lib/js/pyright', 'p')
+      vim.fn.writefile({ '' }, dir .. '/node')
+      vim.fn.writefile({ '' }, dir .. '/lib/js/pyright/langserver.index.js')
+      run.probe = function(_, _, _, entrypoint)
+        if entrypoint == '/opt/rift/node' then
+          return nil,
+            'missing',
+            127,
+            'Error loading shared library libgcc_s.so.1: No such file or directory'
+        end
+        -- musl's loader, which exits 1 on `--version`.
+        return nil, 'probe exited 1', 1, ''
+      end
+
+      lsp_health.check()
+
+      local reported = matching('pyright cannot run in container')
+      assert.equals(1, #reported)
+      assert.equals('error', reported[1].level)
+      assert.is_truthy(reported[1].msg:find('has no libgcc_s.so.1', 1, true), reported[1].msg)
+      assert.is_truthy(reported[1].advice[1]:find('apk add --no-cache libstdc++', 1, true))
     end)
 
     it('is red when the image has no binary the adapter requires', function()

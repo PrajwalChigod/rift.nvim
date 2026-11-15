@@ -19,10 +19,15 @@
 --- exit code for the musl loader -- and nothing else's. An earlier version
 --- read `/etc/os-release` and tested for `ID=alpine`, which was a second,
 --- weaker answer to the same question.
+---
+--- "The runtime arrives with the mount" has one exception: the musl build
+--- links `libgcc_s` and `libstdc++` dynamically, and only the image can
+--- provide them (`cannot_run`).
 
 local async = require('rift.async')
 local log = require('rift.log')
 local provision = require('rift.provision')
+local run = require('rift.run')
 
 local M = {}
 
@@ -172,18 +177,129 @@ local function install(ctx)
   return link, nil
 end
 
---- Make sure `<bin_dir>/node` exists for this image's platform and libc.
+--- What musl's loader prints for a library the image lacks, before Node's
+--- own code runs: `Error loading shared library libgcc_s.so.1: No such file
+--- or directory (needed by /opt/rift/node)`. It names the first one only.
+local LOADER_MISSING = 'Error loading shared library ([^:%s]+)'
+
+--- Where the answer is saved (`run.remember`). It names the version: a
+--- newer Node may link against something else.
+local function runs_key()
+  return 'node-runs:' .. M.VERSION
+end
+
+--- The first library rift's Node cannot find in `app`'s image, or nil when
+--- it runs -- or when rift could not tell.
+---
+--- Asked of musl images only. Node's own Alpine images ship both
+--- libraries, but `python:*-alpine`, `golang:*-alpine` and plain `alpine`
+--- do not, and there every server on this Node exits 127 before any of its
+--- own code runs: three restarts and a give-up that says nothing about why.
+--- Every glibc base image has both (they come with the C toolchain's
+--- runtime), so a glibc image costs no probe.
+---
+--- One probe container per image, ever: the answer is saved either way. A
+--- refusal is safe to keep, because its fix is a rebuild, which changes the
+--- image and so the key. Anything but the loader's own complaint -- docker
+--- failing, the timeout -- is not saved and does not refuse: a broken
+--- daemon is not evidence that a library is missing.
+---@param cfg table
+---@param app table from `container.inspect`
+---@param root string host project path
+---@param bin_dir string host dir mounted at `/opt/rift`, holding `node`
+---@return string? library
+local function missing_library(cfg, app, root, bin_dir)
+  if not root or provision.libc(cfg, app, root) ~= 'musl' then
+    return nil
+  end
+
+  local key = runs_key()
+  return async.exclusive(key .. '\0' .. tostring(app.image), function()
+    local saved = run.recall(root, app, key)
+    if saved then
+      return saved ~= 'ok' and saved or nil
+    end
+
+    local _, _, code, stderr = run.probe(
+      cfg,
+      app,
+      root,
+      run.RIFT_BIN .. '/node',
+      { '--version' },
+      { bin_mount = bin_dir }
+    )
+    local library = code == 127 and (stderr or ''):match(LOADER_MISSING) or nil
+    if code == 0 or library then
+      run.remember(root, app, key, library or 'ok')
+    end
+    log.debug(
+      string.format(
+        "rift: rift's Node in %s: %s",
+        tostring(app.image),
+        library and ('no ' .. library)
+          or (code == 0 and 'runs' or ('could not tell, exit ' .. tostring(code)))
+      )
+    )
+    return library
+  end)
+end
+
+--- Why `who` cannot run on rift's Node in `app`'s image, or nil when it can.
+---
+--- The message names the library the loader could not find, but the advice
+--- names the package: `libstdc++` brings `libgcc` with it, and the loader
+--- stops at the first one missing, which is usually `libgcc_s`.
+---@param cfg table
+---@param app table from `container.inspect`
+---@param root string host project path
+---@param bin_dir string host dir mounted at `/opt/rift`, holding `node`
+---@param who string? the server, for the message
+---@return string? message
+function M.cannot_run(cfg, app, root, bin_dir, who)
+  local library = missing_library(cfg, app, root, bin_dir)
+  if not library then
+    return nil
+  end
+  return table.concat({
+    string.format(
+      "rift: %s cannot run in container `%s`: rift's Node for musl needs "
+        .. 'libgcc_s.so.1 and libstdc++.so.6 from the image, and image %s has no %s.',
+      who or "rift's Node",
+      (app.name or '') ~= '' and app.name or tostring(app.id):sub(1, 12),
+      app.image_ref or app.image,
+      library
+    ),
+    '  Add `RUN apk add --no-cache libstdc++` to its Dockerfile (it brings libgcc too), '
+      .. 'rebuild, then run :RiftConnect.',
+  }, '\n')
+end
+
+--- Make sure `<bin_dir>/node` exists for this image's platform and libc,
+--- and that it runs there.
 ---
 --- Several servers run on it and they attach side by side, so one installs
 --- it and the others wait (`async.exclusive`): two installs in one Neovim
 --- would share a staging directory, which is named by pid.
+---
+--- A dry run asks the image nothing: `:checkhealth rift.lsp` asks
+--- `cannot_run` itself, so its advice can be the right one.
 ---@param ctx rift.provision.Ctx
 ---@return string? host_bin
 ---@return string? err
 function M.ensure(ctx)
-  return async.exclusive('node\0' .. ctx.bin_dir, function()
+  local host_bin, err = async.exclusive('node\0' .. ctx.bin_dir, function()
     return install(ctx)
   end)
+  if not host_bin or ctx.dry_run then
+    return host_bin, err
+  end
+
+  local refusal =
+    M.cannot_run(ctx.cfg, ctx.app, ctx.root, ctx.bin_dir, ctx.adapter and ctx.adapter.name)
+  if refusal then
+    return nil, refusal
+  end
+  return host_bin, nil
 end
 
 return M

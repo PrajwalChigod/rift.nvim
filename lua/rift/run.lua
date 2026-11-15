@@ -618,6 +618,8 @@ end
 ---@return string? err `"missing"` (127), `"not-executable"` (126), else stderr
 ---@return integer? code docker's own exit code, for callers that need to
 ---  tell "the entrypoint ran and failed" from "docker could not run it"
+---@return string? stderr trimmed, whatever the code: a dynamic loader that
+---  cannot find a library also exits 127, and only its message says so
 function M.probe(cfg, app, root, entrypoint, args, opts)
   opts = opts or {}
 
@@ -654,18 +656,18 @@ function M.probe(cfg, app, root, entrypoint, args, opts)
   })
 
   local stdout, code, stderr = docker.exec(argv, { timeout = opts.timeout or PROBE_TIMEOUT_MS })
+  stderr = vim.trim(stderr or '')
   if code == 0 then
-    return stdout, nil, code
+    return stdout, nil, code, stderr
   end
   if code == 127 then
-    return nil, 'missing', code
+    return nil, 'missing', code, stderr
   end
   if code == 126 then
-    return nil, 'not-executable', code
+    return nil, 'not-executable', code, stderr
   end
 
-  stderr = vim.trim(stderr)
-  return nil, (stderr ~= '' and stderr or ('probe exited ' .. code)), code
+  return nil, (stderr ~= '' and stderr or ('probe exited ' .. code)), code, stderr
 end
 
 return M
