@@ -419,6 +419,28 @@ describe('rift.run', function()
       assert.equals(384, vim.uv.fs_stat(cache .. ENV_DIR .. '/probe').mode % 512)
     end)
 
+    it('gives a probe with env of its own a file named by that env', function()
+      -- Probes run side by side: a plain one rewriting a shared file before
+      -- docker read it would start this one without its env.
+      local calls, restore = H.stub_system({ { entrypoint = 'rustc' } })
+      run.probe(base_cfg(), APP, PROJECT, 'rustc', {}, { bin_mount = BIN })
+      run.probe(
+        base_cfg(),
+        APP,
+        PROJECT,
+        'rustc',
+        {},
+        { bin_mount = BIN, env = { RUSTUP_AUTO_INSTALL = '0' } }
+      )
+      restore()
+
+      local plain, own = envfile_of(calls[1].argv), envfile_of(calls[2].argv)
+      assert.equals(cache .. ENV_DIR .. '/probe', plain)
+      assert.are_not.equal(plain, own)
+      assert.is_false(vim.tbl_contains(read_lines(plain), 'RUSTUP_AUTO_INSTALL=0'))
+      assert.is_true(vim.tbl_contains(read_lines(own), 'RUSTUP_AUTO_INSTALL=0'))
+    end)
+
     it('will not build an argv without knowing whose file to write', function()
       local spec = base_spec()
       spec.server = nil

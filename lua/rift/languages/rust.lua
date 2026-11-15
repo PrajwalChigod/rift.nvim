@@ -63,23 +63,40 @@ end
 --- answers depends on them, so the saved answer is keyed on their content.
 local TOOLCHAIN_FILES = { 'rust-toolchain.toml', 'rust-toolchain' }
 
---- A key for the saved toolchain answer: the toolchain file's content, or
---- `none`. Only the project root is read; rustup also looks in its parents,
---- and a toolchain file there that changes is missed until the container is
---- recreated.
+--- The toolchain file rustup reads in `root`, and its content. Only the
+--- project root is read; rustup also looks in its parents.
 ---@param root string
----@return string
-local function toolchain_key(root)
+---@return string? name
+---@return string? body
+local function toolchain_file(root)
   for _, name in ipairs(TOOLCHAIN_FILES) do
     local fd = io.open(root .. '/' .. name, 'r')
     if fd then
       local body = fd:read('*a') or ''
       fd:close()
-      return 'rust-src:' .. vim.fn.sha256(name .. '\0' .. body):sub(1, 16)
+      return name, body
     end
   end
-  return 'rust-src:none'
+  return nil, nil
 end
+
+--- A key for the saved toolchain answer: the toolchain file's content, or
+--- `none`. A toolchain file in a parent directory that changes is missed
+--- until the container is recreated.
+---@param root string
+---@return string
+local function toolchain_key(root)
+  local name, body = toolchain_file(root)
+  if not name then
+    return 'rust-src:none'
+  end
+  return 'rust-src:' .. vim.fn.sha256(name .. '\0' .. body):sub(1, 16)
+end
+
+--- What rustup says when the toolchain a project names is not installed and
+--- it may not install it: `error: toolchain '1.98.0-aarch64-unknown-linux-gnu'
+--- is not installed`.
+local NOT_INSTALLED = "toolchain '([^']+)' is not installed"
 
 --- `rustc -vV` as a toolchain, or nil when it is not one rift can match a
 --- source to: a distro build that reports `commit-hash: unknown`, say.
@@ -107,24 +124,38 @@ end
 --- probe whose entrypoint is a source file docker answers 126 for when the
 --- file is there (not executable) and 127 when it is not, without anything
 --- in the image running.
+---
+--- With rustup's auto-install off, as rust-analyzer runs cargo. Otherwise a
+--- toolchain file naming a toolchain the image lacks has rustup install it
+--- into the throwaway probe (14-48 s): the probe times out, and the attach
+--- waits for it. Off, rustup says at once that it is not installed, which
+--- is the answer -- rust-analyzer will not get further either.
 ---@param cfg table
 ---@param app table
 ---@param root string
----@return string? answer `image`, or `rift\t<release>\t<commit>\t<date>`;
----  nil when the image could not be asked or rift cannot help
+---@return string? answer `image`, `rift\t<release>\t<commit>\t<date>`, or
+---  `missing\t<toolchain>`; nil when the image could not be asked or rift
+---  cannot help
 local function ask_toolchain(cfg, app, root)
+  local opts = { env = { RUSTUP_AUTO_INSTALL = '0' } }
   local version, sysroot = unpack(async.join({
     function()
-      return { run.probe(cfg, app, root, 'rustc', { '-vV' }) }
+      return { run.probe(cfg, app, root, 'rustc', { '-vV' }, opts) }
     end,
     function()
-      return { run.probe(cfg, app, root, 'rustc', { '--print', 'sysroot' }) }
+      return { run.probe(cfg, app, root, 'rustc', { '--print', 'sysroot' }, opts) }
     end,
   }))
   version, sysroot = version[1], sysroot[1]
 
   local vout, verr, vcode = version[1], version[2], version[3]
   local sout = sysroot[1]
+  -- rustup exits 1 here, so the probe's error is its stderr.
+  local missing = not vout and run.answered(vcode) and tostring(verr):match(NOT_INSTALLED)
+  if missing then
+    log.debug(string.format('rift: rustc in %s: toolchain %s is not installed', app.image, missing))
+    return 'missing\t' .. missing
+  end
   if not vout or not sout then
     log.debug(
       string.format(
@@ -165,7 +196,9 @@ end
 
 --- Where rust-analyzer's std source comes from, as `info` fields:
 --- `std_source` (`image`, `rift`, `app_env`, or nil when unknown) and, for
---- `rift`, the `toolchain` to fetch it for.
+--- `rift`, the `toolchain` to fetch it for. When the project's toolchain
+--- file names a toolchain the image does not have, there is no source to
+--- find, and `toolchain_missing` names it instead.
 ---@param cfg table
 ---@param app table
 ---@param root string
@@ -188,6 +221,10 @@ local function std_source(cfg, app, root)
 
   if answer == 'image' then
     return { std_source = 'image' }
+  end
+  local missing = (answer or ''):match('^missing\t(.+)$')
+  if missing then
+    return { toolchain_missing = missing }
   end
   local release, commit, date = (answer or ''):match('^rift\t([^\t]+)\t(%x+)\t([^\t]*)$')
   if not release then
@@ -222,6 +259,53 @@ function M.resolve(cfg, app, root)
   end
 
   return { env = env, workdir = root, info = info }
+end
+
+--- What to tell a project whose toolchain file names a toolchain the image
+--- does not have. rust-analyzer starts and attaches, but runs cargo with
+--- rustup's auto-install off, so it never loads the workspace: no
+--- definitions and no diagnostics, and only `:LspLog` says why.
+---
+--- The server still starts: the developer may fix the image while Neovim
+--- runs. Installing the toolchain is theirs to do -- rift never writes into
+--- the app, and installing into each throwaway container is what costs
+--- 14-48 s on every start.
+---@param resolved rift.Resolved
+---@param app table from `container.inspect`
+---@param root string host project path
+---@return { message: string, advice: string[] }[]
+function M.warnings(resolved, app, root)
+  local missing = (resolved.info or {}).toolchain_missing
+  if not missing then
+    return {}
+  end
+
+  -- `rustup toolchain install` takes the channel; the host triple rustup
+  -- added is the image's, and a Dockerfile may be built for another.
+  local channel = missing:gsub('%-[%w_]+%-unknown%-linux%-%w+$', '')
+  local rustup_home = languages.env(app, 'RUSTUP_HOME')
+  return {
+    {
+      message = string.format(
+        'rust-analyzer cannot load this workspace: %s asks for Rust toolchain %s, which image %s '
+          .. 'does not have',
+        toolchain_file(root) or 'the toolchain file',
+        missing,
+        app.image_ref or app.image
+      ),
+      advice = {
+        string.format(
+          'install it in the image (`RUN rustup toolchain install %s`); rift follows the rebuild',
+          channel
+        ),
+        string.format(
+          'or keep RUSTUP_HOME (%s) on a volume, install it in the container once, then run '
+            .. ':RiftDisconnect and :RiftConnect',
+          (rustup_home and rustup_home ~= '') and rustup_home or '/usr/local/rustup'
+        ),
+      },
+    },
+  }
 end
 
 --- Toolchains whose source could not be fetched this session, so a

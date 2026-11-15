@@ -90,7 +90,8 @@ local detected = {}
 ---@field role 'primary'|'auxiliary' see `M.role`
 ---@field priority integer lower wins between primaries, see `M.priority`
 ---@field provision table delivery descriptor, see `provision.ensure`
----@field requires { bin: string, why: string }[] preflighted before attach
+---@field requires { bin: string, why: string, env: table<string, string>? }[] preflighted
+---  before attach; `env` goes to the probe, for a `bin` that is a proxy (`cargo`)
 ---@field state boolean? give the server a writable `/opt/rift-state/<name>`
 ---@field watches_client_pid boolean? the server exits when it cannot see the
 ---  client pid, so `M.config` nulls `processId`; a property of the binary,

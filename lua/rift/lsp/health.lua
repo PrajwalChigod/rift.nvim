@@ -75,7 +75,7 @@ end
 ---@param adapter rift.lsp.Adapter
 local function check_requires(cfg, app, root, adapter)
   for _, req in ipairs(adapter.requires or {}) do
-    local err = lsp.requirement(cfg, app, root, req.bin)
+    local err = lsp.requirement(cfg, app, root, req.bin, req.env)
     if err then
       health.error(
         string.format(

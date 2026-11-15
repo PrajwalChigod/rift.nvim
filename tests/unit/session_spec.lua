@@ -614,6 +614,22 @@ describe('rift.session', function()
         )
       end)
 
+      it('is asked after the servers attach, so no server waits on it', function()
+        -- A language's warnings rest on its resolution, which may ask the
+        -- image (Rust's toolchain).
+        local attached_then
+        languages.warnings = function()
+          attached_then = vim.deepcopy(attached)
+          return {}
+        end
+        write_config(bound_config())
+        vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
+
+        assert.is_true(session.connect(root))
+
+        assert.same({ 'ty' }, attached_then)
+      end)
+
       it('is said once, not on every connect', function()
         write_config(bound_config())
         vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')

@@ -65,7 +65,15 @@ M.provision = {
 }
 
 M.requires = {
-  { bin = 'cargo', why = 'rust-analyzer loads the crate graph via `cargo metadata`' },
+  {
+    bin = 'cargo',
+    why = 'rust-analyzer loads the crate graph via `cargo metadata`',
+    -- `cargo` is usually rustup's proxy. A toolchain file naming a toolchain
+    -- the image lacks would have it install that toolchain into the probe,
+    -- 14-48 s, past the probe's timeout. `languages/rust.lua` says what is
+    -- wrong; here it only has to be quick.
+    env = { RUSTUP_AUTO_INSTALL = '0' },
+  },
 }
 
 --- No `watches_client_pid`: rust-analyzer is a Rust binary on `lsp-server`,

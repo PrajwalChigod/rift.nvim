@@ -183,6 +183,80 @@ describe('rift.languages.rust', function()
       assert.equals(3, #calls)
     end)
 
+    describe('a toolchain file naming a toolchain the image lacks', function()
+      local MISSING = {
+        {
+          entrypoint = 'rustc',
+          code = 1,
+          stderr = "error: toolchain '1.97.0-aarch64-unknown-linux-gnu' is not installed\n"
+            .. 'help: run `rustup toolchain install` to install it\n',
+        },
+      }
+      local root
+
+      before_each(function()
+        root = H.scratch()
+        vim.fn.writefile({ '[toolchain]', 'channel = "1.97.0"' }, root .. '/rust-toolchain.toml')
+      end)
+
+      after_each(function()
+        vim.fn.delete(root, 'rf')
+      end)
+
+      it('asks rustc with auto-install off, so rustup answers instead of installing', function()
+        local calls
+        calls, restore = stub_system(MISSING)
+
+        local resolved = languages.resolve(cfg(), APP, root, 'rust')
+
+        assert.equals('1.97.0-aarch64-unknown-linux-gnu', resolved.info.toolchain_missing)
+        assert.is_nil(resolved.info.std_source)
+        -- Both `rustc` probes, and nothing asked of a sysroot.
+        assert.equals(2, #calls)
+        for _, call in ipairs(calls) do
+          local envfile = call.argv[H.index_of(call.argv, '--env-file') + 1]
+          assert.is_true(
+            vim.tbl_contains(vim.fn.readfile(envfile), 'RUSTUP_AUTO_INSTALL=0'),
+            envfile
+          )
+        end
+      end)
+
+      it('says so, naming the file, the toolchain and both fixes', function()
+        _, restore = stub_system(MISSING)
+
+        local warnings = languages.warnings(cfg(), APP, root, 'rust')
+
+        assert.equals(1, #warnings)
+        local w = warnings[1]
+        assert.is_truthy(w.message:find('rust-toolchain.toml asks for Rust toolchain', 1, true))
+        assert.is_truthy(w.message:find('1.97.0-aarch64-unknown-linux-gnu', 1, true))
+        assert.is_truthy(w.message:find('myapp:latest', 1, true))
+        assert.is_truthy(w.advice[1]:find('`RUN rustup toolchain install 1.97.0`', 1, true))
+        assert.is_truthy(w.advice[2]:find('RUSTUP_HOME (/usr/local/rustup)', 1, true))
+      end)
+
+      it('saves the answer, so a later session asks nothing', function()
+        _, restore = stub_system(MISSING)
+        languages.resolve(cfg(), APP, root, 'rust')
+        restore()
+        languages.forget()
+
+        local calls
+        calls, restore = stub_system(MISSING)
+        local resolved = languages.resolve(cfg(), APP, root, 'rust')
+
+        assert.same({}, calls)
+        assert.equals('1.97.0-aarch64-unknown-linux-gnu', resolved.info.toolchain_missing)
+      end)
+
+      it('says nothing when the image has the toolchain', function()
+        _, restore = stub_system(RUSTC)
+
+        assert.same({}, languages.warnings(cfg(), APP, root, 'rust'))
+      end)
+    end)
+
     it('cannot match a source to a rustc without a commit hash', function()
       assert.is_nil(rust.parse_version('rustc 1.85.0\nrelease: 1.85.0\ncommit-hash: unknown\n'))
       assert.same(
