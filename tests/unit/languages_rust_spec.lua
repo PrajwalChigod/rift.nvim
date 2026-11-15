@@ -309,6 +309,173 @@ describe('rift.languages.rust', function()
     end)
   end)
 
+  describe("the project's crates", function()
+    local OFFLINE = {
+      entrypoint = 'cargo',
+      code = 101,
+      stderr = 'error: no matching package named `itoa` found\n'
+        .. 'location searched: crates.io index\n'
+        .. 'note: offline mode (via `--frozen`) can sometimes cause surprising resolution '
+        .. 'failures\n',
+    }
+    local root
+
+    --- The probes `languages.warnings` ran, by entrypoint.
+    local function cargo_calls(calls)
+      return vim.tbl_filter(function(call)
+        return H.entrypoint(call.argv) == 'cargo'
+      end, calls)
+    end
+
+    local function warnings(app)
+      return languages.warnings(cfg(), app or APP, root, 'rust')
+    end
+
+    before_each(function()
+      root = H.scratch()
+      vim.fn.writefile(
+        { '[[package]]', 'name = "itoa"', 'version = "1.0.19"' },
+        root .. '/Cargo.lock'
+      )
+    end)
+
+    after_each(function()
+      vim.fn.delete(root, 'rf')
+    end)
+
+    it('says they are downloaded on every start when cargo cannot find them offline', function()
+      local calls
+      calls, restore = stub_system({ RUSTC[1], RUSTC[2], RUSTC[3], OFFLINE })
+
+      local said = warnings()
+
+      assert.equals(1, #said)
+      assert.is_truthy(said[1].message:find('downloads this project', 1, true), said[1].message)
+      assert.is_truthy(
+        said[1].message:find('/usr/local/cargo/registry is not on a volume', 1, true)
+      )
+      assert.is_truthy(said[1].advice[1]:find('named volume', 1, true))
+      assert.is_truthy(said[1].advice[2]:find(':RiftSnapshot', 1, true))
+
+      -- For the image's own target, as rust-analyzer filters it, and
+      -- without letting cargo write a lock file into the project.
+      local probe = cargo_calls(calls)[1].argv
+      assert.is_true(vim.tbl_contains(probe, '--frozen'))
+      local i = H.index_of(probe, '--filter-platform')
+      assert.equals('aarch64-unknown-linux-gnu', probe[i + 1])
+      local envfile = probe[H.index_of(probe, '--env-file') + 1]
+      assert.is_true(vim.tbl_contains(vim.fn.readfile(envfile), 'RUSTUP_AUTO_INSTALL=0'))
+    end)
+
+    it('says nothing when cargo has them all', function()
+      _, restore = stub_system({ RUSTC[1], RUSTC[2], RUSTC[3], { entrypoint = 'cargo' } })
+
+      assert.same({}, warnings())
+    end)
+
+    it('saves the answer for the image and the lock file', function()
+      _, restore = stub_system({ RUSTC[1], RUSTC[2], RUSTC[3], OFFLINE })
+      warnings()
+      restore()
+      languages.forget()
+
+      local calls
+      calls, restore = stub_system({ RUSTC[1], RUSTC[2], RUSTC[3], OFFLINE })
+      assert.equals(1, #warnings())
+      assert.same({}, cargo_calls(calls))
+
+      -- A new lock file is a new question.
+      restore()
+      languages.forget()
+      vim.fn.writefile(
+        { '[[package]]', 'name = "itoa"', 'version = "1.0.20"' },
+        root .. '/Cargo.lock'
+      )
+      calls, restore = stub_system({ RUSTC[1], RUSTC[2], RUSTC[3], OFFLINE })
+      warnings()
+      assert.equals(1, #cargo_calls(calls))
+    end)
+
+    it('asks nothing when the registry is on a volume of the app', function()
+      local calls
+      calls, restore = stub_system({ RUSTC[1], RUSTC[2], RUSTC[3], OFFLINE })
+      local app = vim.tbl_extend('force', APP, {
+        mounts = {
+          { type = 'volume', name = 'registry', destination = '/usr/local/cargo/registry' },
+        },
+      })
+
+      assert.same({}, warnings(app))
+      assert.same({}, cargo_calls(calls))
+    end)
+
+    it('still asks when a git dependency lives outside that volume', function()
+      vim.fn.writefile({
+        '[[package]]',
+        'name = "x"',
+        'source = "git+https://example.com/x#abc"',
+      }, root .. '/Cargo.lock')
+      local calls
+      calls, restore = stub_system({ RUSTC[1], RUSTC[2], RUSTC[3], OFFLINE })
+      local app = vim.tbl_extend('force', APP, {
+        mounts = {
+          { type = 'volume', name = 'registry', destination = '/usr/local/cargo/registry' },
+        },
+      })
+
+      assert.equals(1, #warnings(app))
+      assert.equals(1, #cargo_calls(calls))
+    end)
+
+    it('says nothing, and asks once a session, when cargo fails for another reason', function()
+      local stale = {
+        entrypoint = 'cargo',
+        code = 101,
+        stderr = 'error: the lock file needs to be updated but --frozen was passed to prevent this',
+      }
+      local calls
+      calls, restore = stub_system({ RUSTC[1], RUSTC[2], RUSTC[3], stale })
+
+      assert.same({}, warnings())
+      assert.same({}, warnings())
+      assert.equals(1, #cargo_calls(calls))
+
+      -- Nothing saved: a later session asks again.
+      restore()
+      languages.forget()
+      calls, restore = stub_system({ RUSTC[1], RUSTC[2], RUSTC[3], stale })
+      warnings()
+      assert.equals(1, #cargo_calls(calls))
+    end)
+
+    it('asks nothing without a Cargo.lock', function()
+      vim.fn.delete(root .. '/Cargo.lock')
+      local calls
+      calls, restore = stub_system({ RUSTC[1], RUSTC[2], RUSTC[3], OFFLINE })
+
+      assert.same({}, warnings())
+      assert.same({}, cargo_calls(calls))
+    end)
+
+    it('asks nothing when the toolchain itself is missing', function()
+      local calls
+      calls, restore = stub_system({
+        {
+          entrypoint = 'rustc',
+          code = 1,
+          stderr = "error: toolchain '1.97.0-aarch64-unknown-linux-gnu' is not installed",
+        },
+        OFFLINE,
+      })
+
+      local said = warnings()
+
+      assert.equals(1, #said)
+      assert.is_truthy(said[1].message:find('asks for Rust toolchain', 1, true))
+      assert.same({}, cargo_calls(calls))
+    end)
+  end)
+
   describe('the build directory', function()
     it("points cargo at a directory in rift's host cache", function()
       _, restore = stub_system({})
