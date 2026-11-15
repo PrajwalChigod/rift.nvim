@@ -365,6 +365,98 @@ describe('rift.session', function()
       assert.same({ 'ty', 'rust_analyzer' }, attached)
     end)
 
+    describe('with a language whose choice asks the image', function()
+      -- JavaScript's TypeScript probe decides between `tsc` and `ts_ls`. A
+      -- Python server in the same project must not wait for it.
+      local async = require('rift.async')
+      local adapters = require('rift.adapters.lsp')
+      local original_select, order
+
+      before_each(function()
+        order = {}
+        original_select = adapters.select
+        adapters.select = function(cfg, lang, ctx)
+          if lang == 'javascript' then
+            async.sleep(100)
+            order[#order + 1] = 'javascript chosen'
+          end
+          return original_select(cfg, lang, ctx)
+        end
+        local attach, detach = lsp.attach, lsp.detach
+        lsp.attach = function(cfg, app, r, server)
+          order[#order + 1] = 'attach ' .. server
+          return attach(cfg, app, r, server)
+        end
+        lsp.detach = function(server)
+          order[#order + 1] = 'detach ' .. server
+          return detach(server)
+        end
+        vim.fn.writefile({ '[project]' }, root .. '/pyproject.toml')
+        vim.fn.writefile({ '{}' }, root .. '/package.json')
+      end)
+
+      after_each(function()
+        adapters.select = original_select
+      end)
+
+      local function connect()
+        local ok
+        async.run(function()
+          ok = session.connect(root)
+        end)
+        assert(
+          vim.wait(3000, function()
+            return ok ~= nil
+          end, 10),
+          'connect never finished'
+        )
+        return ok
+      end
+
+      it("attaches the other languages' servers without waiting for it", function()
+        write_config(bound_config({
+          adapters = { lsp = { servers = { javascript = { 'tsc' } } } },
+        }))
+
+        assert.is_true(connect())
+
+        assert.same({ 'attach ty', 'javascript chosen', 'attach tsc' }, order)
+      end)
+
+      it('still detaches a replaced server before its replacement attaches', function()
+        write_config(bound_config({
+          adapters = { lsp = { servers = { python = { 'ty' }, javascript = { 'tsc' } } } },
+        }))
+        assert.is_true(connect())
+        order = {}
+
+        write_config(bound_config({
+          adapters = { lsp = { servers = { python = { 'pyright' }, javascript = { 'tsc' } } } },
+        }))
+        assert.is_true(connect())
+
+        assert.same({ 'detach ty', 'attach pyright', 'javascript chosen' }, order)
+      end)
+
+      it('stops the servers of a language no longer enabled before any choice', function()
+        write_config(bound_config({
+          languages = { enabled = { 'python', 'javascript' } },
+          adapters = { lsp = { servers = { javascript = { 'tsc' } } } },
+        }))
+        assert.is_true(connect())
+        order = {}
+
+        write_config(bound_config({
+          languages = { enabled = { 'javascript' } },
+          adapters = { lsp = { servers = { javascript = { 'tsc' } } } },
+        }))
+        assert.is_true(connect())
+
+        assert.equals('detach ty', order[1])
+        assert.same({ 'ty' }, detached)
+      end)
+    end)
+
     it('attaches with a binding that carries only an id', function()
       write_config({
         version = 1,
