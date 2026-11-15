@@ -13,6 +13,7 @@
 local async = require('rift.async')
 local languages = require('rift.languages')
 local log = require('rift.log')
+local path = require('rift.path')
 local provision = require('rift.provision')
 local run = require('rift.run')
 local rust_src = require('rift.provision.rust_src')
@@ -261,6 +262,163 @@ function M.resolve(cfg, app, root)
   return { env = env, workdir = root, info = info }
 end
 
+--- Where cargo keeps what it downloads in `app`: `CARGO_HOME`, or its
+--- default for root. Nil for another user without one, whose home rift does
+--- not know.
+---@param app table from `container.inspect`
+---@return string?
+local function cargo_home(app)
+  local home = languages.env(app, 'CARGO_HOME')
+  if home and home ~= '' then
+    return home
+  end
+  local user = app.user or ''
+  if user == '' or user == 'root' or user:match('^0:') or user == '0' then
+    return '/root/.cargo'
+  end
+  return nil
+end
+
+--- Whether a volume or bind of the app holds `p`: a throwaway container
+--- gets it through `--volumes-from`, and what a server writes there stays.
+---@param app table from `container.inspect`
+---@param p string
+---@return boolean
+local function on_a_mount(app, p)
+  for _, m in ipairs(app.mounts or {}) do
+    if
+      (m.type == 'volume' or m.type == 'bind')
+      and type(m.destination) == 'string'
+      and path.under(p, m.destination)
+    then
+      return true
+    end
+  end
+  return false
+end
+
+--- What cargo says, offline, when a crate the lock file needs is not in its
+--- cache: the resolution fails with a note about offline mode, or a download
+--- is refused.
+local OFFLINE = { 'offline mode', 'attempting to make an HTTP request' }
+
+--- Crate answers this session could not get, so a reconnect does not ask
+--- again. With `languages.forget`.
+local undecided = {}
+
+--- Whether the crates `Cargo.lock` names are where every tooling container
+--- finds them: `ok`, `missing`, or nil when rift cannot tell.
+---
+--- rust-analyzer's `cargo metadata` downloads what is missing into the
+--- throwaway container, and it is gone when the container exits: 1.0-1.7 s
+--- on every start for 28 crates, in proportion for a real tree, and no
+--- workspace at all offline. The app pays once and keeps them in its
+--- writable layer; rift's containers start from the image every time.
+---
+--- Cheapest first. A registry on a volume or bind (and `git`, when the lock
+--- file names a git dependency) persists whatever the first start fetched:
+--- nothing to ask. Otherwise one probe, `cargo metadata --frozen` for the
+--- image's own target as rust-analyzer filters it -- unfiltered, cargo
+--- wants every platform's crates, Windows-only ones included -- saved for
+--- the image and the lock file. `--frozen` also keeps cargo from writing a
+--- lock file into the project. No `Cargo.lock`, nothing to check against.
+---@param cfg table
+---@param app table from `container.inspect`
+---@param root string host project path
+---@return string?
+local function crates(cfg, app, root)
+  local fd = io.open(root .. '/Cargo.lock', 'r')
+  if not fd then
+    return nil
+  end
+  local lock = fd:read('*a') or ''
+  fd:close()
+
+  local home = cargo_home(app)
+  local git = lock:find('source = "git+', 1, true) ~= nil
+  if
+    home
+    and on_a_mount(app, home .. '/registry')
+    and (not git or on_a_mount(app, home .. '/git'))
+  then
+    return 'ok'
+  end
+
+  local key = 'crates:' .. vim.fn.sha256(lock):sub(1, 16)
+  local saved = run.recall(root, app, key)
+  if saved == 'ok' or saved == 'missing' then
+    return saved
+  end
+  local memo = tostring(app.image) .. '\0' .. key
+  if undecided[memo] then
+    return nil
+  end
+
+  local platform = provision.platform(app)
+  if not platform then
+    return nil
+  end
+  local target =
+    string.format('%s-unknown-linux-%s', platform.arch_name, provision.libc(cfg, app, root))
+
+  local _, err, code = run.probe(
+    cfg,
+    app,
+    root,
+    'cargo',
+    { 'metadata', '--frozen', '--format-version', '1', '--filter-platform', target },
+    { env = { RUSTUP_AUTO_INSTALL = '0' }, name = run.name(root, 'probe-cargo-metadata') }
+  )
+
+  local answer
+  if code == 0 then
+    answer = 'ok'
+  elseif run.answered(code) and code ~= 127 and code ~= 126 then
+    for _, phrase in ipairs(OFFLINE) do
+      if tostring(err):find(phrase, 1, true) then
+        answer = 'missing'
+      end
+    end
+  end
+
+  log.debug(
+    string.format('rift: crates for %s in %s: %s', target, app.image, answer or tostring(err))
+  )
+  if not answer then
+    undecided[memo] = true
+    return nil
+  end
+  run.remember(root, app, key, answer)
+  return answer
+end
+
+--- What to tell a project whose crates are downloaded on every start. No
+--- rift-managed registry: it would be more footprint, and on macOS read
+--- through the file share.
+---@param app table from `container.inspect`
+---@return { message: string, advice: string[] }
+local function crates_warning(app)
+  local home = cargo_home(app) or '$CARGO_HOME'
+  return {
+    message = string.format(
+      "rust-analyzer downloads this project's crates on every start: Cargo.lock names crates "
+        .. 'image %s does not have, and %s/registry is not on a volume, so each tooling '
+        .. 'container fetches them again (and cannot load the workspace offline)',
+      app.image_ref or app.image,
+      home
+    ),
+    advice = {
+      string.format(
+        'put %s/registry (and %s/git, for git dependencies) on a named volume in the app; '
+          .. 'it survives rebuilds',
+        home,
+        home
+      ),
+      'or fetch them in the app (`cargo fetch`) and run :RiftSnapshot',
+    },
+  }
+end
+
 --- What to tell a project whose toolchain file names a toolchain the image
 --- does not have. rust-analyzer starts and attaches, but runs cargo with
 --- rustup's auto-install off, so it never loads the workspace: no
@@ -270,14 +428,19 @@ end
 --- runs. Installing the toolchain is theirs to do -- rift never writes into
 --- the app, and installing into each throwaway container is what costs
 --- 14-48 s on every start.
+---
+--- And one whose crates a tooling container downloads on every start
+--- (`crates`). Not asked when the toolchain is missing: cargo answers
+--- nothing then.
 ---@param resolved rift.Resolved
 ---@param app table from `container.inspect`
 ---@param root string host project path
+---@param cfg table
 ---@return { message: string, advice: string[] }[]
-function M.warnings(resolved, app, root)
+function M.warnings(resolved, app, root, cfg)
   local missing = (resolved.info or {}).toolchain_missing
   if not missing then
-    return {}
+    return crates(cfg, app, root) == 'missing' and { crates_warning(app) } or {}
   end
 
   -- `rustup toolchain install` takes the channel; the host triple rustup
@@ -356,9 +519,11 @@ function M.deliver(_cfg, _app, _root, resolved)
   return resolved
 end
 
---- Forget this session's failed fetches. With `languages.forget`.
+--- Forget this session's failed fetches and unanswered crate questions.
+--- With `languages.forget`.
 function M.forget()
   unavailable = {}
+  undecided = {}
 end
 
 return M
