@@ -162,7 +162,8 @@ you only with a rift release.
 
 A `node_modules` on a named volume works: rift mounts that volume a second
 time at your project's path, so the server resolves imports the same way the
-app container does.
+app container does. That holds for every `node_modules` below the project
+root, so the packages of a pnpm or npm workspace resolve too.
 
 A `node_modules` that exists only inside the image does not: when the
 Dockerfile copies the source and runs `npm ci`, and the container mounts

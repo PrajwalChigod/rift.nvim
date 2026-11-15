@@ -4,6 +4,60 @@ All notable changes to rift.nvim are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/).
 
+## [0.1.15] - 2026-11-15
+
+### Added
+
+- rift tells you when a Rust project's crates are downloaded on every
+  start. When the crates in `Cargo.lock` are neither in the image nor in a
+  registry on a volume of the app, each tooling container fetched them
+  again and lost them when it exited: 1.0-1.7 s on every start for a small
+  project, more for a real one, and no workspace offline. rift now says so
+  once per session when it connects and in `:checkhealth rift.lsp`, with
+  the two fixes: put `$CARGO_HOME/registry` (and `git`, for git
+  dependencies) on a named volume, or `cargo fetch` in the app and run
+  `:RiftSnapshot`. A registry already on a volume or bind needs no
+  question; otherwise rift asks once per image and `Cargo.lock`.
+
+### Fixed
+
+- A `rust-toolchain.toml` that names a toolchain the image lacks no longer
+  slows every connect or fails in silence. rust-analyzer attached but never
+  loaded the workspace, with the reason only in `:LspLog`, and rift's own
+  checks had rustup install the toolchain into each throwaway container
+  until they timed out, holding the Rust attach for 10 s. rift now asks
+  with rustup's auto-install off, and says once per session, and in
+  `:checkhealth rift.lsp`, which file asks for which toolchain and how to
+  provide it. The connect on the reproduction went from 10.3 s to 0.7 s.
+- `pyright`, `basedpyright` and `ts_ls` on an Alpine image without
+  `libstdc++` are refused with the reason. rift's Node for musl needs
+  `libgcc_s` and `libstdc++` from the image; without them (plain `alpine`,
+  `python:*-alpine`, `golang:*-alpine`) the server exited 127 three times
+  and rift gave up without saying why. rift now checks Node once per image
+  and names the missing library and the fix (`apk add libstdc++`), at
+  connect and in `:checkhealth rift.lsp`.
+- In a monorepo whose packages each keep `node_modules` on a volume of
+  their own -- the usual Compose shape for a pnpm workspace -- a package's
+  own dependencies resolve. Only the `node_modules` at the project root was
+  mounted at its host path, so the server reported "Cannot find module" for
+  every dependency of `packages/*`. Every `node_modules` volume or bind
+  below the project root is now mounted there, and pnpm's links into the
+  root's `.pnpm` store resolve too.
+
+### Changed
+
+- Each language chooses and attaches its servers on its own. A connect
+  chose every language's servers in turn before attaching any, so in a
+  project with Python and a `package.json`, `ty` waited on the 300-400 ms
+  question that decides between `tsc` and `ts_ls`. A language's warnings
+  are reported after its servers attach, so a warning that needs a
+  question no longer holds the servers back.
+- Switching between a glibc project and a musl (Alpine) one no longer
+  downloads Node again. Each switch re-downloaded and unpacked Node (6-40 s,
+  and a failure offline) although both builds were already on disk; rift
+  now reuses the one it has. rust-analyzer's release is reused the same
+  way.
+
 ## [0.1.14] - 2026-11-14
 
 ### Changed
@@ -327,6 +381,7 @@ committed file in your project changes.
 - Docker on this machine: Docker Engine, Docker Desktop or colima. A remote
   Docker engine is refused, and Podman is not supported.
 
+[0.1.15]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.15
 [0.1.14]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.14
 [0.1.13]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.13
 [0.1.12]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.12
