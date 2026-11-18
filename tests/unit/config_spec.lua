@@ -475,6 +475,32 @@ describe('rift.config', function()
       assert.is_true(config.unexclude(wt))
       assert.is_false(ignored(wt))
     end)
+
+    it('keeps the line while another worktree still has a .rift.json', function()
+      local repo, wt = repo_and_worktree()
+      config.ensure_excluded(repo)
+      vim.fn.writefile({ '{}' }, wt .. '/.rift.json')
+
+      local removed, kept_for = config.unexclude(repo)
+
+      assert.is_false(removed)
+      assert.equals(vim.uv.fs_realpath(wt .. '/.rift.json'), vim.uv.fs_realpath(kept_for))
+      assert.is_true(ignored(wt))
+      assert.is_true(ignored(repo))
+    end)
+
+    it('keeps the line while another project in the same checkout has a .rift.json', function()
+      local repo = repo_and_worktree()
+      config.ensure_excluded(repo)
+      vim.fn.mkdir(repo .. '/services/api', 'p')
+      vim.fn.writefile({ '{}' }, repo .. '/services/api/.rift.json')
+
+      local removed, kept_for = config.unexclude(repo)
+
+      assert.is_false(removed)
+      assert.truthy(kept_for:match('services/api/%.rift%.json$'))
+      assert.is_true(ignored(repo .. '/services/api'))
+    end)
   end)
 
   describe('root()', function()

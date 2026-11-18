@@ -1506,8 +1506,11 @@ function M.cleanup(root)
   if config.remove(root) then
     removed[#removed + 1] = '.rift.json'
   end
-  if config.unexclude(root) then
+  local unexcluded, kept_for = config.unexclude(root)
+  if unexcluded then
     removed[#removed + 1] = 'its .git/info/exclude entry'
+  elseif kept_for then
+    log.info('rift: kept .rift.json in .git/info/exclude, which ' .. kept_for .. ' still needs')
   end
   -- Every container's, not just the bound one's: each is a copy of an
   -- environment that may hold secrets.

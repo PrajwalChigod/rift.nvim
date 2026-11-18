@@ -255,7 +255,9 @@ still running waits for it to finish, and says so.
         After asking, run |:RiftDisconnect| and remove what rift keeps for
         this project:
         - `.rift.json`
-        - the `.rift.json` line in `.git/info/exclude`
+        - the `.rift.json` line in `.git/info/exclude`, unless another
+          worktree of the repository, or another project in it, still has
+          a `.rift.json` (the exclude file is shared; rift says so)
         - the project's env files, copies of its container's environment
           that may hold secrets, and what rift saved about its image (which
           tools are on its `PATH`, its C library, the TypeScript version

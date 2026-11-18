@@ -575,10 +575,43 @@ function M.remove(root)
   return os.remove(M.path(root)) ~= nil
 end
 
+--- A `.rift.json` git does not ignore, in any worktree of `root`'s
+--- repository, or nil when there is none.
+---@param root string
+---@return string?
+local function unignored_binding(root)
+  local result = async.system({ 'git', '-C', root, 'worktree', 'list', '--porcelain' })
+  if not result or result.code ~= 0 then
+    return nil
+  end
+  for worktree in result.stdout:gmatch('worktree ([^\n]+)') do
+    local files = async.system({
+      'git',
+      '-C',
+      worktree,
+      'ls-files',
+      '--others',
+      '--exclude-standard',
+      '--',
+      ':(glob)**/' .. FILENAME,
+    })
+    local file = files and files.code == 0 and files.stdout:match('[^\n]+')
+    if file then
+      return worktree .. '/' .. file
+    end
+  end
+  return nil
+end
+
 --- Take the `.rift.json` line back out of git's exclude file: the one
 --- `ensure_excluded` adds. Every other line stays as it is.
+---
+--- The exclude file is the repository's, shared by all its worktrees (and by
+--- every project inside one checkout). When another binding would show up
+--- in `git status` without the line, it goes back, and its path is returned.
 ---@param root string
 ---@return boolean removed
+---@return string? kept_for a `.rift.json` that still needs the line
 function M.unexclude(root)
   local exclude_file = exclude_path(root)
   if vim.fn.filereadable(exclude_file) == 0 then
@@ -596,6 +629,14 @@ function M.unexclude(root)
   if vim.fn.writefile(kept, exclude_file) ~= 0 then
     log.error('rift: failed to write ' .. exclude_file)
     return false
+  end
+
+  local other = unignored_binding(root)
+  if other then
+    if vim.fn.writefile(lines, exclude_file) ~= 0 then
+      log.error('rift: failed to write ' .. exclude_file)
+    end
+    return false, other
   end
   return true
 end
