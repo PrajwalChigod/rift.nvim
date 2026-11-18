@@ -627,6 +627,76 @@ describe('rift.remote', function()
     end)
   end)
 
+  -- Another worktree's container, or this one recreated: the same container
+  -- paths, other files behind them.
+  describe('a fetched buffer when the bound container changes', function()
+    local other
+
+    before_each(function()
+      other = vim.tbl_extend('force', app, {
+        id = '9b8c7d6e5f40',
+        image = 'sha256:' .. string.rep('b', 64),
+      })
+    end)
+
+    it('is read again from the new container while a window shows it', function()
+      stub_docker({ '__version__ = "2.32.3"' })
+      local buf = open(SITE)
+
+      stub_docker({ '__version__ = "2.31.0"' })
+      remote.setup(cfg, other, host_project)
+
+      assert.is_true(vim.api.nvim_buf_is_valid(buf))
+      assert.same({ '__version__ = "2.31.0"' }, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+      assert.same({ container = other.id, path = SITE }, vim.b[buf].rift_remote)
+      assert.is_false(vim.bo[buf].modifiable)
+    end)
+
+    it('is still guarded against writes once read again', function()
+      stub_docker({ 'x = 1' })
+      open(SITE)
+      remote.setup(cfg, other, host_project)
+
+      pcall(vim.cmd, 'write!')
+
+      assert.equals(1, #notifications)
+      assert.is_truthy(notifications[1].msg:find('read-only', 1, true))
+    end)
+
+    it('goes when no window shows it, so the next jump fetches it afresh', function()
+      stub_docker({ 'x = 1' })
+      local buf = open(SITE)
+      vim.cmd.enew()
+
+      calls = {}
+      remote.setup(cfg, other, host_project)
+
+      assert.is_false(vim.api.nvim_buf_is_valid(buf))
+      assert.same({}, calls)
+    end)
+
+    it('goes when the new container does not have the file', function()
+      stub_docker({ 'x = 1' })
+      local buf = open(SITE)
+
+      stub_docker()
+      remote.setup(cfg, other, host_project)
+
+      assert.is_false(vim.api.nvim_buf_is_valid(buf))
+    end)
+
+    it('stays as it is when the same container is bound again', function()
+      stub_docker({ 'x = 1' })
+      local buf = open(SITE)
+
+      calls = {}
+      remote.setup(cfg, app, host_project)
+
+      assert.is_true(vim.api.nvim_buf_is_valid(buf))
+      assert.same({}, calls)
+    end)
+  end)
+
   describe('writing', function()
     it('refuses a write and names the container', function()
       stub_docker({ 'x = 1' })
