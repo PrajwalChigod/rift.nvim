@@ -56,10 +56,11 @@ function M.paths(result)
   return found
 end
 
---- Report the files a location request's answer names, then hand the answer
---- to the handler it was always going to reach.
+--- Report the files a location request's answer names, with the client
+--- that named them, then hand the answer to the handler it was always going
+--- to reach.
 ---@param client table a `vim.lsp.Client`
----@param on_file fun(path: string)
+---@param on_file fun(path: string, client: table)
 function M.watch(client, on_file)
   if wrapped[client] then
     return
@@ -76,7 +77,7 @@ function M.watch(client, on_file)
       if inner then
         handler = function(err, result, ...)
           for _, file in ipairs(M.paths(result)) do
-            on_file(file)
+            on_file(file, self)
           end
           return inner(err, result, ...)
         end
@@ -89,7 +90,7 @@ end
 --- Watch every rift client, those running now and those that attach later.
 --- `owns` says whether a client is rift's.
 ---@param owns fun(client: table): boolean
----@param on_file fun(path: string)
+---@param on_file fun(path: string, client: table)
 function M.setup(owns, on_file)
   vim.api.nvim_create_autocmd('LspAttach', {
     group = vim.api.nvim_create_augroup(GROUP, { clear = true }),

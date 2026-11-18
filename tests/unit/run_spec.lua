@@ -498,6 +498,21 @@ describe('rift.run', function()
       assert.is_not_nil(run.name('/Users/me/proj/', 'ty'):match('^rift%-proj%-ty%-%d+%-%x+$'))
     end)
   end)
+
+  describe('name_of()', function()
+    it('reads the name back out of an argv', function()
+      assert.equals(
+        'rift-proj-ty-1-ab',
+        run.name_of({ 'docker', 'run', '--name', 'rift-proj-ty-1-ab', 'img' })
+      )
+    end)
+
+    it('is nil for an argv without one, or for no argv', function()
+      assert.is_nil(run.name_of({ 'ty', 'server' }))
+      assert.is_nil(run.name_of({ 'docker', 'run', '--name' }))
+      assert.is_nil(run.name_of(function() end))
+    end)
+  end)
   describe('saved probe answers', function()
     -- What a probe found that a later session can reuse: kept beside the
     -- container's env files, so a recreate prunes them and `:RiftCleanup`

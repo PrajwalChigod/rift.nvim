@@ -508,11 +508,24 @@ describe('rift.session', function()
 
       assert.equals(1, #setups)
       local owns, on_file = setups[1][1], setups[1][2]
-      assert.equals(remote.expect, on_file)
       local mine = { config = { cmd = { 'docker', 'run', '--rm', '-i', 'img', 'ty' } } }
       local theirs = { config = { cmd = { 'ty', 'server' } } }
       assert.is_true(owns(mine))
       assert.is_false(owns(theirs))
+
+      -- With the reporting server's container, where a file the app lacks
+      -- may still be.
+      local expected = {}
+      local original_expect = remote.expect
+      remote.expect = function(...)
+        expected[#expected + 1] = { ... }
+      end
+      on_file(
+        '/go/pkg/mod/x.go',
+        { config = { cmd = { 'docker', 'run', '--name', 'rift-p-gopls-1-ab' } } }
+      )
+      remote.expect = original_expect
+      assert.same({ { '/go/pkg/mod/x.go', 'rift-p-gopls-1-ab' } }, expected)
     end)
 
     it('is a no-op the second time', function()
