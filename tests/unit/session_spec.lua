@@ -2165,6 +2165,10 @@ describe('rift.session', function()
       end
       session.bind(bound_config(), app_table(), root)
 
+      -- libuv starts a timer from the loop's cached clock, which the
+      -- synchronous bind above can leave behind under load; without this the
+      -- debounce can fire inside the "not yet" window below.
+      vim.uv.update_time()
       watchers[1].on_action('die')
       settle(50)
       assert.same({}, connects)
