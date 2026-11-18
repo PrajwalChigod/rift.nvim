@@ -10,10 +10,11 @@
 ---
 --- Node is dynamically linked, so it is **libc-sensitive** like
 --- rust-analyzer and clangd: the C library is part of the cache path
---- (`versions/node/<libc>/<version>`), and the hot path refuses a cached
---- build installed for the other one. Without that, one `bin/<platform>`
---- directory serving a Debian project and an Alpine project hands the
---- second whichever Node arrived first, and it cannot exec.
+--- (`versions/node/<libc>/<version>`), and each C library has a link of its
+--- own (`node-gnu`, `node-musl`). One `bin/<platform>` directory serves a
+--- Debian project and an Alpine project at once, and a single link would
+--- hand whichever connected last's Node to the other's next server start,
+--- where it cannot exec.
 ---
 --- Which libc the image has is `provision.libc`'s answer -- docker's own
 --- exit code for the musl loader -- and nothing else's. An earlier version
@@ -96,18 +97,22 @@ function M.host_tools()
   return { 'curl', 'tar', 'xz', 'shasum' }
 end
 
+--- The link to the Node build for `libc`, relative to the mount root.
+---@param libc string `gnu` or `musl`, as `provision.libc` answers
+---@return string
+function M.link_name(libc)
+  return 'node-' .. libc
+end
+
 ---@param ctx rift.provision.Ctx
 ---@return string? host_bin
 ---@return string? err
 local function install(ctx)
-  local link = ctx.bin_dir .. '/node'
+  local libc = provision.libc(ctx.cfg, ctx.app, ctx.root)
+  local link = ctx.bin_dir .. '/' .. M.link_name(libc)
 
-  -- Hot path: whatever is at the link is what the container will run --
-  -- unless it was installed for a C library this image does not have.
-  if
-    vim.fn.filereadable(link) == 1
-    and not provision.wrong_libc(ctx, link, { libc_sensitive = true })
-  then
+  -- Hot path: this C library's link, which only an install for it moves.
+  if vim.fn.filereadable(link) == 1 then
     return link, nil
   end
 
@@ -115,13 +120,12 @@ local function install(ctx)
     return nil, provision.not_installed('node')
   end
 
-  local libc = provision.libc(ctx.cfg, ctx.app, ctx.root)
   local dir = string.format('%s/versions/node/%s/%s', ctx.bin_dir, libc, M.VERSION)
   local target = string.format('versions/node/%s/%s/bin/node', libc, M.VERSION)
 
-  -- Unpacked already, for this C library: a project on the other one moved
-  -- the link since. Downloading it again cost 6-40 s on every switch -- and
-  -- failed offline -- only for `commit_version` to keep the copy on disk.
+  -- Unpacked already, by a rift from before the links were per C library.
+  -- Downloading it again cost 6-40 s -- and failed offline -- only for
+  -- `commit_version` to keep the copy on disk.
   if vim.uv.fs_stat(dir .. '/bin/node') then
     local lok, lerr = provision.link(link, target)
     if not lok then
@@ -219,7 +223,7 @@ end
 ---@param cfg table
 ---@param app table from `container.inspect`
 ---@param root string host project path
----@param bin_dir string host dir mounted at `/opt/rift`, holding `node`
+---@param bin_dir string host dir mounted at `/opt/rift`, holding `node-musl`
 ---@return string? library
 local function missing_library(cfg, app, root, bin_dir)
   if not root or provision.libc(cfg, app, root) ~= 'musl' then
@@ -237,7 +241,7 @@ local function missing_library(cfg, app, root, bin_dir)
       cfg,
       app,
       root,
-      run.RIFT_BIN .. '/node',
+      run.RIFT_BIN .. '/' .. M.link_name('musl'),
       { '--version' },
       { bin_mount = bin_dir }
     )
@@ -265,7 +269,7 @@ end
 ---@param cfg table
 ---@param app table from `container.inspect`
 ---@param root string host project path
----@param bin_dir string host dir mounted at `/opt/rift`, holding `node`
+---@param bin_dir string host dir mounted at `/opt/rift`, holding `node-musl`
 ---@param who string? the server, for the message
 ---@return string? message
 function M.cannot_run(cfg, app, root, bin_dir, who)
@@ -287,7 +291,7 @@ function M.cannot_run(cfg, app, root, bin_dir, who)
   }, '\n')
 end
 
---- Make sure `<bin_dir>/node` exists for this image's platform and libc,
+--- Make sure `<bin_dir>/node-<libc>` exists for this image's platform and libc,
 --- and that it runs there.
 ---
 --- Several servers run on it and they attach side by side, so one installs

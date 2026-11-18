@@ -13,7 +13,7 @@
 ---
 --- `bin` is `node` for every js_bundle, because the entrypoint the container
 --- runs is the runtime: `provision.ensure` hands the adapter
---- `/opt/rift/node` and the bundle's path in `ctx.entry`, which the adapter
+--- `/opt/rift/node-<libc>` and the bundle's path in `ctx.entry`, which the adapter
 --- passes as node's first argument. Nothing is installed into the app image.
 ---
 --- Layout inside the mount:

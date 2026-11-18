@@ -879,7 +879,7 @@ describe('rift.lsp.health', function()
       )
       local dir = cache .. '/bin/linux-arm64'
       vim.fn.mkdir(dir, 'p')
-      vim.fn.writefile({ '' }, dir .. '/node')
+      vim.fn.writefile({ '' }, dir .. '/node-gnu')
 
       lsp_health.check()
 
@@ -898,13 +898,13 @@ describe('rift.lsp.health', function()
       )
       local dir = cache .. '/bin/linux-arm64'
       vim.fn.mkdir(dir .. '/lib/js/pyright', 'p')
-      vim.fn.writefile({ '' }, dir .. '/node')
+      vim.fn.writefile({ '' }, dir .. '/node-gnu')
       vim.fn.writefile({ '' }, dir .. '/lib/js/pyright/langserver.index.js')
 
       lsp_health.check()
 
       -- The runtime is the entrypoint; the bundle travels beside it.
-      assert.equals(1, #matching('pyright: /opt/rift/node present for'))
+      assert.equals(1, #matching('pyright: /opt/rift/node%-gnu present for'))
       assert.same({}, lines('error'))
     end)
 
@@ -917,10 +917,10 @@ describe('rift.lsp.health', function()
       )
       local dir = cache .. '/bin/linux-arm64'
       vim.fn.mkdir(dir .. '/lib/js/pyright', 'p')
-      vim.fn.writefile({ '' }, dir .. '/node')
+      vim.fn.writefile({ '' }, dir .. '/node-musl')
       vim.fn.writefile({ '' }, dir .. '/lib/js/pyright/langserver.index.js')
       run.probe = function(_, _, _, entrypoint)
-        if entrypoint == '/opt/rift/node' then
+        if entrypoint == '/opt/rift/node-musl' then
           return nil,
             'missing',
             127,
