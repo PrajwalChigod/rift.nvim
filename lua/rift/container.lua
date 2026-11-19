@@ -5,6 +5,7 @@ local config = require('rift.config')
 local docker = require('rift.docker')
 local log = require('rift.log')
 local path = require('rift.path')
+local worktree = require('rift.worktree')
 
 local M = {}
 
@@ -521,12 +522,20 @@ end
 --- `session.connect` calls this rather than `discover`. It must never
 --- *choose* a container -- only find the one it was told about -- and this
 --- is the only step that cannot pick something new.
+---
+--- The app comes back as rift's servers see it: when `root` is a worktree
+--- and the app mounts another checkout of the repository, its binds are
+--- moved onto `root`'s (`worktree.rebase`).
 ---@param cfg table
 ---@param root string
 ---@return table? app
 ---@return table? err
 function M.resolve(cfg, root)
-  return discover_explicit(cfg, root)
+  local app, err = discover_explicit(cfg, root)
+  if app then
+    app = worktree.rebase(app, root)
+  end
+  return app, err
 end
 
 --- Resolve the app container bound to `root`, in priority order: explicit
