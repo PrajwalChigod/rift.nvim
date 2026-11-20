@@ -602,6 +602,30 @@ describe('rift.health', function()
       assert.is_nil(table.concat(said[1].advice, '\n'):find('unaffected', 1, true))
     end)
 
+    it('names the other checkout a worktree is bound to, not a mount of the project', function()
+      assert.is_true(config.save(root, bound_config()))
+      -- As `resolve` hands it back: the bind already moved onto this worktree.
+      resolved_app = app_table({
+        mounts = {
+          {
+            type = 'bind',
+            source = root,
+            destination = '/src',
+            rw = true,
+            moved_from = '/code/c-main',
+          },
+        },
+        other_checkout = '/code/c-main',
+      })
+
+      health.check()
+
+      local said = matching('runs the code in /code/c%-main')
+      assert.equals(1, #said)
+      assert.truthy(table.concat(said[1].advice, '\n'):find('at /src', 1, true))
+      assert.equals(0, #matching('mounts the project'))
+    end)
+
     it('is red when the bound container cannot be resolved', function()
       assert.is_true(config.save(root, bound_config()))
       resolved_app = nil

@@ -316,7 +316,15 @@ function M.check()
   end
 
   local mount = container.project_mount(app, root)
-  if mount then
+  if app.other_checkout then
+    -- `resolve` moved the app's binds onto this worktree, so `mount` is the
+    -- tooling containers' view, not the app's.
+    health.warn(string.format('`%s` runs the code in %s', app.name, app.other_checkout), {
+      'that is another checkout of this repository; language servers read this one, at '
+        .. (mount and mount.destination or 'its own path'),
+      'the app container cannot see your edits',
+    })
+  elseif mount then
     health.ok(string.format('`%s` mounts the project at %s', app.name, mount.destination))
   else
     health.warn(string.format('`%s` has no bind mount covering %s', app.name, root), {

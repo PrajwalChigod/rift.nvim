@@ -477,6 +477,29 @@ describe('rift.container', function()
       end
     end)
 
+    it("hands back the app as rift's servers see it, binds moved onto a worktree", function()
+      local _, restore = recording({
+        label_ps('3f2a9c1b7e44\trunning\n'),
+        { match = is_inspect, stdout = read_fixture('inspect_running.json') },
+        PLATFORM_HANDLER,
+      })
+      local worktree = require('rift.worktree')
+      local original = worktree.rebase
+      local asked
+      worktree.rebase = function(app, root)
+        asked = root
+        return vim.tbl_extend('force', app, { other_checkout = '/code/c-main' })
+      end
+      local root = scratch_dir()
+
+      local app = container.resolve(labelled, root)
+      worktree.rebase = original
+      restore()
+
+      assert.equals(root, asked)
+      assert.equals('/code/c-main', app.other_checkout)
+    end)
+
     it('prefers the running container when the labels match several', function()
       local seen, restore = recording({
         label_ps('old111\texited\nnew222\trunning\n'),

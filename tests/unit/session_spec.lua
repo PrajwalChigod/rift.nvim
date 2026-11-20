@@ -2683,6 +2683,32 @@ describe('rift.session', function()
       assert.same({}, notified('cannot see your edits'))
     end)
 
+    it('names the other checkout when the container runs one, and nothing else', function()
+      write_config({ version = 1 })
+      local main = '/code/c-main'
+      container.discover = function()
+        return app_table({
+          mounts = { { type = 'bind', source = main, destination = '/src', rw = true } },
+        }),
+          nil
+      end
+      session.connect = function()
+        return true
+      end
+      local worktree = require('rift.worktree')
+      local original = worktree.rebase
+      worktree.rebase = function(app)
+        return vim.tbl_extend('force', app, { other_checkout = main })
+      end
+
+      session.init()
+      worktree.rebase = original
+
+      local said = notified('cannot see your edits')
+      assert.equals(1, #said)
+      assert.truthy(said[1].msg:find(main .. ', another checkout', 1, true))
+    end)
+
     it('offers a picker when discovery is ambiguous, and binds the choice', function()
       write_config({ version = 1 })
       local items

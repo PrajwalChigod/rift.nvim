@@ -22,6 +22,7 @@ local lsp = require('rift.lsp')
 local provision = require('rift.provision')
 local remote = require('rift.remote')
 local run = require('rift.run')
+local worktree = require('rift.worktree')
 
 local M = {}
 
@@ -1751,7 +1752,18 @@ local function adopt(app, root)
 
   config.ensure_excluded(root)
 
-  if not container.project_mount(app, root) then
+  -- What `connect` will run the servers against.
+  local seen = worktree.rebase(app, root)
+  if seen.other_checkout then
+    log.warn(
+      string.format(
+        'rift: container `%s` runs the code in %s, another checkout of this repository, '
+          .. 'so it cannot see your edits. Language servers read this one.',
+        app.name,
+        seen.other_checkout
+      )
+    )
+  elseif not container.project_mount(app, root) then
     log.warn(
       string.format(
         'rift: container `%s` has no bind mount covering %s, so it cannot see your edits. '
