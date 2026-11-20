@@ -166,6 +166,8 @@ end
 ---@param lines string[]
 ---@param app table
 local function render(buf, file, lines, app)
+  -- Both, for a buffer read again (`drop_stale`): a `readonly` one warns W10.
+  vim.bo[buf].readonly = false
   vim.bo[buf].modifiable = true
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
 
@@ -422,6 +424,27 @@ local function on_new_file(args)
   render(buf, file, lines, state.app)
 end
 
+--- Fetched buffers are named by their container path, which another
+--- container has too: a jump there after a rebind, or after the container
+--- was recreated, would reuse the old buffer and show the old container's
+--- file. One in a window is read again from `app`; the rest go, and the next
+--- jump fetches them afresh. A file `app` does not have goes as well.
+---@param cfg table
+---@param app table
+local function drop_stale(cfg, app)
+  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+    local remote = vim.api.nvim_buf_is_valid(buf) and vim.b[buf].rift_remote
+    if remote and remote.container ~= app.id then
+      local lines = #vim.fn.win_findbuf(buf) > 0 and M.fetch(cfg, app, remote.path)
+      if lines then
+        render(buf, remote.path, lines, app)
+      else
+        vim.api.nvim_buf_delete(buf, { force = true })
+      end
+    end
+  end
+end
+
 --- Install the shim for one bound app container. Idempotent: re-setup
 --- replaces the previous binding's autocmds.
 ---
@@ -433,6 +456,10 @@ end
 ---@param root string host project path
 ---@param tooling (fun(): table[])?
 function M.setup(cfg, app, root, tooling)
+  -- Before the augroup is cleared below: `render` guards the buffers it
+  -- reads again, and the loop at the end guards every one exactly once.
+  drop_stale(cfg, app)
+
   state = {
     cfg = cfg,
     app = app,
