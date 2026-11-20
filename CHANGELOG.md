@@ -4,6 +4,40 @@ All notable changes to rift.nvim are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/).
 
+## [0.1.16] - 2026-11-20
+
+### Fixed
+
+- A git worktree bound to the container of another checkout of the same
+  repository reads its own code. The app mounts the other checkout (say
+  `./:/src`), and rift's servers got that mount too, so clangd answered
+  from the other checkout and `gd` opened its files, writable. rift now
+  mounts each bind whose source lies in another checkout from the same
+  place in yours, at the same destination, in its own containers only; the
+  app container is never touched. `:RiftInit` and `:checkhealth rift` say
+  which checkout the container runs. See `:h rift-worktrees`.
+- `gd` into a module the server downloaded itself opens it. When `go.mod`
+  or `Cargo.toml` names a module the image lacks, gopls or cargo fetches it
+  into the server's own tooling container; rift looked only in the app
+  container, and `gd` failed with "Invalid cursor line" and left an empty,
+  writable buffer. rift now copies such a file, read-only, from the
+  server's container, and when neither container has it, says how to get
+  the dependency into the app.
+- A dependency file opened before switching containers is read again.
+  After binding another worktree's container, or after a rebuild, a jump
+  into a dependency reused the old buffer: the previous container's file
+  with the new server's positions. A shown buffer is now read from the new
+  container and the others are dropped, to be fetched afresh.
+- Working on a glibc project and a musl (Alpine) one in turn no longer
+  breaks the first one's servers. Both Node builds sat behind one link, and
+  a connect to the other project moved it, so a server of the first that
+  restarted ran a Node it could not exec. Each C library now has a link of
+  its own. A Node already on disk is linked again, not downloaded.
+- `:RiftCleanup` in one worktree no longer leaves the `.rift.json` of the
+  others untracked. git's exclude file is shared by every worktree; rift
+  now keeps the `.rift.json` line while another worktree, or another
+  project in the same checkout, still has one, and says so.
+
 ## [0.1.15] - 2026-11-15
 
 ### Added
@@ -381,6 +415,7 @@ committed file in your project changes.
 - Docker on this machine: Docker Engine, Docker Desktop or colima. A remote
   Docker engine is refused, and Podman is not supported.
 
+[0.1.16]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.16
 [0.1.15]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.15
 [0.1.14]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.14
 [0.1.13]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.13
