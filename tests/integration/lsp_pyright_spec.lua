@@ -176,7 +176,11 @@ describe('rift integration (python, pyright + ruff)', function()
     ensure_attached()
 
     local cmd = client('pyright').config.cmd
-    assert.is_true(vim.tbl_contains(cmd, '/opt/rift/node'), 'pyright is not entered through node')
+    -- The fixture is `python:3.11-slim`, Debian: the glibc Node, never the musl one.
+    assert.is_true(
+      vim.tbl_contains(cmd, '/opt/rift/node-gnu'),
+      'pyright is not entered through the glibc node'
+    )
     -- The fixture pins pyright, so the bundle is the pinned version's own,
     -- not the `lib/js/pyright` link every project on this machine reads.
     assert.is_true(

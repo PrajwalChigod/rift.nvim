@@ -1,5 +1,5 @@
 --- A static Node for the `js_bundle` kind: downloaded once into the host
---- cache and mounted read-only at `/opt/rift/node`.
+--- cache and mounted read-only at `/opt/rift/node-<libc>`.
 ---
 --- Nothing is installed into the app image. A distroless or `scratch` image
 --- runs a JS language server perfectly well, because the runtime arrives
