@@ -526,9 +526,10 @@ describe('rift.provision', function()
       assert.equals('/opt/rift/ty', bin)
     end)
 
-    it("moves the link back to the other C library's build on disk, downloading nothing", function()
-      -- rust-analyzer's builds are libc-specific: a glibc project and a musl
-      -- one each move the link. After the first round both are unpacked.
+    it("links a libc-sensitive build per C library, never moving the other's link", function()
+      -- rust-analyzer's builds are libc-specific. A musl project's link, and
+      -- the one link an older rift kept for both, stay where they are: a
+      -- musl server that starts again must still find its own build.
       local sensitive = vim.deepcopy(ADAPTER)
       sensitive.provision.libc_sensitive = true
       local bin_dir = cache .. '/bin/linux-arm64'
@@ -536,6 +537,7 @@ describe('rift.provision', function()
         vim.fn.mkdir(bin_dir .. '/versions/ty/' .. libc .. '/v1', 'p')
         vim.fn.writefile({ libc }, bin_dir .. '/versions/ty/' .. libc .. '/v1/ty')
       end
+      assert(provision.link(bin_dir .. '/ty-musl', 'versions/ty/musl/v1/ty'))
       assert(provision.link(bin_dir .. '/ty', 'versions/ty/musl/v1/ty'))
       local original_libc = provision.libc
       provision.libc = function()
@@ -547,11 +549,64 @@ describe('rift.provision', function()
       provision.libc = original_libc
 
       assert.is_nil(err)
-      assert.equals('/opt/rift/ty', bin)
-      assert.equals('versions/ty/gnu/v1/ty', vim.uv.fs_readlink(bin_dir .. '/ty'))
+      assert.equals('/opt/rift/ty-gnu', bin)
+      assert.equals('versions/ty/gnu/v1/ty', vim.uv.fs_readlink(bin_dir .. '/ty-gnu'))
+      assert.equals('versions/ty/musl/v1/ty', vim.uv.fs_readlink(bin_dir .. '/ty-musl'))
+      assert.equals('versions/ty/musl/v1/ty', vim.uv.fs_readlink(bin_dir .. '/ty'))
       -- The release lookup, and no download.
       assert.equals(1, #curls())
       assert.is_true(vim.tbl_contains(curls()[1], '-I'))
+    end)
+
+    it("keeps the release an older rift's shared link had, for its C library", function()
+      -- An upgrade must not move the server to a newer release: only
+      -- :RiftUpdate does that.
+      local sensitive = vim.deepcopy(ADAPTER)
+      sensitive.provision.libc_sensitive = true
+      local bin_dir = cache .. '/bin/linux-arm64'
+      vim.fn.mkdir(bin_dir .. '/versions/ty/gnu/v1', 'p')
+      vim.fn.writefile({ 'gnu' }, bin_dir .. '/versions/ty/gnu/v1/ty')
+      assert(provision.link(bin_dir .. '/ty', 'versions/ty/gnu/v1/ty'))
+      local original_libc = provision.libc
+      provision.libc = function()
+        return 'gnu'
+      end
+      vim.system = function(argv)
+        error('unexpected vim.system call: ' .. table.concat(argv, ' '))
+      end
+
+      local dry = provision.ensure(cfg(), APP, sensitive, { dry_run = true })
+      local linked_by_dry_run = vim.uv.fs_lstat(bin_dir .. '/ty-gnu')
+      local bin, err = provision.ensure(cfg(), APP, sensitive)
+      provision.libc = original_libc
+
+      assert.equals('/opt/rift/ty', dry)
+      assert.is_nil(linked_by_dry_run)
+      assert.is_nil(err)
+      assert.equals('/opt/rift/ty-gnu', bin)
+      assert.equals('versions/ty/gnu/v1/ty', vim.uv.fs_readlink(bin_dir .. '/ty-gnu'))
+    end)
+
+    it("runs a libc-sensitive build from its own C library's link with no network", function()
+      local sensitive = vim.deepcopy(ADAPTER)
+      sensitive.provision.libc_sensitive = true
+      local bin_dir = cache .. '/bin/linux-arm64'
+      vim.fn.mkdir(bin_dir .. '/versions/ty/musl/v1', 'p')
+      vim.fn.writefile({ 'musl' }, bin_dir .. '/versions/ty/musl/v1/ty')
+      assert(provision.link(bin_dir .. '/ty-musl', 'versions/ty/musl/v1/ty'))
+      local original_libc = provision.libc
+      provision.libc = function()
+        return 'musl'
+      end
+      vim.system = function(argv)
+        error('unexpected vim.system call: ' .. table.concat(argv, ' '))
+      end
+
+      local bin, err = provision.ensure(cfg(), APP, sensitive)
+      provision.libc = original_libc
+
+      assert.is_nil(err)
+      assert.equals('/opt/rift/ty-musl', bin)
     end)
 
     it('accepts a binary the developer placed by hand', function()

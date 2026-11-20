@@ -147,9 +147,11 @@ describe('rift integration (rust, rust-analyzer)', function()
     assert.is_truthy(c, 'rust_analyzer did not attach')
     assert.is_true(vim.lsp.buf_is_attached(main_buf, c.id), 'rust_analyzer is not on the buffer')
     assert.equals('docker', c.config.cmd[1], 'rust_analyzer is not running through docker')
+    -- `rust:1-slim` is Debian: the glibc build's own link, which a project
+    -- on musl never moves.
     assert.is_true(
-      vim.tbl_contains(c.config.cmd, '/opt/rift/rust-analyzer'),
-      'rust_analyzer is not entered from the read-only mount'
+      vim.tbl_contains(c.config.cmd, '/opt/rift/rust-analyzer-gnu'),
+      'rust_analyzer is not entered from the glibc link on the read-only mount'
     )
 
     -- The asset is a bare `.gz`, not a tarball: what proves the delivery
@@ -162,7 +164,7 @@ describe('rift integration (rust, rust-analyzer)', function()
     assert.is_truthy(bin_mount, 'no /opt/rift mount in the argv')
     assert.equals(
       1,
-      vim.fn.executable(bin_mount .. '/rust-analyzer'),
+      vim.fn.executable(bin_mount .. '/rust-analyzer-gnu'),
       'rust-analyzer is not executable in the host cache at ' .. tostring(bin_mount)
     )
   end)

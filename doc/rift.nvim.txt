@@ -801,7 +801,9 @@ Everything rift downloads or caches lives under `stdpath('cache')/rift/`:
 
     bin/<os>-<arch>/     server binaries, mounted read-only at /opt/rift:
                          `<server>` links to
-                         `versions/<server>/<version>/`, and
+                         `versions/<server>/<version>/` (one link per C
+                         library, `-gnu` and `-musl`, for rust-analyzer
+                         and Node, whose builds run on only one), and
                          `lib/js/` holds the JavaScript servers' packages
     files/<image-id>/    dependency files fetched out of the image
     env/<project>/       environment files, mode 600:
