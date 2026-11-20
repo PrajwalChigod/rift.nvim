@@ -255,7 +255,9 @@ still running waits for it to finish, and says so.
         After asking, run |:RiftDisconnect| and remove what rift keeps for
         this project:
         - `.rift.json`
-        - the `.rift.json` line in `.git/info/exclude`
+        - the `.rift.json` line in `.git/info/exclude`, unless another
+          worktree of the repository, or another project in it, still has
+          a `.rift.json` (the exclude file is shared; rift says so)
         - the project's env files, copies of its container's environment
           that may hold secrets, and what rift saved about its image (which
           tools are on its `PATH`, its C library, the TypeScript version
@@ -745,6 +747,24 @@ that name -- until |:RiftDisconnect| gives the name back. Neovim knows a
 server by its name alone, so serving a second project at the same time
 would need servers under different names.
 
+                                                              *rift-worktrees*
+A git worktree can be bound to the container of another checkout of the
+same repository: you started the stack from `~/code/app` and you are
+working in `~/code/app-feat`, or in `~/code/app/.worktrees/feat`. The
+container mounts the other checkout (`./:/src`), and a server that reads
+the project through `/src` would answer from that checkout's code.
+
+So rift moves those mounts in its own containers. Each bind mount whose
+source lies in another checkout of the repository is mounted from the same
+place in yours, at the same destination, read-only if the container has it
+so. A bind of `./config` becomes your `./config`. Language servers then read
+your worktree at `/src`, and `gd` stays in it. A directory only the other
+checkout has (an untracked `out/`, say) is left as it is.
+
+Your container is never touched: it still runs the other checkout's code,
+and |:RiftInit| and `:checkhealth rift` say so. To run your worktree's code,
+start a stack from the worktree.
+
                                                              *rift-containers*
 WHAT YOU WILL SEE IN `docker ps`
 
@@ -887,7 +907,9 @@ run". Later phases add `rift.dap` and `rift.neotest` beside them.
             The app container has a bind mount covering the project. A
             warning here does not affect LSP -- the tooling container
             mounts the project itself -- but your container cannot see
-            your edits, which is what you will hit next.
+            your edits, which is what you will hit next. In a git
+            worktree bound to the container of another checkout, this
+            names that checkout instead: see |rift-worktrees|.
 
     shared paths / synchronized file shares (macOS)
             The project is somewhere Docker Desktop can mount from, and
@@ -1003,6 +1025,18 @@ does. If Neovim was killed outright the client dies but the daemon may
 leave the container running. Run |:RiftConnect|: it finds them by label,
 confirms the Neovim that owned them is gone, and removes them. Containers
 belonging to another Neovim that is still running are never touched.
+
+A server quit with exit code 125 just after it stopped.~
+
+A known issue, and harmless. A tooling container takes a moment to exit
+after its server stops. If a file of the same type is opened in that
+moment, Neovim starts the server again, and docker refuses the new
+container because the old one still holds its name. rift reconnects the
+server by itself, so the message is all you see, once.
+
+It takes a server that stopped outside rift -- `:lsp stop`, or a crash --
+and a file opened within that moment. `:lsp restart` and rift's own
+commands wait for the old container to go, so they never hit it.
 
 My image is distroless / has no shell.~
 

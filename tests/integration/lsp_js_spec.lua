@@ -200,7 +200,9 @@ describe('rift integration (javascript, tsc)', function()
     )
     -- The binary is a static Go executable. If this ever starts going
     -- through node, the delivery kind has regressed to a js_bundle.
-    assert.is_false(vim.tbl_contains(tsc().config.cmd, '/opt/rift/node'), 'tsc went through node')
+    for _, arg in ipairs(tsc().config.cmd) do
+      assert.is_nil(arg:match('^/opt/rift/node'), 'tsc went through node: ' .. arg)
+    end
   end)
 
   it('runs the version the project pins from its own directory, not the shared link', function()

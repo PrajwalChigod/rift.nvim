@@ -22,6 +22,7 @@ local lsp = require('rift.lsp')
 local provision = require('rift.provision')
 local remote = require('rift.remote')
 local run = require('rift.run')
+local worktree = require('rift.worktree')
 
 local M = {}
 
@@ -886,12 +887,15 @@ function M.bind(cfg, app, root)
 
   remote.setup(cfg, app, root, lsp.tooling_mounts)
 
-  -- Which paths rift's servers answer, so `remote` can tell a container's
-  -- file from a host one at the same path. `state.cfg` is read on each
-  -- attach: a reconnect replaces it.
+  -- Which paths rift's servers answer, and from which container, so
+  -- `remote` can tell a container's file from a host one at the same path,
+  -- and find one only the server's container has. `state.cfg` is read on
+  -- each attach: a reconnect replaces it.
   locations.setup(function(client)
     return state ~= nil and lsp.owns_cmd(state.cfg, client.config.cmd)
-  end, remote.expect)
+  end, function(file, client)
+    remote.expect(file, run.name_of(client.config.cmd))
+  end)
 
   -- A server the user's config enables after this connect decided without
   -- it -- a config that enables on the first `FileType`, say.
@@ -1506,8 +1510,11 @@ function M.cleanup(root)
   if config.remove(root) then
     removed[#removed + 1] = '.rift.json'
   end
-  if config.unexclude(root) then
+  local unexcluded, kept_for = config.unexclude(root)
+  if unexcluded then
     removed[#removed + 1] = 'its .git/info/exclude entry'
+  elseif kept_for then
+    log.info('rift: kept .rift.json in .git/info/exclude, which ' .. kept_for .. ' still needs')
   end
   -- Every container's, not just the bound one's: each is a copy of an
   -- environment that may hold secrets.
@@ -1745,7 +1752,18 @@ local function adopt(app, root)
 
   config.ensure_excluded(root)
 
-  if not container.project_mount(app, root) then
+  -- What `connect` will run the servers against.
+  local seen = worktree.rebase(app, root)
+  if seen.other_checkout then
+    log.warn(
+      string.format(
+        'rift: container `%s` runs the code in %s, another checkout of this repository, '
+          .. 'so it cannot see your edits. Language servers read this one.',
+        app.name,
+        seen.other_checkout
+      )
+    )
+  elseif not container.project_mount(app, root) then
     log.warn(
       string.format(
         'rift: container `%s` has no bind mount covering %s, so it cannot see your edits. '

@@ -82,6 +82,18 @@ describe('rift.lsp.locations', function()
       assert.same({ { uri = 'file:///etc/os-release', range = {} } }, got)
     end)
 
+    it('reports the client that named the file', function()
+      local client = fake_client({ { uri = 'file:///etc/os-release', range = {} } })
+      local by
+      locations.watch(client, function(_, c)
+        by = c
+      end)
+
+      client:request(DEF, {}, function() end, 3)
+
+      assert.equals(client, by)
+    end)
+
     it('reports before the handler runs, so the file is expected when it opens', function()
       local client = fake_client({ uri = 'file:///etc/os-release', range = {} })
       locations.watch(client, on_file)

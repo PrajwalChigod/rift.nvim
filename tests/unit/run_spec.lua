@@ -226,6 +226,66 @@ describe('rift.run', function()
       assert.equals(APP.image, argv[#argv])
     end)
 
+    describe('with binds moved from another checkout', function()
+      local wt
+
+      before_each(function()
+        wt = scratch_dir()
+      end)
+
+      after_each(function()
+        vim.fn.delete(wt, 'rf')
+      end)
+
+      local function moved_app(mounts)
+        return vim.tbl_extend('force', APP, { mounts = mounts })
+      end
+
+      it('mounts each moved bind at its destination, read-only where the app has it so', function()
+        local app = moved_app({
+          { type = 'bind', source = wt, destination = '/src', rw = true, moved_from = '/c-main' },
+          {
+            type = 'bind',
+            source = wt .. '/config',
+            destination = '/etc/app',
+            rw = false,
+            moved_from = '/c-main/config',
+          },
+          { type = 'bind', source = '/data', destination = '/data', rw = true },
+        })
+
+        local argv = run.argv(base_cfg(), base_spec({ app = app }))
+
+        assert.is_true(has(argv, wt .. ':/src'))
+        assert.is_true(has(argv, wt .. '/config:/etc/app:ro'))
+        -- Not moved: `--volumes-from` brings it as it is.
+        assert.is_false(has(argv, '/data:/data'))
+      end)
+
+      it("makes the mountpoints of the app's nested volumes in the checkout first", function()
+        local app = moved_app({
+          { type = 'bind', source = wt, destination = '/src', rw = true, moved_from = '/c-main' },
+          { type = 'volume', name = 'build', destination = '/src/build' },
+          { type = 'volume', name = 'other', destination = '/srcx' },
+        })
+
+        run.argv(base_cfg(), base_spec({ app = app }))
+
+        assert.are.equal(1, vim.fn.isdirectory(wt .. '/build'))
+        assert.are.equal(0, vim.fn.isdirectory(wt .. 'x'))
+      end)
+
+      it('leaves a moved bind at the project path to the project mount', function()
+        local app = moved_app({
+          { type = 'bind', source = wt, destination = PROJECT, rw = true, moved_from = '/c-main' },
+        })
+
+        local argv = run.argv(base_cfg(), base_spec({ app = app }))
+
+        assert.is_false(has(argv, wt .. ':' .. PROJECT))
+      end)
+    end)
+
     it('errors on missing required spec fields', function()
       local required = { 'app', 'project', 'entrypoint', 'name', 'bin_mount', 'server', 'kind' }
       for _, key in ipairs(required) do
@@ -496,6 +556,21 @@ describe('rift.run', function()
 
     it('strips a trailing slash from the project path', function()
       assert.is_not_nil(run.name('/Users/me/proj/', 'ty'):match('^rift%-proj%-ty%-%d+%-%x+$'))
+    end)
+  end)
+
+  describe('name_of()', function()
+    it('reads the name back out of an argv', function()
+      assert.equals(
+        'rift-proj-ty-1-ab',
+        run.name_of({ 'docker', 'run', '--name', 'rift-proj-ty-1-ab', 'img' })
+      )
+    end)
+
+    it('is nil for an argv without one, or for no argv', function()
+      assert.is_nil(run.name_of({ 'ty', 'server' }))
+      assert.is_nil(run.name_of({ 'docker', 'run', '--name' }))
+      assert.is_nil(run.name_of(function() end))
     end)
   end)
   describe('saved probe answers', function()

@@ -166,6 +166,8 @@ end
 ---@param lines string[]
 ---@param app table
 local function render(buf, file, lines, app)
+  -- Both, for a buffer read again (`drop_stale`): a `readonly` one warns W10.
+  vim.bo[buf].readonly = false
   vim.bo[buf].modifiable = true
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
 
@@ -297,6 +299,25 @@ local function canonical(file)
   return dir and vim.fs.joinpath(dir, vim.fs.basename(file)) or file
 end
 
+--- Read `file` out of the tooling container of the server that reported it,
+--- when the app container does not have it: a module or crate the manifest
+--- names but the image lacks, which gopls or cargo downloaded into the
+--- server's own container. That container is `--rm`, so the copy is never
+--- cached; it is read while the server that just answered still runs.
+---@param file string
+---@return string[]? lines
+local function from_server(file)
+  local name = state.expected and state.expected[canonical(file)]
+  if type(name) ~= 'string' then
+    return nil
+  end
+  local lines = fetch_uncached(state.cfg, { id = name }, file)
+  if lines then
+    log.debug(string.format('rift: fetched %s from %s', file, name))
+  end
+  return lines
+end
+
 --- Open a path a server reported, when the host has a file of that name.
 --- Neovim reads the host's file itself and `BufNewFile` never fires, so the
 --- read is claimed instead. Per buffer, never `pattern = '*'`: a
@@ -312,7 +333,7 @@ local function on_expected_read(buf, file)
     return
   end
 
-  local lines = M.fetch(state.cfg, state.app, file)
+  local lines = M.fetch(state.cfg, state.app, file) or from_server(file)
   if lines then
     render(buf, file, lines, state.app)
     return
@@ -340,16 +361,18 @@ end
 --- same name. Anything not reported keeps the ordinary rules, so creating a
 --- new file in an existing directory is still just that.
 ---
---- Forgotten at the next `setup`/`teardown`.
+--- `container` is the server's own container, where a file the app container
+--- lacks may still be found. Forgotten at the next `setup`/`teardown`.
 ---@param file string? absolute path; anything else is ignored
-function M.expect(file)
+---@param container string? name of the reporting server's container
+function M.expect(file, container)
   if not state.app or type(file) ~= 'string' or not vim.startswith(file, '/') then
     return
   end
   if path.under(file, state.root) or (state.map and state.map:to_host(file)) then
     return
   end
-  state.expected[canonical(file)] = true
+  state.expected[canonical(file)] = container or true
 
   -- No host file: `BufNewFile` fires and `on_new_file` takes it from here.
   if vim.fn.filereadable(file) == 0 then
@@ -410,16 +433,56 @@ local function on_new_file(args)
     return
   end
 
-  -- 3. A container-only path: fetch it.
-  local lines = M.fetch(state.cfg, state.app, file)
+  -- 3. A container-only path: fetch it, from the app container, else from
+  --    the container of the server that reported it.
+  local lines = M.fetch(state.cfg, state.app, file) or from_server(file)
   if not lines then
-    -- 4. Not in the container either. The user is creating a file under a
+    if state.expected[canonical(file)] then
+      -- 4. A server named it, and neither container has it now: its own
+      --    container is gone with the download in it. Say so, rather than
+      --    leave an empty buffer the developer could write to.
+      vim.bo[buf].buftype = 'nofile'
+      vim.bo[buf].bufhidden = 'wipe'
+      vim.bo[buf].modifiable = false
+      log.warn(
+        string.format(
+          'rift: %s is not in `%s`, and the server that found it no longer runs. '
+            .. 'Install the dependency in the app container and run :RiftSnapshot, '
+            .. 'or rebuild its image.',
+          file,
+          state.app.name
+        )
+      )
+      return
+    end
+    -- 5. Not in the container either. The user is creating a file under a
     --    directory that does not exist yet; leave the empty buffer alone.
     log.debug('rift: no container file at ' .. file)
     return
   end
 
   render(buf, file, lines, state.app)
+end
+
+--- Fetched buffers are named by their container path, which another
+--- container has too: a jump there after a rebind, or after the container
+--- was recreated, would reuse the old buffer and show the old container's
+--- file. One in a window is read again from `app`; the rest go, and the next
+--- jump fetches them afresh. A file `app` does not have goes as well.
+---@param cfg table
+---@param app table
+local function drop_stale(cfg, app)
+  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+    local remote = vim.api.nvim_buf_is_valid(buf) and vim.b[buf].rift_remote
+    if remote and remote.container ~= app.id then
+      local lines = #vim.fn.win_findbuf(buf) > 0 and M.fetch(cfg, app, remote.path)
+      if lines then
+        render(buf, remote.path, lines, app)
+      else
+        vim.api.nvim_buf_delete(buf, { force = true })
+      end
+    end
+  end
 end
 
 --- Install the shim for one bound app container. Idempotent: re-setup
@@ -433,6 +496,10 @@ end
 ---@param root string host project path
 ---@param tooling (fun(): table[])?
 function M.setup(cfg, app, root, tooling)
+  -- Before the augroup is cleared below: `render` guards the buffers it
+  -- reads again, and the loop at the end guards every one exactly once.
+  drop_stale(cfg, app)
+
   state = {
     cfg = cfg,
     app = app,

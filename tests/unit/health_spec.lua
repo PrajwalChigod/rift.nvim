@@ -602,6 +602,30 @@ describe('rift.health', function()
       assert.is_nil(table.concat(said[1].advice, '\n'):find('unaffected', 1, true))
     end)
 
+    it('names the other checkout a worktree is bound to, not a mount of the project', function()
+      assert.is_true(config.save(root, bound_config()))
+      -- As `resolve` hands it back: the bind already moved onto this worktree.
+      resolved_app = app_table({
+        mounts = {
+          {
+            type = 'bind',
+            source = root,
+            destination = '/src',
+            rw = true,
+            moved_from = '/code/c-main',
+          },
+        },
+        other_checkout = '/code/c-main',
+      })
+
+      health.check()
+
+      local said = matching('runs the code in /code/c%-main')
+      assert.equals(1, #said)
+      assert.truthy(table.concat(said[1].advice, '\n'):find('at /src', 1, true))
+      assert.equals(0, #matching('mounts the project'))
+    end)
+
     it('is red when the bound container cannot be resolved', function()
       assert.is_true(config.save(root, bound_config()))
       resolved_app = nil
@@ -879,7 +903,7 @@ describe('rift.lsp.health', function()
       )
       local dir = cache .. '/bin/linux-arm64'
       vim.fn.mkdir(dir, 'p')
-      vim.fn.writefile({ '' }, dir .. '/node')
+      vim.fn.writefile({ '' }, dir .. '/node-gnu')
 
       lsp_health.check()
 
@@ -898,13 +922,13 @@ describe('rift.lsp.health', function()
       )
       local dir = cache .. '/bin/linux-arm64'
       vim.fn.mkdir(dir .. '/lib/js/pyright', 'p')
-      vim.fn.writefile({ '' }, dir .. '/node')
+      vim.fn.writefile({ '' }, dir .. '/node-gnu')
       vim.fn.writefile({ '' }, dir .. '/lib/js/pyright/langserver.index.js')
 
       lsp_health.check()
 
       -- The runtime is the entrypoint; the bundle travels beside it.
-      assert.equals(1, #matching('pyright: /opt/rift/node present for'))
+      assert.equals(1, #matching('pyright: /opt/rift/node%-gnu present for'))
       assert.same({}, lines('error'))
     end)
 
@@ -917,10 +941,10 @@ describe('rift.lsp.health', function()
       )
       local dir = cache .. '/bin/linux-arm64'
       vim.fn.mkdir(dir .. '/lib/js/pyright', 'p')
-      vim.fn.writefile({ '' }, dir .. '/node')
+      vim.fn.writefile({ '' }, dir .. '/node-musl')
       vim.fn.writefile({ '' }, dir .. '/lib/js/pyright/langserver.index.js')
       run.probe = function(_, _, _, entrypoint)
-        if entrypoint == '/opt/rift/node' then
+        if entrypoint == '/opt/rift/node-musl' then
           return nil,
             'missing',
             127,

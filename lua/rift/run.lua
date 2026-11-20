@@ -122,6 +122,22 @@ function M.name(project, server)
   return name
 end
 
+--- The container name an `argv` from `M.argv` runs under, or nil for
+--- anything else.
+---@param argv any
+---@return string?
+function M.name_of(argv)
+  if type(argv) ~= 'table' then
+    return nil
+  end
+  for i = 1, #argv - 1 do
+    if argv[i] == '--name' then
+      return argv[i + 1]
+    end
+  end
+  return nil
+end
+
 --- The labels every container rift starts carries, so it can be found again
 --- without its name: which project, which Neovim on which host, and what it
 --- is for. `rift-containers` in the help is the contract.
@@ -477,6 +493,31 @@ function M.builder_argv(cfg, spec)
   return argv
 end
 
+--- Create, as the developer, the directories the app's volumes and binds
+--- below `moved` mount on in its new source. The daemon creates a missing
+--- mountpoint itself, and a native Linux daemon does it as root, inside the
+--- developer's checkout. The other checkout has them already: the app's own
+--- start made them there.
+---@param app table
+---@param moved table a bind `worktree.rebase` moved
+local function make_mountpoints(app, moved)
+  if vim.fn.isdirectory(moved.source) == 0 then
+    return
+  end
+  for _, m in ipairs(app.mounts or {}) do
+    local nested = type(m.destination) == 'string'
+      and vim.startswith(m.destination, moved.destination .. '/')
+    local dir = m.type == 'volume' or (m.type == 'bind' and vim.fn.isdirectory(m.source) == 1)
+    if nested and dir then
+      local mountpoint = moved.source .. m.destination:sub(#moved.destination + 1)
+      if vim.fn.isdirectory(mountpoint) == 0 then
+        -- Best effort: if it cannot be made, the daemon makes it as before.
+        pcall(M.mkdir, mountpoint)
+      end
+    end
+  end
+end
+
 ---@param spec table
 local function validate(spec)
   for _, key in ipairs({ 'app', 'project', 'entrypoint', 'name', 'bin_mount', 'server' }) do
@@ -563,6 +604,22 @@ function M.argv(cfg, spec)
     '-v',
     spec.bin_mount .. ':' .. RIFT_BIN .. ':ro',
   })
+
+  -- The app's binds that `worktree.rebase` moved from another checkout onto
+  -- this one. An explicit `-v` at a destination replaces the mount
+  -- `--volumes-from` brings there, and the app's volumes below it
+  -- (`/src/build`) still mount on top (both verified 2026-11-19, Docker
+  -- 29.8). The read-only flag is the app's own.
+  for _, m in ipairs(app.mounts or {}) do
+    if m.moved_from and m.destination ~= project then
+      make_mountpoints(app, m)
+      local bind = m.source .. ':' .. m.destination
+      if m.rw == false then
+        bind = bind .. ':ro'
+      end
+      vim.list_extend(argv, { '-v', bind })
+    end
+  end
 
   -- Mounts an adapter needs on top of the clone. Each is
   -- `{ volume | source, dst, readonly? }` -- a named volume, or a host path.

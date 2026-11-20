@@ -508,11 +508,24 @@ describe('rift.session', function()
 
       assert.equals(1, #setups)
       local owns, on_file = setups[1][1], setups[1][2]
-      assert.equals(remote.expect, on_file)
       local mine = { config = { cmd = { 'docker', 'run', '--rm', '-i', 'img', 'ty' } } }
       local theirs = { config = { cmd = { 'ty', 'server' } } }
       assert.is_true(owns(mine))
       assert.is_false(owns(theirs))
+
+      -- With the reporting server's container, where a file the app lacks
+      -- may still be.
+      local expected = {}
+      local original_expect = remote.expect
+      remote.expect = function(...)
+        expected[#expected + 1] = { ... }
+      end
+      on_file(
+        '/go/pkg/mod/x.go',
+        { config = { cmd = { 'docker', 'run', '--name', 'rift-p-gopls-1-ab' } } }
+      )
+      remote.expect = original_expect
+      assert.same({ { '/go/pkg/mod/x.go', 'rift-p-gopls-1-ab' } }, expected)
     end)
 
     it('is a no-op the second time', function()
@@ -2165,6 +2178,10 @@ describe('rift.session', function()
       end
       session.bind(bound_config(), app_table(), root)
 
+      -- libuv starts a timer from the loop's cached clock, which the
+      -- synchronous bind above can leave behind under load; without this the
+      -- debounce can fire inside the "not yet" window below.
+      vim.uv.update_time()
       watchers[1].on_action('die')
       settle(50)
       assert.same({}, connects)
@@ -2664,6 +2681,32 @@ describe('rift.session', function()
 
       session.init()
       assert.same({}, notified('cannot see your edits'))
+    end)
+
+    it('names the other checkout when the container runs one, and nothing else', function()
+      write_config({ version = 1 })
+      local main = '/code/c-main'
+      container.discover = function()
+        return app_table({
+          mounts = { { type = 'bind', source = main, destination = '/src', rw = true } },
+        }),
+          nil
+      end
+      session.connect = function()
+        return true
+      end
+      local worktree = require('rift.worktree')
+      local original = worktree.rebase
+      worktree.rebase = function(app)
+        return vim.tbl_extend('force', app, { other_checkout = main })
+      end
+
+      session.init()
+      worktree.rebase = original
+
+      local said = notified('cannot see your edits')
+      assert.equals(1, #said)
+      assert.truthy(said[1].msg:find(main .. ', another checkout', 1, true))
     end)
 
     it('offers a picker when discovery is ambiguous, and binds the choice', function()
