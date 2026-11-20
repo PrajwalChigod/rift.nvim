@@ -60,6 +60,49 @@ local function owner(list, p)
   return best
 end
 
+--- The checkouts of `root`'s repository and the one `root` is in, when there
+--- is more than one. nil otherwise, and with no git process outside a
+--- repository.
+---@param root string
+---@return string[]? list
+---@return string? own
+---@return string? real_root
+local function layout(root)
+  if not vim.fs.root(root, '.git') then
+    return nil
+  end
+  local real_root = real(root)
+  local list = real_root and checkouts(root) or {}
+  if #list < 2 then
+    return nil
+  end
+  local own = owner(list, real_root)
+  if not own then
+    return nil
+  end
+  return list, own, real_root
+end
+
+--- Which other checkout of `root`'s repository a host path lies in, as a
+--- function of the path. nil when `root`'s repository has no other
+--- checkout, so a caller has nothing to ask.
+---@param root string
+---@return (fun(p: string): string?)?
+function M.other_checkouts(root)
+  local list, own = layout(root)
+  if not list then
+    return nil
+  end
+  return function(p)
+    local source = real(p)
+    local from = source and owner(list, source)
+    if from ~= own then
+      return from
+    end
+    return nil
+  end
+end
+
 --- `app` with every bind from another checkout of `root`'s repository moved
 --- onto `root`'s checkout. Each moved bind keeps its old source as
 --- `moved_from`, and the result names the other checkout as
@@ -77,18 +120,13 @@ function M.rebase(app, root)
   local binds = vim.tbl_filter(function(m)
     return m.type == 'bind' and type(m.source) == 'string'
   end, app.mounts or {})
-  -- Nothing to move, or no repository: no git process on either.
-  if #binds == 0 or not vim.fs.root(root, '.git') then
+  -- Nothing to move: no git process.
+  if #binds == 0 then
     return app
   end
 
-  local real_root = real(root)
-  local list = real_root and checkouts(root) or {}
-  if #list < 2 then
-    return app
-  end
-  local own = owner(list, real_root)
-  if not own then
+  local list, own, real_root = layout(root)
+  if not list then
     return app
   end
   -- This checkout as `root` spells it, which is how every other path rift

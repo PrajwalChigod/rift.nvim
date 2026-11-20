@@ -418,6 +418,50 @@ local function discover_explicit(cfg, root)
   return nil, miss or { kind = 'none', message = 'rift: no container binding in .rift.json' }
 end
 
+--- What to say when compose finds no service for the project, and the ways
+--- on from there.
+---
+--- In a git worktree this is the usual case: the compose file is the other
+--- checkout's too, but compose names the project after the directory, so
+--- the stack started there is not this one's. Its app is still one the
+--- worktree can bind, since `resolve` moves its binds onto this checkout.
+--- So the running containers that mount another checkout of the repository
+--- are named, never bound: choosing one is the developer's call. Asked only
+--- on this miss, never on a connect.
+---@param cfg table
+---@param root string
+---@return string
+local function no_services(cfg, root)
+  local lines = {
+    'rift: no compose services found for this project. Start them (`docker compose up -d`), '
+      .. 'or bind a running container with :RiftInit <container>',
+  }
+
+  local other = worktree.other_checkouts(root)
+  if not other then
+    return lines[1]
+  end
+
+  local stdout, code = docker.run(cfg, { 'ps', '--format', '{{.ID}}' })
+  local ids = code == 0 and vim.split(vim.trim(stdout), '\n', { trimempty = true }) or {}
+  for _, app in ipairs(M.inspect_many(cfg, ids)) do
+    for _, m in ipairs(app.mounts) do
+      local checkout = m.type == 'bind' and m.source and other(m.source)
+      if checkout then
+        lines[#lines + 1] = string.format(
+          "`%s` runs another checkout of this repository (%s): `:RiftInit %s` binds it, and rift's "
+            .. 'servers read this worktree',
+          app.name,
+          checkout,
+          app.name
+        )
+        break
+      end
+    end
+  end
+  return table.concat(lines, '\n')
+end
+
 --- Priority 2: a compose file is present; bind the one running service.
 ---@param cfg table
 ---@param root string
@@ -430,7 +474,7 @@ local function discover_compose(cfg, root)
   end
 
   if #services == 0 then
-    return nil, { kind = 'none', message = 'rift: no compose services found for this project' }
+    return nil, { kind = 'none', message = no_services(cfg, root) }
   end
 
   local running = {}
