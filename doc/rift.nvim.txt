@@ -594,6 +594,16 @@ Go~
         A `GOCACHE` or `GOPLSCACHE` your app container's environment
         already sets is left alone: you have already said where it goes.
 
+        When `go.mod` names modules that are neither in the image's module
+        cache nor in one on a volume of the app (a branch added a
+        dependency, or `go mod download` ran in the container after it
+        started), every tooling container downloads them again, and the
+        workspace does not load offline. rift says so when it connects and
+        in `:checkhealth rift.lsp`. Put `$GOMODCACHE` (`/go/pkg/mod` in the
+        official images) on a named volume in the app, or run `go mod
+        download` in the app and then |:RiftSnapshot|. A project with a
+        `vendor/` directory is not asked about.
+
                                                                  *rift-c*
 C and C++~
         One `clangd` serves both, taking its flags from
