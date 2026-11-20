@@ -1004,6 +1004,18 @@ leave the container running. Run |:RiftConnect|: it finds them by label,
 confirms the Neovim that owned them is gone, and removes them. Containers
 belonging to another Neovim that is still running are never touched.
 
+A server quit with exit code 125 just after it stopped.~
+
+A known issue, and harmless. A tooling container takes a moment to exit
+after its server stops. If a file of the same type is opened in that
+moment, Neovim starts the server again, and docker refuses the new
+container because the old one still holds its name. rift reconnects the
+server by itself, so the message is all you see, once.
+
+It takes a server that stopped outside rift -- `:lsp stop`, or a crash --
+and a file opened within that moment. `:lsp restart` and rift's own
+commands wait for the old container to go, so they never hit it.
+
 My image is distroless / has no shell.~
 
 That works for the server itself. rift runs it with `--entrypoint`,
