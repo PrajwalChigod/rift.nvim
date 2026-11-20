@@ -886,12 +886,15 @@ function M.bind(cfg, app, root)
 
   remote.setup(cfg, app, root, lsp.tooling_mounts)
 
-  -- Which paths rift's servers answer, so `remote` can tell a container's
-  -- file from a host one at the same path. `state.cfg` is read on each
-  -- attach: a reconnect replaces it.
+  -- Which paths rift's servers answer, and from which container, so
+  -- `remote` can tell a container's file from a host one at the same path,
+  -- and find one only the server's container has. `state.cfg` is read on
+  -- each attach: a reconnect replaces it.
   locations.setup(function(client)
     return state ~= nil and lsp.owns_cmd(state.cfg, client.config.cmd)
-  end, remote.expect)
+  end, function(file, client)
+    remote.expect(file, run.name_of(client.config.cmd))
+  end)
 
   -- A server the user's config enables after this connect decided without
   -- it -- a config that enables on the first `FileType`, say.

@@ -122,6 +122,22 @@ function M.name(project, server)
   return name
 end
 
+--- The container name an `argv` from `M.argv` runs under, or nil for
+--- anything else.
+---@param argv any
+---@return string?
+function M.name_of(argv)
+  if type(argv) ~= 'table' then
+    return nil
+  end
+  for i = 1, #argv - 1 do
+    if argv[i] == '--name' then
+      return argv[i + 1]
+    end
+  end
+  return nil
+end
+
 --- The labels every container rift starts carries, so it can be found again
 --- without its name: which project, which Neovim on which host, and what it
 --- is for. `rift-containers` in the help is the contract.

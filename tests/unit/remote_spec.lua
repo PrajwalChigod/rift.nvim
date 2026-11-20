@@ -282,6 +282,71 @@ describe('rift.remote', function()
       assert.same({ container = app.id, path = file }, vim.b[buf].rift_remote)
     end)
 
+    -- gopls or cargo downloaded a module the image lacks into the server's
+    -- own container: the app container has no such path.
+    describe("only in the server's own container", function()
+      local MOD = '/go/pkg/mod/github.com/pkg/errors@v0.9.1/errors.go'
+      local SERVER = 'rift-proj-gopls-1-ab'
+
+      --- `docker cp` succeeds from `SERVER` only, or from nowhere.
+      local function stub_server_only(content)
+        vim.system = function(argv, ...)
+          if argv[1] ~= 'docker' then
+            return original_system(argv, ...)
+          end
+          calls[#calls + 1] = argv
+          local code = 1
+          if content and argv[2] == 'cp' and vim.startswith(argv[4], SERVER .. ':') then
+            vim.fn.writefile(content, argv[#argv])
+            code = 0
+          end
+          return {
+            wait = function()
+              return { code = code, stdout = '', stderr = '' }
+            end,
+          }
+        end
+      end
+
+      it('is fetched from that container, read-only and uncached', function()
+        stub_server_only({ 'package errors' })
+
+        remote.expect(MOD, SERVER)
+        local buf = open(MOD)
+
+        assert.equals(app.id .. ':' .. MOD, calls[1][4])
+        assert.equals(SERVER .. ':' .. MOD, calls[2][4])
+        assert.same({ 'package errors' }, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+        assert.is_false(vim.bo[buf].modifiable)
+        assert.equals(0, vim.fn.filereadable(remote.cache_path(app, MOD)))
+      end)
+
+      it('opens where `show_document` puts the cursor', function()
+        stub_server_only({ 'package errors', '', 'func Wrap() {}' })
+        remote.expect(MOD, SERVER)
+        local location = {
+          uri = vim.uri_from_fname(MOD),
+          range = { start = { line = 2, character = 5 }, ['end'] = { line = 2, character = 5 } },
+        }
+
+        assert.is_true(pcall(vim.lsp.util.show_document, location, 'utf-8', { focus = true }))
+        assert.same({ 3, 5 }, vim.api.nvim_win_get_cursor(0))
+      end)
+
+      it('says why, and leaves nothing to write, once that container is gone', function()
+        stub_server_only()
+
+        remote.expect(MOD, SERVER)
+        local buf = open(MOD)
+
+        assert.equals('nofile', vim.bo[buf].buftype)
+        assert.is_false(vim.bo[buf].modifiable)
+        assert.equals(1, #notifications)
+        assert.equals(vim.log.levels.WARN, notifications[1].level)
+        assert.is_truthy(notifications[1].msg:find(':RiftSnapshot', 1, true))
+      end)
+    end)
+
     it('is the container copy when `show_document` opens it', function()
       stub_docker({ 'from the container', 'second' })
       local file = elsewhere .. '/stdio.h'
