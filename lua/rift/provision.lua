@@ -1069,14 +1069,9 @@ end
 --- left alone: they know what they installed.
 ---@param ctx rift.provision.Ctx
 ---@param link string
----@param opts { libc_sensitive: boolean? }? overrides the descriptor's flag,
----  for an artifact that has no descriptor of its own (`node`)
 ---@return boolean
-function M.wrong_libc(ctx, link, opts)
+function M.wrong_libc(ctx, link)
   local sensitive = ctx.descriptor and ctx.descriptor.libc_sensitive
-  if opts and opts.libc_sensitive ~= nil then
-    sensitive = opts.libc_sensitive
-  end
   if not sensitive then
     return false
   end
@@ -1219,7 +1214,8 @@ function M.ensure(cfg, app, adapter, opts)
     return nil, err
   end
 
-  -- Not the shared link: a pin, running from its own versioned directory.
+  -- Not the shared link: a pin, running from its own versioned directory,
+  -- or a runtime with a link per C library (`js_bundle`'s Node).
   if vim.fs.normalize(host_bin) ~= vim.fs.normalize(link_for(ctx, kind)) then
     return M.container_path(ctx, host_bin), nil, extra
   end
@@ -1245,7 +1241,7 @@ end
 ---@param cfg table
 ---@param app table
 ---@param root string host project path, for the libc probe's name
----@return string? bin `/opt/rift/node`
+---@return string? bin `/opt/rift/node-<libc>`
 ---@return string? err
 function M.node(cfg, app, root)
   local platform, perr = M.platform(app)

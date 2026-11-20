@@ -156,7 +156,8 @@ describe('rift integration (ts_ls)', function()
 
     local cmd = ts_ls().config.cmd
     local pin = require('rift.adapters.lsp.ts_ls').provision.pin
-    assert.equals('/opt/rift/node', cmd[vim.fn.index(cmd, '--entrypoint') + 2])
+    -- The fixture is `node:22`, Debian: the glibc Node, never the musl one.
+    assert.equals('/opt/rift/node-gnu', cmd[vim.fn.index(cmd, '--entrypoint') + 2])
     assert.equals(
       '/opt/rift/versions/typescript-language-server/' .. pin.version .. '/lib/cli.mjs',
       cmd[#cmd - 1]

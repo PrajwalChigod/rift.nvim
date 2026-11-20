@@ -110,7 +110,8 @@ local function check_runtime(cfg, app, root, adapter)
     return
   end
   local bin_dir = provision.bin_mount(app)
-  if not bin_dir or vim.fn.filereadable(bin_dir .. '/node') == 0 then
+  local link = bin_dir and bin_dir .. '/' .. node.link_name(provision.libc(cfg, app, root))
+  if not link or vim.fn.filereadable(link) == 0 then
     return
   end
 
