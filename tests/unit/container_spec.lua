@@ -955,20 +955,52 @@ describe('rift.container', function()
   end)
 
   describe('shareable()', function()
-    it('returns nil for a path under a default Docker Desktop shared prefix', function()
-      if vim.fn.has('linux') == 1 then
-        return -- Linux always ok; the shared-prefix check doesn't apply
+    local original_has
+
+    before_each(function()
+      -- The check is macOS's: Linux has no VM in the way.
+      original_has = vim.fn.has
+      vim.fn.has = function(feature)
+        if feature == 'linux' then
+          return 0
+        end
+        return original_has(feature)
       end
-      assert.is_nil(container.shareable('/Users/me/proj'))
     end)
 
-    it('returns a warning for a path outside the shared prefixes', function()
-      if vim.fn.has('linux') == 1 then
-        return
+    after_each(function()
+      vim.fn.has = original_has
+    end)
+
+    it('returns nil for a path under a default Docker Desktop shared prefix', function()
+      assert.is_nil(container.shareable('/Users/me/proj', 'docker-desktop'))
+    end)
+
+    it("warns about a path outside Docker Desktop's shared prefixes", function()
+      local warning = container.shareable('/opt/proj', 'docker-desktop')
+      assert.is_truthy(warning:find('/opt/proj', 1, true))
+      assert.is_truthy(warning:find('Docker Desktop', 1, true))
+    end)
+
+    it("warns about a path outside colima's home directory mount", function()
+      local home = vim.uv.os_homedir()
+      assert.is_nil(container.shareable(home .. '/proj', 'colima'))
+      assert.is_truthy(container.shareable('/opt/proj', 'colima'):find('--mount', 1, true))
+    end)
+
+    it(
+      'guesses nothing for OrbStack, which shares the whole Mac, or an engine it cannot name',
+      function()
+        assert.is_nil(container.shareable('/opt/proj', 'orbstack'))
+        assert.is_nil(container.shareable('/opt/proj', nil))
       end
-      local warning = container.shareable('/opt/proj')
-      assert.is_not_nil(warning)
-      assert.is_true(warning:find('/opt/proj', 1, true) ~= nil)
+    )
+
+    it('is nil on Linux whatever the engine', function()
+      vim.fn.has = original_has
+      if vim.fn.has('linux') == 1 then
+        assert.is_nil(container.shareable('/opt/proj', 'docker-desktop'))
+      end
     end)
   end)
 end)

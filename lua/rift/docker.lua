@@ -356,4 +356,49 @@ function M.remote(cfg)
   )
 end
 
+--- Which desktop engine a daemon is, from what `docker info` says about
+--- itself: its `OperatingSystem` and `Name`. `docker-desktop`, `orbstack`,
+--- `colima`, or nil for anything else -- a native engine, rootless docker,
+--- podman -- which has no VM of its own to give advice about.
+---@param os_name string? `{{.OperatingSystem}}`
+---@param name string? `{{.Name}}`
+---@return string?
+function M.engine_of(os_name, name)
+  os_name, name = os_name or '', name or ''
+  if os_name == 'Docker Desktop' or name == 'docker-desktop' then
+    return 'docker-desktop'
+  end
+  if os_name == 'OrbStack' or name == 'orbstack' then
+    return 'orbstack'
+  end
+  -- A colima profile other than the default is `colima-<profile>`.
+  if name == 'colima' or name:match('^colima%-') then
+    return 'colima'
+  end
+  return nil
+end
+
+local engines = {}
+
+--- `engine_of` for the daemon `cfg` reaches. Asked once per binary, args
+--- and `DOCKER_HOST`, like `endpoint`; nil when the daemon does not answer.
+---@param cfg table
+---@return string?
+function M.engine(cfg)
+  local key = table.concat(
+    { cfg.docker.bin, table.concat(cfg.docker.args, ' '), vim.env.DOCKER_HOST or '' },
+    '\0'
+  )
+  if engines[key] == nil then
+    local out, code = M.run(
+      cfg,
+      { 'info', '--format', '{{.OperatingSystem}}\t{{.Name}}' },
+      { timeout = 5000 }
+    )
+    local fields = vim.split(vim.trim(out), '\t', { plain = true })
+    engines[key] = code == 0 and (M.engine_of(fields[1], fields[2]) or false) or false
+  end
+  return engines[key] or nil
+end
+
 return M
