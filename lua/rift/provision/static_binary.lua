@@ -66,11 +66,12 @@ function M.host_tools(desc)
   return tools
 end
 
---- The shared link `latest` runs from.
+--- The shared link `latest` runs from: one per C library for a
+--- libc-sensitive build (`provision.link_name`).
 ---@param ctx rift.provision.Ctx
 ---@return string
 local function link_of(ctx)
-  return ctx.bin_dir .. '/' .. ctx.descriptor.bin
+  return ctx.bin_dir .. '/' .. provision.link_name(ctx)
 end
 
 --- Download `tag`, unpack it into its own version directory and return the
@@ -83,9 +84,9 @@ end
 local function install(ctx, tag)
   local desc, name = ctx.descriptor, ctx.adapter.name
 
-  -- Unpacked already. For a libc-sensitive server that is a project on the
-  -- other C library having moved the link since: the release is on disk,
-  -- and only the link needs to move back. Not for a pin, which must not
+  -- Unpacked already: the release is on disk and only the link is missing.
+  -- For a libc-sensitive server that is a link per C library an older rift
+  -- never made, over a release it unpacked. Not for a pin, which must not
   -- move that link (and finds its own version before it gets here).
   local unpacked = provision.find_file(provision.version_dir(ctx, tag), desc.bin, 2)
   if unpacked and ctx.version == 'latest' then
@@ -175,6 +176,36 @@ local function install(ctx, tag)
   return linked, nil
 end
 
+--- The release the one link an older rift kept for both C libraries points
+--- at, linked under this C library's own name, when it is this image's
+--- build. Without it the first connect after an upgrade would resolve
+--- `latest` again and move the server to a newer release, which only
+--- `:RiftUpdate` may do. A dry run says what would run and links nothing.
+---@param ctx rift.provision.Ctx
+---@param link string this C library's link
+---@return string? host_bin
+local function adopt_shared(ctx, link)
+  local old = ctx.bin_dir .. '/' .. ctx.descriptor.bin
+  if old == link or vim.fn.filereadable(old) == 0 then
+    return nil
+  end
+  -- Only rift's own symlink: a binary placed by hand names no C library.
+  local target = vim.uv.fs_readlink(old)
+  if not target or provision.wrong_libc(ctx, old) then
+    return nil
+  end
+  if ctx.dry_run then
+    return old
+  end
+  local ok, err = provision.link(link, target)
+  if not ok then
+    log.debug('rift: could not link ' .. link .. ': ' .. tostring(err))
+    return nil
+  end
+  log.debug(string.format('rift: linked %s at %s, as the shared link had it', target, link))
+  return link
+end
+
 ---@param ctx rift.provision.Ctx
 ---@return string? host_bin
 ---@return string? err
@@ -182,13 +213,17 @@ function M.ensure(ctx)
   local desc, name = ctx.descriptor, ctx.adapter.name
 
   -- Hot path. Whatever is at the link -- our symlink or a binary the
-  -- developer placed by hand -- is what the container will run, unless it
-  -- was installed for a C library this image does not have. A pin runs the
+  -- developer placed by hand -- is what the container will run; a
+  -- libc-sensitive one's link names this image's C library. A pin runs the
   -- version it names, wherever that version already is.
   if ctx.version == 'latest' then
     local link = link_of(ctx)
-    if vim.fn.filereadable(link) == 1 and not provision.wrong_libc(ctx, link) then
+    if vim.fn.filereadable(link) == 1 then
       return link, nil
+    end
+    local adopted = adopt_shared(ctx, link)
+    if adopted then
+      return adopted, nil
     end
   else
     local pinned = provision.find_file(provision.version_dir(ctx, ctx.version), desc.bin, 2)
