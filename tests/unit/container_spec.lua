@@ -957,6 +957,54 @@ describe('rift.container', function()
       assert.truthy(err.message:find('`:RiftInit c-main-app-1` binds it', 1, true))
     end)
 
+    it("never names rift's own containers as another checkout's app", function()
+      local scratch = scratch_dir()
+      local main, wt = scratch .. '/c-main', scratch .. '/c-feat'
+      local function git(dir, ...)
+        local result = vim.system({ 'git', '-C', dir, ... }):wait()
+        assert(result.code == 0, result.stderr)
+      end
+      vim.fn.mkdir(main, 'p')
+      git(main, 'init', '-q', '-b', 'main')
+      vim.fn.writefile({ 'services: {}' }, main .. '/compose.yml')
+      git(main, 'add', '.')
+      git(main, '-c', 'user.email=r@x.invalid', '-c', 'user.name=r', 'commit', '-q', '-m', 'i')
+      git(main, 'worktree', 'add', '-q', wt, '-b', 'feat')
+
+      -- A Neovim open in the main checkout: its gopls mounts that checkout
+      -- at its host path, as every tooling container does.
+      local app = vim.json.decode(read_fixture('inspect_no_compose.json'))[1]
+      app.Name = '/c-main-app-1'
+      app.Mounts[1].Source = main
+      local tooling = vim.deepcopy(app)
+      tooling.Id = 'bbb'
+      tooling.Name = '/rift-c-main-gopls-4242-ab12'
+      tooling.Config.Labels = { ['rift.kind'] = 'lsp', ['rift.project'] = main }
+      tooling.Mounts = { { Type = 'bind', Source = main, Destination = main, RW = true } }
+
+      local real_system = vim.system
+      local restore = stub_docker({
+        { match = is_compose_ps, stdout = '' },
+        { match = is_ps, stdout = 'bbb\n6c7d8e9f0a1b\n' },
+        { match = is_inspect, stdout = vim.json.encode({ tooling, app }) },
+      })
+      local stubbed = vim.system
+      vim.system = function(argv, ...)
+        if argv[1] == 'git' then
+          return real_system(argv, ...)
+        end
+        return stubbed(argv, ...)
+      end
+
+      local found, err = container.discover(cfg, wt)
+      restore()
+      vim.fn.delete(scratch, 'rf')
+
+      assert.is_nil(found)
+      assert.truthy(err.message:find('`c-main-app-1` runs another checkout', 1, true))
+      assert.is_nil(err.message:find('rift-c-main-gopls', 1, true), err.message)
+    end)
+
     it('returns kind = "stopped" when no service is running', function()
       with_compose_file(function(root)
         local none_running = read_fixture('compose_ps_array.json'):gsub('"running"', '"exited"')
@@ -1038,6 +1086,29 @@ describe('rift.container', function()
         assert.equals('image', calls[2][2])
       end
     )
+
+    it("binds the app, not rift's own containers that mount the project too", function()
+      local root = '/Users/me/proj'
+      -- Another Neovim already serves this project: its tooling container
+      -- mounts the project at its host path.
+      local app = vim.json.decode(read_fixture('inspect_no_compose.json'))[1]
+      local tooling = vim.deepcopy(app)
+      tooling.Id = 'bbb'
+      tooling.Name = '/rift-proj-pyright-4242-ab12'
+      tooling.Config.Labels = { ['rift.kind'] = 'lsp', ['rift.project'] = root }
+      tooling.Mounts = { { Type = 'bind', Source = root, Destination = root, RW = true } }
+      local restore = stub_docker({
+        { match = is_ps, stdout = 'bbb\n6c7d8e9f0a1b\n' },
+        { match = is_inspect, stdout = vim.json.encode({ tooling, app }) },
+        PLATFORM_HANDLER,
+      })
+
+      local found, err = container.discover(cfg, root)
+      restore()
+
+      assert.is_nil(err)
+      assert.equals('plain-run', found.name)
+    end)
 
     it('returns kind = "none" when no running container mounts root', function()
       local root = '/Users/me/somewhere-else'
