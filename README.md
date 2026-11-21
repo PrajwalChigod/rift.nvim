@@ -20,9 +20,10 @@ Then open a file. The server attaches, resolving imports from the image, and
 <h2 align="center" id="requirements">Requirements</h2>
 
 - Neovim 0.12+ (rift uses `vim.lsp.config`/`vim.lsp.enable`)
-- A `docker` CLI that can reach a daemon on this machine — Docker Desktop
-  or colima. A remote engine (`ssh://`, a non-local `tcp://`) cannot see
-  the files rift mounts, and is refused
+- A `docker` CLI that can reach a daemon on this machine — Docker Desktop,
+  OrbStack or colima. A remote engine (`ssh://`, a non-local `tcp://`)
+  cannot see the files rift mounts, and is refused. On macOS the engine
+  sets how fast a large project loads: see `:h rift-macos-performance`
 - A container for the project. It need not bind-mount the project, and need
   not be running.
 

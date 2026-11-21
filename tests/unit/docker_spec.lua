@@ -338,6 +338,50 @@ describe('rift.docker', function()
     end)
   end)
 
+  describe('engine_of()', function()
+    it('names the desktop engines by what docker info says about itself', function()
+      assert.equals('docker-desktop', docker.engine_of('Docker Desktop', 'docker-desktop'))
+      assert.equals('orbstack', docker.engine_of('OrbStack', 'orbstack'))
+      assert.equals('colima', docker.engine_of('Ubuntu 24.04.1 LTS', 'colima'))
+      assert.equals('colima', docker.engine_of('Ubuntu 24.04.1 LTS', 'colima-work'))
+    end)
+
+    it('names nothing else: a native engine has no VM to advise about', function()
+      assert.is_nil(docker.engine_of('Debian GNU/Linux 13 (trixie)', 'buildbox'))
+      assert.is_nil(docker.engine_of('Ubuntu 24.04.1 LTS', 'colimabox'))
+      assert.is_nil(docker.engine_of(nil, nil))
+    end)
+  end)
+
+  describe('engine()', function()
+    it('asks docker info once per binary and answers from that', function()
+      local calls = 0
+      local restore = stub_system(function()
+        calls = calls + 1
+        return system_result({ code = 0, stdout = 'OrbStack\torbstack\n' })
+      end)
+      local cfg = { docker = { bin = 'docker-engine-spec', args = {} } }
+
+      local first, second = docker.engine(cfg), docker.engine(cfg)
+      restore()
+
+      assert.equals('orbstack', first)
+      assert.equals('orbstack', second)
+      assert.equals(1, calls)
+    end)
+
+    it('is nil when the daemon does not answer', function()
+      local restore = stub_system(function()
+        return system_result({ code = 1, stderr = 'Cannot connect to the Docker daemon\n' })
+      end)
+
+      local engine = docker.engine({ docker = { bin = 'docker-engine-down', args = {} } })
+      restore()
+
+      assert.is_nil(engine)
+    end)
+  end)
+
   describe('remote()', function()
     local original_run, original_host, calls, endpoint
     local bins = 0

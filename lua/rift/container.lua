@@ -617,13 +617,34 @@ function M.project_mount(app, root)
   return nil
 end
 
---- Whether `root` is under a path Docker Desktop shares into its VM by
---- default. Returns `nil` when it is fine (including always on Linux, where
---- the daemon has no VM in the way), else a message pointing at the fix.
+--- Whether `root` is under a path `engine` shares into its VM by default.
+--- Returns `nil` when it is fine, else a message pointing at the fix.
+---
+--- Only the engines whose defaults are known are judged: Docker Desktop
+--- shares a few top-level directories, colima only the home directory.
+--- OrbStack shares the whole Mac, Linux has no VM in the way, and an engine
+--- rift cannot name gets no guess.
 ---@param root string
+---@param engine string? `docker.engine`
 ---@return string? warning
-function M.shareable(root)
+function M.shareable(root, engine)
   if vim.fn.has('linux') == 1 then
+    return nil
+  end
+
+  if engine == 'colima' then
+    local home = vim.uv.os_homedir()
+    if not home or path.under(root, home) then
+      return nil
+    end
+    return string.format(
+      "rift: `%s` is outside colima's default mount, your home directory; unless colima was "
+        .. 'started with a `--mount` for it, restart it with one, or move the project',
+      root
+    )
+  end
+
+  if engine ~= 'docker-desktop' then
     return nil
   end
 

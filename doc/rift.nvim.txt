@@ -43,10 +43,11 @@ come later.
 
 - Neovim 0.12 or newer. rift uses |vim.lsp.config()|, |vim.lsp.enable()|,
   |vim.system()| and |vim.uv|, and calls nothing from nvim-lspconfig.
-- A `docker` CLI that can reach a daemon. Docker Desktop and colima work;
-  point rift at a different binary with `docker.bin` (see
-  |rift-config|). The daemon must run on the machine Neovim runs on, or in a
-  VM that shares its filesystem, as Docker Desktop and colima do: rift
+- A `docker` CLI that can reach a daemon. Docker Desktop, OrbStack and
+  colima work (on macOS, see |rift-macos-performance|); point rift at a
+  different binary with `docker.bin` (see |rift-config|). The daemon must
+  run on the machine Neovim runs on, or in a VM that shares its
+  filesystem, as Docker Desktop, OrbStack and colima do: rift
   bind-mounts this machine's paths into every tooling container, which a
   daemon behind `ssh://` or a non-local `tcp://` (`docker context`,
   `$DOCKER_HOST`) cannot see. |:RiftConnect| refuses such an engine and says
@@ -887,9 +888,9 @@ run". Later phases add `rift.dap` and `rift.neotest` beside them.
             missing one is named with the servers that need it.
 
     docker daemon reachable
-            `docker version` succeeded. If it failed, start Docker
-            Desktop, or set `docker.bin` if the docker binary is not on
-            your `$PATH`.
+            `docker version` succeeded. If it failed, start your engine
+            (Docker Desktop, OrbStack, colima), or set `docker.bin` if the
+            docker binary is not on your `$PATH`.
 
     docker engine is local
             The daemon's endpoint (`$DOCKER_HOST`, else the current
@@ -901,14 +902,16 @@ run". Later phases add `rift.dap` and `rift.neotest` beside them.
             run but nothing reaps zombie processes inside the tooling
             container.
 
-    memory and CPUs
-            What the daemon has for all of its containers: Docker
-            Desktop's VM, or the host on Linux. In a Rust project on
-            Docker Desktop it also says what that means for
-            rust-analyzer's `cargo check`, which runs out of memory on a
-            large crate first: in an 8 GiB VM a 6,000-file crate did, and
-            a 3,000-file one did not. Raise it under Docker Desktop →
-            Settings → Resources → Memory.
+    memory and CPUs, engine
+            What the daemon has for all of its containers: its VM's, or
+            the host's on Linux. The engine is named when it is Docker
+            Desktop, OrbStack or colima. In a Rust project on macOS it
+            also says what that means for rust-analyzer's `cargo check`,
+            which runs out of memory on a large crate first: in an 8 GiB
+            VM a 6,000-file crate did, and a 3,000-file one did not. Raise
+            it under Docker Desktop → Settings → Resources → Memory,
+            OrbStack → Settings → System → Memory limit, or with `colima
+            start --memory <GiB>`.
 
     .rift.json is valid
             It parses. If it does not, fix it by hand or delete it and
@@ -928,10 +931,14 @@ run". Later phases add `rift.dap` and `rift.neotest` beside them.
             worktree bound to the container of another checkout, this
             names that checkout instead: see |rift-worktrees|.
 
-    shared paths / synchronized file shares (macOS)
-            The project is somewhere Docker Desktop can mount from, and
-            whether it is on a synchronized file share. See |rift-faq| on
-            indexing speed.
+    the engine's VM (macOS)
+            The project is somewhere the engine shares into its VM by
+            default: Docker Desktop's shared paths, or colima's home
+            directory (OrbStack shares the whole Mac). On Docker Desktop,
+            whether it is on a synchronized file share. Then, from a probe
+            in your image, how the project reaches the VM: gRPC FUSE is a
+            warning, and Docker VMM is named with what it trades. See
+            |rift-macos-performance|.
 
     stray tooling containers
             Containers left by a Neovim that is gone. |:RiftConnect|
@@ -1003,6 +1010,47 @@ run". Later phases add `rift.dap` and `rift.neotest` beside them.
             `adapters.lsp.servers` to run it in the container. A linter,
             or a server rift has no adapter for, is only listed.
 
+                                                      *rift-macos-performance*
+Speed on macOS~
+
+On macOS the engine runs Linux in a VM, and a server reads your project
+through the VM's file share. On a large project that share, not rift, is
+most of the time to the first answer. Linux has no VM, and its container
+costs 0.2-0.35 s, whatever the size.
+
+Measured on one Apple Silicon Mac in October 2026, first go-to-definition
+into the project, with the project bind-mounted as rift mounts it:
+
+    gopls, 9,000 files
+        Docker Desktop, VirtioFS (the default)          6.9-7.2 s
+        Docker Desktop, Docker VMM                      5.8-6.2 s
+        Docker Desktop, gRPC FUSE                      23.5-25.2 s
+        OrbStack                                        2.2-2.5 s
+        gopls on the Mac itself                         1.7-2.2 s
+
+    tsc, 9,000 files
+        Docker Desktop, VirtioFS                        1.5-1.7 s
+        Docker Desktop, Docker VMM                      1.2-1.3 s
+        Docker Desktop, gRPC FUSE                       5.7-5.8 s
+
+    rust-analyzer, 1,000 files: Docker Desktop 6.8 s, OrbStack 5.6 s.
+    clangd: the same on both; an amd64 image is emulated on either.
+
+What that means, cheapest first:
+
+- On gRPC FUSE, the default of older Docker Desktop installs, switch to
+  VirtioFS: Settings → General, file sharing implementation. That is
+  3.5-4x on every server. `:checkhealth rift` warns when it sees it.
+- Docker VMM (Settings → General, virtual machine) is a trade-off, not a
+  fix: 15-20% faster over the share at 9,000 files, 10-30% slower for
+  work inside the VM, and it has no Rosetta, so amd64 images run under
+  slow emulation.
+- OrbStack's share was 2-3x faster than Docker Desktop's on the same Mac,
+  with no change to rift or to your project. rift works the same on it.
+- Docker Desktop's synchronized file shares (a paid plan) keep a copy of
+  the project inside the VM; rift's mount uses one with no change. See
+  |rift-faq|.
+
 ==============================================================================
 8. FAQ                                                              *rift-faq*
 
@@ -1015,7 +1063,8 @@ shares (Settings -> Resources -> File sharing) replace virtiofs with a
 Mutagen-backed cache in the VM, matched by host path prefix, so rift's
 project mount benefits exactly as your app's does. It needs a paid
 subscription, and note that a `:consistent` mount option silently bypasses
-it. `:checkhealth rift` reports whether your project is on one.
+it. `:checkhealth rift` reports whether your project is on one. How the
+engines and their settings compared is in |rift-macos-performance|.
 
 The server exits immediately.~
 
