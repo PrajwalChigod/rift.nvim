@@ -410,10 +410,30 @@ describe('rift.docker', function()
 
       assert.equals('colima', engine)
     end)
+
+    it('asks again when DOCKER_CONTEXT names another engine', function()
+      local original_context = vim.env.DOCKER_CONTEXT
+      local stdout = 'Docker Desktop\tdocker-desktop\n'
+      local restore = stub_system(function()
+        return system_result({ code = 0, stdout = stdout })
+      end)
+      local cfg = { docker = { bin = 'docker-engine-context', args = {} } }
+
+      vim.env.DOCKER_CONTEXT = nil
+      local before = docker.engine(cfg)
+      vim.env.DOCKER_CONTEXT = 'orbstack'
+      stdout = 'OrbStack\torbstack\n'
+      local after = docker.engine(cfg)
+      restore()
+      vim.env.DOCKER_CONTEXT = original_context
+
+      assert.equals('docker-desktop', before)
+      assert.equals('orbstack', after)
+    end)
   end)
 
   describe('remote()', function()
-    local original_run, original_host, calls, endpoint
+    local original_run, original_host, original_context, calls, endpoint
     local bins = 0
 
     --- A config nobody has asked about yet: the answer is memoised per binary.
@@ -424,8 +444,9 @@ describe('rift.docker', function()
 
     before_each(function()
       original_run, original_host = docker.run, vim.env.DOCKER_HOST
+      original_context = vim.env.DOCKER_CONTEXT
       calls, endpoint = {}, ''
-      vim.env.DOCKER_HOST = nil
+      vim.env.DOCKER_HOST, vim.env.DOCKER_CONTEXT = nil, nil
       docker.run = function(_, args)
         calls[#calls + 1] = args
         return endpoint .. '\n', 0, ''
@@ -434,7 +455,7 @@ describe('rift.docker', function()
 
     after_each(function()
       docker.run = original_run
-      vim.env.DOCKER_HOST = original_host
+      vim.env.DOCKER_HOST, vim.env.DOCKER_CONTEXT = original_host, original_context
     end)
 
     it('is nil for an endpoint on this machine', function()
@@ -496,6 +517,17 @@ describe('rift.docker', function()
 
       local other = { docker = { bin = cfg.docker.bin, args = { '--context', 'local' } } }
       assert.is_nil(docker.remote(other))
+      assert.equals(2, #calls)
+    end)
+
+    it('asks again when DOCKER_CONTEXT changes', function()
+      local cfg = fresh_cfg()
+      endpoint = 'ssh://box'
+      assert.is_string(docker.remote(cfg))
+
+      vim.env.DOCKER_CONTEXT = 'orbstack'
+      endpoint = 'unix:///Users/me/.orbstack/run/docker.sock'
+      assert.is_nil(docker.remote(cfg))
       assert.equals(2, #calls)
     end)
 
