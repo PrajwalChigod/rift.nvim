@@ -380,6 +380,36 @@ describe('rift.docker', function()
 
       assert.is_nil(engine)
     end)
+
+    it('asks again after a failure: an engine still starting answers later', function()
+      local up = false
+      local restore = stub_system(function()
+        if up then
+          return system_result({ code = 0, stdout = 'OrbStack\torbstack\n' })
+        end
+        return system_result({ code = 1, stderr = 'Cannot connect to the Docker daemon\n' })
+      end)
+      local cfg = { docker = { bin = 'docker-engine-starting', args = {} } }
+
+      local before = docker.engine(cfg)
+      up = true
+      local after = docker.engine(cfg)
+      restore()
+
+      assert.is_nil(before)
+      assert.equals('orbstack', after)
+    end)
+
+    it('keeps each field in its place when the first one is empty', function()
+      local restore = stub_system(function()
+        return system_result({ code = 0, stdout = '\tcolima\n' })
+      end)
+
+      local engine = docker.engine({ docker = { bin = 'docker-engine-no-os', args = {} } })
+      restore()
+
+      assert.equals('colima', engine)
+    end)
   end)
 
   describe('remote()', function()

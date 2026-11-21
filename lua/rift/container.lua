@@ -672,4 +672,16 @@ function M.shareable(root, engine)
   )
 end
 
+--- `shareable` for the engine `cfg` reaches. Linux is answered first, so it
+--- never waits on a `docker info` whose answer cannot matter.
+---@param cfg table
+---@param root string
+---@return string? warning
+function M.share_warning(cfg, root)
+  if vim.fn.has('linux') == 1 then
+    return nil
+  end
+  return M.shareable(root, docker.engine(cfg))
+end
+
 return M

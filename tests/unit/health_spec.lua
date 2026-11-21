@@ -820,6 +820,8 @@ describe('rift.health', function()
           assert.equals(1, #matching('runs on Docker VMM'))
           assert.equals(1, #matching('over fakeowner$'))
           assert.equals(1, #matching("OrbStack's file sharing measured 2%-3x faster"))
+          -- The figures of the table it points at, `:h rift-macos-performance`.
+          assert.equals(1, #matching('2%.2%-2%.5 s instead of 6%.9%-7%.2 s'))
           assert.same({}, lines('error'))
         end
       )

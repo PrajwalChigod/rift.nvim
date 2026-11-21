@@ -328,7 +328,8 @@ local function check_vm(cfg, app, root, engine, probe)
   if engine == 'docker-desktop' then
     health.info(
       "OrbStack's file sharing measured 2-3x faster than Docker Desktop's on the same Mac "
-        .. '(gopls on 9,000 files: 2.3 s instead of 6.6 s); see :h rift-macos-performance'
+        .. '(gopls on 9,000 files: 2.2-2.5 s instead of 6.9-7.2 s); '
+        .. 'see :h rift-macos-performance'
     )
   end
 end

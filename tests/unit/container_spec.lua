@@ -1161,4 +1161,52 @@ describe('rift.container', function()
       end
     end)
   end)
+
+  describe('share_warning()', function()
+    local original_has, linux
+
+    before_each(function()
+      original_has = vim.fn.has
+      vim.fn.has = function(feature)
+        if feature == 'linux' then
+          return linux and 1 or 0
+        end
+        return original_has(feature)
+      end
+    end)
+
+    after_each(function()
+      vim.fn.has = original_has
+    end)
+
+    it('asks the daemon nothing on Linux, which has no VM to share into', function()
+      linux = true
+      -- No handlers: any docker call fails the test.
+      local restore = stub_docker({})
+      local ok, warning = pcall(container.share_warning, cfg, '/opt/proj')
+      restore()
+
+      assert.is_true(ok, tostring(warning))
+      assert.is_nil(warning)
+    end)
+
+    it('judges the path by the engine the daemon names elsewhere', function()
+      linux = false
+      local restore = stub_docker({
+        {
+          match = function(argv)
+            return argv[2] == 'info'
+          end,
+          stdout = 'Docker Desktop\tdocker-desktop\n',
+        },
+      })
+      local warning = container.share_warning(
+        { docker = { bin = 'docker-share-warning', args = {} } },
+        '/opt/proj'
+      )
+      restore()
+
+      assert.is_truthy(warning:find('Docker Desktop', 1, true))
+    end)
+  end)
 end)

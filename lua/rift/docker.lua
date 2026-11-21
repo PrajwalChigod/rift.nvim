@@ -382,6 +382,8 @@ local engines = {}
 
 --- `engine_of` for the daemon `cfg` reaches. Asked once per binary, args
 --- and `DOCKER_HOST`, like `endpoint`; nil when the daemon does not answer.
+--- Only an answer is kept: an engine still starting when Neovim did is
+--- asked again next time.
 ---@param cfg table
 ---@return string?
 function M.engine(cfg)
@@ -395,8 +397,12 @@ function M.engine(cfg)
       { 'info', '--format', '{{.OperatingSystem}}\t{{.Name}}' },
       { timeout = 5000 }
     )
-    local fields = vim.split(vim.trim(out), '\t', { plain = true })
-    engines[key] = code == 0 and (M.engine_of(fields[1], fields[2]) or false) or false
+    if code ~= 0 then
+      return nil
+    end
+    -- Not trimmed whole: an empty first field would take the second's place.
+    local fields = vim.split((out or ''):gsub('%s+$', ''), '\t', { plain = true })
+    engines[key] = M.engine_of(vim.trim(fields[1] or ''), vim.trim(fields[2] or '')) or false
   end
   return engines[key] or nil
 end
