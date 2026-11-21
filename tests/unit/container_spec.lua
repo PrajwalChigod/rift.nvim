@@ -360,6 +360,63 @@ describe('rift.container', function()
       assert.equals(original_realpath(dir .. '/real'), app.mounts[1].source)
     end)
 
+    describe('and a root reached through the same symlink', function()
+      --- `<dir>/link -> <dir>/real`, the project at `<dir>/real/app`, and
+      --- the root as `nvim <dir>/link/app/main.go` spells it.
+      local dir, root
+
+      before_each(function()
+        dir = scratch_dir()
+        vim.fn.mkdir(dir .. '/real/app', 'p')
+        assert(vim.uv.fs_symlink(dir .. '/real', dir .. '/link'))
+        root = dir .. '/link/app'
+      end)
+
+      after_each(function()
+        vim.fn.delete(dir, 'rf')
+      end)
+
+      local function resolved(mounts)
+        local restore = stub_docker({
+          { match = is_inspect, stdout = inspect_with(mounts) },
+          PLATFORM_HANDLER,
+        })
+        local named = vim.tbl_extend('force', cfg, { container = { name = 'plain-run' } })
+        local app, err = container.resolve(named, root)
+        restore()
+        return assert(app, err and err.message)
+      end
+
+      it('still finds the project mount', function()
+        local app = inspected({ bind(root) })
+
+        assert.is_truthy(container.project_mount(app, root))
+      end)
+
+      it("gives the app the root's spelling, so its paths map to Neovim's buffers", function()
+        assert.equals(root, resolved({ bind(root) }).mounts[1].source)
+      end)
+
+      it("respells a source above the root, and one below it, the root's way", function()
+        local app = resolved({
+          { Type = 'bind', Source = dir .. '/link', Destination = '/w', RW = true },
+          { Type = 'bind', Source = root .. '/src', Destination = '/w/app/src', RW = true },
+        })
+
+        assert.equals(dir .. '/link', app.mounts[1].source)
+        assert.equals(root .. '/src', app.mounts[2].source)
+        assert.is_truthy(container.project_mount(app, root))
+      end)
+
+      it('leaves a source outside the project as the filesystem spells it', function()
+        vim.fn.mkdir(dir .. '/real/other', 'p')
+
+        local app = resolved({ bind(dir .. '/link/other') })
+
+        assert.equals(original_realpath(dir .. '/real/other'), app.mounts[1].source)
+      end)
+    end)
+
     it("never touches a volume's source", function()
       real['/var/lib/docker/volumes/nm/_data'] = '/elsewhere'
 
