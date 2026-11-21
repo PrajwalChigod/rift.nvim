@@ -261,6 +261,122 @@ describe('rift.container', function()
     end)
   end)
 
+  -- compose takes a bind's source from the shell's `$PWD`, so a stack
+  -- started from `~/Projects/app` stores that spelling even when the
+  -- directory is `~/projects/app` on disk. macOS accepts both; Neovim's
+  -- `getcwd()` and buffer names are always the on-disk spelling, and a
+  -- string comparison of the two never matches.
+  describe("a bind source spelled differently from the host's filesystem", function()
+    --- Paths the stubbed `vim.uv.fs_realpath` resolves (`false`: not on
+    --- this host); any other path asks the real filesystem.
+    local real, original_realpath
+
+    before_each(function()
+      real = {}
+      original_realpath = vim.uv.fs_realpath
+      vim.uv.fs_realpath = function(p, ...)
+        if real[p] ~= nil then
+          return real[p] or nil
+        end
+        return original_realpath(p, ...)
+      end
+    end)
+
+    after_each(function()
+      vim.uv.fs_realpath = original_realpath
+    end)
+
+    local function inspect_with(mounts)
+      local one = vim.json.decode(read_fixture('inspect_no_compose.json'))[1]
+      one.Mounts = mounts
+      return vim.json.encode({ one })
+    end
+
+    local function bind(source)
+      return { Type = 'bind', Source = source, Destination = '/app', RW = true }
+    end
+
+    local function inspected(mounts)
+      local restore = stub_docker({
+        { match = is_inspect, stdout = inspect_with(mounts) },
+        PLATFORM_HANDLER,
+      })
+      local app = assert(container.inspect(cfg, 'plain-run'))
+      restore()
+      return app
+    end
+
+    it('reads the source back in the spelling the filesystem has', function()
+      real['/Users/me/Projects/app'] = '/Users/me/projects/app'
+
+      local app = inspected({ bind('/Users/me/Projects/app') })
+
+      assert.equals('/Users/me/projects/app', app.mounts[1].source)
+    end)
+
+    it("finds the project mount from Neovim's spelling of the root", function()
+      real['/Users/me/Projects/app'] = '/Users/me/projects/app'
+
+      local app = inspected({ bind('/Users/me/Projects/app') })
+
+      local m = assert(container.project_mount(app, '/Users/me/projects/app'))
+      assert.equals('/Users/me/projects/app', m.source)
+    end)
+
+    it('keeps a source this host does not have, such as a path inside the VM', function()
+      real['/opt/vm-only'] = false
+
+      local app = inspected({ bind('/opt/vm-only') })
+
+      assert.equals('/opt/vm-only', app.mounts[1].source)
+    end)
+
+    it('respells a source after stripping /host_mnt', function()
+      real['/Users/me/Projects/app'] = '/Users/me/projects/app'
+      local original_fs_stat = vim.uv.fs_stat
+      vim.uv.fs_stat = function(p, ...)
+        if p == '/host_mnt/Users/me/Projects/app' then
+          return nil
+        elseif p == '/Users/me/Projects/app' then
+          return { type = 'directory' }
+        end
+        return original_fs_stat(p, ...)
+      end
+
+      local ok, app = pcall(inspected, { bind('/host_mnt/Users/me/Projects/app') })
+      vim.uv.fs_stat = original_fs_stat
+
+      assert(ok, app)
+      assert.equals('/Users/me/projects/app', app.mounts[1].source)
+    end)
+
+    it('resolves a symlinked source to the directory it names, as getcwd() does', function()
+      local dir = scratch_dir()
+      vim.fn.mkdir(dir .. '/real', 'p')
+      assert(vim.uv.fs_symlink(dir .. '/real', dir .. '/link'))
+
+      local app = inspected({ bind(dir .. '/link') })
+
+      assert.equals(original_realpath(dir .. '/real'), app.mounts[1].source)
+    end)
+
+    it("never touches a volume's source", function()
+      real['/var/lib/docker/volumes/nm/_data'] = '/elsewhere'
+
+      local app = inspected({
+        {
+          Type = 'volume',
+          Name = 'nm',
+          Source = '/var/lib/docker/volumes/nm/_data',
+          Destination = '/app/node_modules',
+          RW = true,
+        },
+      })
+
+      assert.equals('/var/lib/docker/volumes/nm/_data', app.mounts[1].source)
+    end)
+  end)
+
   describe('discover() — explicit binding', function()
     it('binds by compose_service', function()
       local explicit_cfg =
