@@ -120,4 +120,32 @@ describe('rift.worktree', function()
       assert.is_true(ok, result)
     end)
   end)
+
+  describe('other_checkouts()', function()
+    it('names the other checkout a path lies in, and nothing for this one', function()
+      local other = worktree.other_checkouts(wt)
+
+      assert.are.equal(vim.uv.fs_realpath(main), other(main .. '/config'))
+      assert.is_nil(other(wt))
+      assert.is_nil(other(scratch))
+    end)
+
+    it('names the main checkout from a worktree nested inside it, whose bind covers it', function()
+      local nested = main .. '/.worktrees/feat'
+      git(main, 'worktree', 'add', '-q', nested, '-b', 'nested')
+
+      local other = worktree.other_checkouts(nested)
+
+      assert.are.equal(vim.uv.fs_realpath(main), other(main))
+      assert.is_nil(other(nested))
+    end)
+
+    it('is nil in the only checkout of a repository', function()
+      local solo = scratch .. '/solo'
+      vim.fn.mkdir(solo, 'p')
+      git(solo, 'init', '-q')
+
+      assert.is_nil(worktree.other_checkouts(solo))
+    end)
+  end)
 end)

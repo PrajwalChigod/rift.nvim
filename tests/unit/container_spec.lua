@@ -796,7 +796,49 @@ describe('rift.container', function()
 
         assert.is_nil(app)
         assert.equals('none', err.kind)
+        assert.truthy(err.message:find(':RiftInit <container>', 1, true))
       end)
+    end)
+
+    it("names a running container of another checkout when a worktree's stack is not up", function()
+      local scratch = scratch_dir()
+      local main, wt = scratch .. '/c-main', scratch .. '/c-feat'
+      local function git(dir, ...)
+        local result = vim.system({ 'git', '-C', dir, ... }):wait()
+        assert(result.code == 0, result.stderr)
+      end
+      vim.fn.mkdir(main, 'p')
+      git(main, 'init', '-q', '-b', 'main')
+      vim.fn.writefile({ 'services: {}' }, main .. '/compose.yml')
+      git(main, 'add', '.')
+      git(main, '-c', 'user.email=r@x.invalid', '-c', 'user.name=r', 'commit', '-q', '-m', 'i')
+      git(main, 'worktree', 'add', '-q', wt, '-b', 'feat')
+
+      local of_main = read_fixture('inspect_no_compose.json')
+        :gsub('/plain%-run', '/c-main-app-1')
+        :gsub('/Users/me/proj', main)
+      local real_system = vim.system
+      local restore = stub_docker({
+        { match = is_compose_ps, stdout = '' },
+        { match = is_ps, stdout = '6c7d8e9f0a1b\n' },
+        { match = is_inspect, stdout = of_main },
+      })
+      local stubbed = vim.system
+      vim.system = function(argv, ...)
+        if argv[1] == 'git' then
+          return real_system(argv, ...)
+        end
+        return stubbed(argv, ...)
+      end
+
+      local app, err = container.discover(cfg, wt)
+      restore()
+      vim.fn.delete(scratch, 'rf')
+
+      assert.is_nil(app)
+      assert.equals('none', err.kind)
+      assert.truthy(err.message:find('`c-main-app-1` runs another checkout', 1, true))
+      assert.truthy(err.message:find('`:RiftInit c-main-app-1` binds it', 1, true))
     end)
 
     it('returns kind = "stopped" when no service is running', function()
