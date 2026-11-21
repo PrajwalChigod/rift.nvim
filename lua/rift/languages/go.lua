@@ -163,6 +163,24 @@ local OFFLINE = 'module lookup disabled by GOPROXY=off'
 --- again. With `languages.forget`.
 local undecided = {}
 
+--- Where the modules probe finds its copies of `go.mod` and `go.sum`.
+local COPIES = '/opt/rift-go-modules'
+
+--- Write `body` to `file`, writable by whatever uid the probe runs as.
+---@param file string
+---@param body string
+---@return boolean
+local function write_copy(file, body)
+  local fd = io.open(file, 'wb')
+  if not fd then
+    return false
+  end
+  fd:write(body)
+  fd:close()
+  vim.uv.fs_chmod(file, 438) -- 0666
+  return true
+end
+
 --- Whether the modules `go.mod` needs are where every tooling container
 --- finds them: `ok`, `missing`, or nil when rift cannot tell.
 ---
@@ -175,9 +193,15 @@ local undecided = {}
 --- module cache on a volume or bind persists whatever the first start
 --- fetched. Otherwise one probe, `go mod download` with the proxy off, saved
 --- for the image and `go.mod` + `go.sum`: it fails naming the first module
---- the cache lacks, and writes nothing into the project when it has them.
---- `GOTOOLCHAIN=local`, so a `toolchain` line never downloads a Go into the
---- probe; the image's own `go` either answers or fails some other way.
+--- the cache lacks. `GOTOOLCHAIN=local`, so a `toolchain` line never
+--- downloads a Go into the probe; the image's own `go` either answers or
+--- fails some other way.
+---
+--- It reads copies of `go.mod` and `go.sum` in rift's cache (`-modfile`),
+--- never the project's own: `go mod download` adds lines to the `go.sum`
+--- beside the module file it reads, and to `go.work.sum` in a workspace
+--- (`GOWORK=off`). The project's `go.mod` still marks the module root, so a
+--- relative `replace` resolves as it does for gopls.
 ---@param cfg table
 ---@param app table from `container.inspect`
 ---@param root string host project path
@@ -214,9 +238,20 @@ local function modules(cfg, app, root)
     return nil
   end
 
+  local copies = provision.project_dir('gocache', root, 'modules')
+  if not write_copy(copies .. '/go.mod', gomod) or not write_copy(copies .. '/go.sum', gosum) then
+    return nil
+  end
+
   local _, err, code = run.probe(cfg, app, root, 'go', { 'mod', 'download' }, {
-    env = { GOPROXY = 'off', GOFLAGS = '-mod=mod', GOTOOLCHAIN = 'local' },
+    env = {
+      GOPROXY = 'off',
+      GOFLAGS = '-mod=mod -modfile=' .. COPIES .. '/go.mod',
+      GOTOOLCHAIN = 'local',
+      GOWORK = 'off',
+    },
     name = run.name(root, 'probe-go-mod-download'),
+    extra_mounts = { { source = copies, dst = COPIES } },
   })
 
   local answer

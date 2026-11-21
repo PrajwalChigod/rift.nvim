@@ -272,8 +272,32 @@ describe('rift.languages.go', function()
       assert.is_true(vim.tbl_contains(probe, 'mod'))
       local env = vim.fn.readfile(probe[index_of(probe, '--env-file') + 1])
       assert.is_true(vim.tbl_contains(env, 'GOPROXY=off'))
-      assert.is_true(vim.tbl_contains(env, 'GOFLAGS=-mod=mod'))
+      assert.is_true(vim.tbl_contains(env, 'GOFLAGS=-mod=mod -modfile=/opt/rift-go-modules/go.mod'))
       assert.is_true(vim.tbl_contains(env, 'GOTOOLCHAIN=local'))
+    end)
+
+    it('never lets go write the project: it reads copies of go.mod and go.sum', function()
+      vim.fn.writefile({ 'github.com/pkg/errors v0.9.1/go.mod h1:x=' }, root .. '/go.sum')
+      local calls
+      calls, restore = stub_system({ { entrypoint = 'go', arg = 'download' } })
+
+      warnings()
+
+      local probe = go_calls(calls)[1].argv
+      local env = vim.fn.readfile(probe[index_of(probe, '--env-file') + 1])
+      -- `go mod download` writes go.sum beside the module file it reads, and
+      -- go.work.sum in a workspace.
+      assert.is_true(vim.tbl_contains(env, 'GOWORK=off'))
+      local copies
+      for i, arg in ipairs(probe) do
+        if probe[i - 1] == '-v' and vim.endswith(arg, ':/opt/rift-go-modules') then
+          copies = arg:sub(1, -#':/opt/rift-go-modules' - 1)
+        end
+      end
+      assert.is_truthy(copies, 'the copies are not mounted: ' .. table.concat(probe, ' '))
+      assert.is_true(vim.startswith(copies, require('rift.run').cache_dir() .. '/'))
+      assert.same(vim.fn.readfile(root .. '/go.mod'), vim.fn.readfile(copies .. '/go.mod'))
+      assert.same(vim.fn.readfile(root .. '/go.sum'), vim.fn.readfile(copies .. '/go.sum'))
     end)
 
     it('names GOMODCACHE when the app sets it', function()
