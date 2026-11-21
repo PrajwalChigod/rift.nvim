@@ -137,4 +137,143 @@ function M.introspect(cfg, app, root)
   return {}
 end
 
+--- Where the image keeps downloaded modules, by the app's own environment:
+--- `GOMODCACHE`, else the first `GOPATH` entry's `pkg/mod`, which is what
+--- `go` does. nil when the image sets neither (official images set
+--- `GOPATH`).
+---@param app table from `container.inspect`
+---@return string?
+local function modcache(app)
+  local dir = languages.env(app, 'GOMODCACHE')
+  if dir and dir ~= '' then
+    return dir
+  end
+  local gopath = languages.env(app, 'GOPATH')
+  if gopath and gopath ~= '' then
+    return vim.split(gopath, ':', { plain = true })[1] .. '/pkg/mod'
+  end
+  return nil
+end
+
+--- What `go mod download` says when a module is not in its cache and the
+--- proxy is off.
+local OFFLINE = 'module lookup disabled by GOPROXY=off'
+
+--- Module answers this session could not get, so a reconnect does not ask
+--- again. With `languages.forget`.
+local undecided = {}
+
+--- Whether the modules `go.mod` needs are where every tooling container
+--- finds them: `ok`, `missing`, or nil when rift cannot tell.
+---
+--- gopls's `go list` downloads what the image's module cache lacks into the
+--- throwaway container, and it is gone when the container exits: slow on
+--- every start, and no workspace at all offline. The app pays once and keeps
+--- them in its writable layer; rift's containers start from the image.
+---
+--- Cheapest first. A `vendor/` directory is what gopls reads instead. A
+--- module cache on a volume or bind persists whatever the first start
+--- fetched. Otherwise one probe, `go mod download` with the proxy off, saved
+--- for the image and `go.mod` + `go.sum`: it fails naming the first module
+--- the cache lacks, and writes nothing into the project when it has them.
+--- `GOTOOLCHAIN=local`, so a `toolchain` line never downloads a Go into the
+--- probe; the image's own `go` either answers or fails some other way.
+---@param cfg table
+---@param app table from `container.inspect`
+---@param root string host project path
+---@return string?
+local function modules(cfg, app, root)
+  local fd = io.open(root .. '/go.mod', 'r')
+  if not fd then
+    return nil
+  end
+  local gomod = fd:read('*a') or ''
+  fd:close()
+
+  if vim.fn.filereadable(root .. '/vendor/modules.txt') == 1 then
+    return 'ok'
+  end
+  local cache = modcache(app)
+  if cache and languages.on_a_mount(app, cache) then
+    return 'ok'
+  end
+
+  local gosum = ''
+  fd = io.open(root .. '/go.sum', 'r')
+  if fd then
+    gosum = fd:read('*a') or ''
+    fd:close()
+  end
+  local key = 'modules:' .. vim.fn.sha256(gomod .. '\0' .. gosum):sub(1, 16)
+  local saved = run.recall(root, app, key)
+  if saved == 'ok' or saved == 'missing' then
+    return saved
+  end
+  local memo = tostring(app.image) .. '\0' .. key
+  if undecided[memo] then
+    return nil
+  end
+
+  local _, err, code = run.probe(cfg, app, root, 'go', { 'mod', 'download' }, {
+    env = { GOPROXY = 'off', GOFLAGS = '-mod=mod', GOTOOLCHAIN = 'local' },
+    name = run.name(root, 'probe-go-mod-download'),
+  })
+
+  local answer
+  if code == 0 then
+    answer = 'ok'
+  elseif
+    run.answered(code)
+    and code ~= 127
+    and code ~= 126
+    and tostring(err):find(OFFLINE, 1, true)
+  then
+    answer = 'missing'
+  end
+
+  log.debug(string.format('rift: modules in %s: %s', app.image, answer or tostring(err)))
+  if not answer then
+    undecided[memo] = true
+    return nil
+  end
+  run.remember(root, app, key, answer)
+  return answer
+end
+
+--- What to tell a project whose modules gopls downloads on every start
+--- (`modules`). No rift-managed module cache: it would be more footprint,
+--- and on macOS read through the file share.
+---@param _resolved rift.Resolved
+---@param app table from `container.inspect`
+---@param root string host project path
+---@param cfg table
+---@return { message: string, advice: string[] }[]
+function M.warnings(_resolved, app, root, cfg)
+  if modules(cfg, app, root) ~= 'missing' then
+    return {}
+  end
+
+  local cache = modcache(app) or '$GOMODCACHE'
+  return {
+    {
+      message = string.format(
+        "gopls downloads this project's modules on every start: go.mod names modules image %s "
+          .. 'does not have, and %s is not on a volume, so each tooling container fetches them '
+          .. 'again (and cannot load the workspace offline)',
+        app.image_ref or app.image,
+        cache
+      ),
+      advice = {
+        string.format('put %s on a named volume in the app; it survives rebuilds', cache),
+        'or download them in the app (`go mod download`) and run :RiftSnapshot',
+      },
+    },
+  }
+end
+
+--- Forget this session's undecided answers.
+function M.forget()
+  undecided = {}
+end
+
 return M

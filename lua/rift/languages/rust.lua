@@ -13,7 +13,6 @@
 local async = require('rift.async')
 local languages = require('rift.languages')
 local log = require('rift.log')
-local path = require('rift.path')
 local provision = require('rift.provision')
 local run = require('rift.run')
 local rust_src = require('rift.provision.rust_src')
@@ -279,24 +278,6 @@ local function cargo_home(app)
   return nil
 end
 
---- Whether a volume or bind of the app holds `p`: a throwaway container
---- gets it through `--volumes-from`, and what a server writes there stays.
----@param app table from `container.inspect`
----@param p string
----@return boolean
-local function on_a_mount(app, p)
-  for _, m in ipairs(app.mounts or {}) do
-    if
-      (m.type == 'volume' or m.type == 'bind')
-      and type(m.destination) == 'string'
-      and path.under(p, m.destination)
-    then
-      return true
-    end
-  end
-  return false
-end
-
 --- What cargo says, offline, when a crate the lock file needs is not in its
 --- cache: the resolution fails with a note about offline mode, or a download
 --- is refused.
@@ -338,8 +319,8 @@ local function crates(cfg, app, root)
   local git = lock:find('source = "git+', 1, true) ~= nil
   if
     home
-    and on_a_mount(app, home .. '/registry')
-    and (not git or on_a_mount(app, home .. '/git'))
+    and languages.on_a_mount(app, home .. '/registry')
+    and (not git or languages.on_a_mount(app, home .. '/git'))
   then
     return 'ok'
   end
