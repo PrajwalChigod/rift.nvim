@@ -32,14 +32,25 @@ end
 --- the source as given does not exist here and the path without it does.
 --- So a native engine's real `/host_mnt/...` directory is kept, and Docker
 --- Desktop for Linux is handled whether or not it does the same.
+---
+--- Then spelled as the filesystem spells it. compose takes the source from
+--- the shell's `$PWD`, so a stack started from `~/Projects/app` stores that
+--- even when the directory is `~/projects/app`: macOS opens both, but
+--- Neovim's `getcwd()` and buffer names are the on-disk spelling, and every
+--- comparison with the root is a string comparison. `fs_realpath` gives the
+--- spelling `getcwd()` gives, symlinks resolved; a source this host does not
+--- have, such as a path inside the engine's VM, is kept as given.
 ---@param source string?
 ---@return string?
 local function host_source(source)
-  local rest = type(source) == 'string' and source:match('^/host_mnt(/.+)$')
-  if rest and not exists(source) and exists(rest) then
-    return rest
+  if type(source) ~= 'string' then
+    return source
   end
-  return source
+  local rest = source:match('^/host_mnt(/.+)$')
+  if rest and not exists(source) and exists(rest) then
+    source = rest
+  end
+  return vim.uv.fs_realpath(source) or source
 end
 
 ---@param mounts table[]?
