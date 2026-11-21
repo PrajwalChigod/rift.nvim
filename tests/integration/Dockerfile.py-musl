@@ -1,0 +1,9 @@
+# A musl Python image as it comes: `python:*-alpine` has neither libstdc++
+# nor libgcc_s.
+#
+# It exists for rift's musl Node. pyright, basedpyright and ts_ls run on it,
+# and it loads both libraries from the image; here the loader finds neither,
+# so rift must refuse the server and name the package to add, not start a
+# container that exits 127 three times. `ty` is a static binary and needs
+# neither, so the same image still gets a type checker.
+FROM python:3.13-alpine3.22

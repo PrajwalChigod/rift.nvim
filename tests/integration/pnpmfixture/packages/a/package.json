@@ -1,0 +1,9 @@
+{
+  "name": "a",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "dependencies": {
+    "nanoid": "5.1.6"
+  }
+}
