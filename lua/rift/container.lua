@@ -53,6 +53,38 @@ local function host_source(source)
   return vim.uv.fs_realpath(source) or source
 end
 
+--- `source` as `root` spells it, when the two are the same directory, or
+--- one holds the other, once symlinks are resolved.
+---
+--- `host_source` resolves them, but the root is the buffer's spelling: open
+--- `~/code/app/main.go` with `~/code` a symlink and the root keeps `~/code`
+--- while the source names where it points. Then no bind matches the root,
+--- and the shim maps container paths to the other spelling, a second buffer
+--- for every file. The project is mounted at the root as Neovim spells it,
+--- so that spelling wins. A source outside the project keeps the
+--- filesystem's.
+---@param source string
+---@param root string
+---@return string
+local function in_root_spelling(source, root)
+  local real = vim.uv.fs_realpath(root)
+  if not real or real == root then
+    return source
+  end
+  if path.under(source, real) then
+    return root .. source:sub(#real + 1)
+  end
+  if path.under(real, source) then
+    -- `source` holds the project: the part of the root below it is spelled
+    -- the same both ways unless the symlink is in that part.
+    local below = real:sub(#source + 1)
+    if root:sub(-#below) == below then
+      return root:sub(1, #root - #below)
+    end
+  end
+  return source
+end
+
 ---@param mounts table[]?
 ---@return table[]
 local function parse_mounts(mounts)
@@ -587,7 +619,8 @@ end
 ---
 --- The app comes back as rift's servers see it: when `root` is a worktree
 --- and the app mounts another checkout of the repository, its binds are
---- moved onto `root`'s (`worktree.rebase`).
+--- moved onto `root`'s (`worktree.rebase`), and the binds inside the
+--- project are spelled as `root` is (`in_root_spelling`).
 ---@param cfg table
 ---@param root string
 ---@return table? app
@@ -596,6 +629,11 @@ function M.resolve(cfg, root)
   local app, err = discover_explicit(cfg, root)
   if app then
     app = worktree.rebase(app, root)
+    for _, m in ipairs(app.mounts) do
+      if m.type == 'bind' and m.source then
+        m.source = in_root_spelling(m.source, root)
+      end
+    end
   end
   return app, err
 end
@@ -628,7 +666,7 @@ end
 ---@return table? mount
 function M.project_mount(app, root)
   for _, m in ipairs(app.mounts) do
-    if m.type == 'bind' and m.source and path.under(root, m.source) then
+    if m.type == 'bind' and m.source and path.under(root, in_root_spelling(m.source, root)) then
       return m
     end
   end
