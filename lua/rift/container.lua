@@ -123,6 +123,10 @@ local function build_app(raw)
     workdir = vim.tbl_get(raw, 'Config', 'WorkingDir') or '',
     mounts = parse_mounts(raw.Mounts),
     compose = parse_compose(vim.tbl_get(raw, 'Config', 'Labels')),
+    -- Set on the containers rift starts itself (`run.lua`'s labels). They
+    -- mount the project at its host path, so discovery would take them for
+    -- the app.
+    rift_kind = vim.tbl_get(raw, 'Config', 'Labels', 'rift.kind'),
   }
 end
 
@@ -456,7 +460,9 @@ local function no_services(cfg, root)
   local stdout, code = docker.run(cfg, { 'ps', '--format', '{{.ID}}' })
   local ids = code == 0 and vim.split(vim.trim(stdout), '\n', { trimempty = true }) or {}
   for _, app in ipairs(M.inspect_many(cfg, ids)) do
-    for _, m in ipairs(app.mounts) do
+    -- rift's own containers mount the other checkout too, at its host path;
+    -- they are never the app to bind.
+    for _, m in ipairs(app.rift_kind and {} or app.mounts) do
       local checkout = m.type == 'bind' and m.source and other(m.source)
       if checkout then
         lines[#lines + 1] = string.format(
@@ -544,10 +550,11 @@ local function discover_bind_mount(cfg, root)
   end
 
   -- One inspect for all of them; the platform lookup only for the ones that
-  -- turn out to be candidates.
+  -- turn out to be candidates. Never rift's own: another Neovim's servers
+  -- for this project mount it too.
   local candidates = {}
   for _, app in ipairs(M.inspect_many(cfg, ids)) do
-    if M.project_mount(app, root) then
+    if not app.rift_kind and M.project_mount(app, root) then
       with_platform(cfg, app)
       candidates[#candidates + 1] = app
     end
