@@ -1775,7 +1775,7 @@ local function adopt(app, root)
   end
 
   local cfg = config.load(root)
-  local share_warning = cfg and container.shareable(root, docker.engine(cfg))
+  local share_warning = cfg and container.share_warning(cfg, root)
   if share_warning then
     log.warn(share_warning)
   end
