@@ -6,7 +6,7 @@ local M = {}
 --- The plugin version, for `:checkhealth rift` and bug reports. Always the
 --- latest release: a change bumps this and `CHANGELOG.md` in its own PR, and
 --- the release tags that commit, so `main` is always the last released code.
-M.version = '0.1.16'
+M.version = '0.1.17'
 
 local defaults = {
   log_level = 'info',
