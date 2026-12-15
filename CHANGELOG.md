@@ -4,7 +4,7 @@ All notable changes to rift.nvim are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/).
 
-## [0.1.17] - 2026-12-05
+## [0.1.17] - 2026-12-15
 
 ### Added
 
@@ -44,7 +44,12 @@ uses [Semantic Versioning](https://semver.org/).
   compared compose's spelling against the on-disk path Neovim uses and
   missed the mount, so go-to-definition answered with the container path
   instead of the host one. Each bind source is now resolved the same way
-  `getcwd()` is before the comparison.
+  `getcwd()` is before the comparison. A project opened through a
+  symlinked directory is matched the same way.
+- `:RiftInit` no longer offers rift's own server containers as the app to
+  bind. They mount the project at its host path too, so with servers
+  running, discovery could list them next to the app, or ask you to pick
+  between them.
 
 ## [0.1.16] - 2026-11-20
 
