@@ -189,8 +189,14 @@ describe('rift integration (python, musl image)', function()
     local cwd = vim.fn.getcwd()
     vim.cmd('cd ' .. vim.fn.fnameescape(FIXTURE))
     vim.cmd('checkhealth rift.lsp')
-    local report = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), '\n')
-    vim.cmd('bwipeout!')
+    -- Neovim 0.13 runs the checks as a task and fills the buffer after the
+    -- command returns; the filetype is set once the report is complete.
+    local buf = vim.api.nvim_get_current_buf()
+    wait_for('the health report', function()
+      return vim.bo[buf].filetype == 'checkhealth'
+    end)
+    local report = table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), '\n')
+    vim.cmd('bwipeout! ' .. buf)
     vim.cmd('cd ' .. vim.fn.fnameescape(cwd))
     vim.cmd('buffer ' .. main_buf)
 
