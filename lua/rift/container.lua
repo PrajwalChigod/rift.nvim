@@ -32,12 +32,55 @@ end
 --- the source as given does not exist here and the path without it does.
 --- So a native engine's real `/host_mnt/...` directory is kept, and Docker
 --- Desktop for Linux is handled whether or not it does the same.
+---
+--- Then spelled as the filesystem spells it. compose takes the source from
+--- the shell's `$PWD`, so a stack started from `~/Projects/app` stores that
+--- even when the directory is `~/projects/app`: macOS opens both, but
+--- Neovim's `getcwd()` and buffer names are the on-disk spelling, and every
+--- comparison with the root is a string comparison. `fs_realpath` gives the
+--- spelling `getcwd()` gives, symlinks resolved; a source this host does not
+--- have, such as a path inside the engine's VM, is kept as given.
 ---@param source string?
 ---@return string?
 local function host_source(source)
-  local rest = type(source) == 'string' and source:match('^/host_mnt(/.+)$')
+  if type(source) ~= 'string' then
+    return source
+  end
+  local rest = source:match('^/host_mnt(/.+)$')
   if rest and not exists(source) and exists(rest) then
-    return rest
+    source = rest
+  end
+  return vim.uv.fs_realpath(source) or source
+end
+
+--- `source` as `root` spells it, when the two are the same directory, or
+--- one holds the other, once symlinks are resolved.
+---
+--- `host_source` resolves them, but the root is the buffer's spelling: open
+--- `~/code/app/main.go` with `~/code` a symlink and the root keeps `~/code`
+--- while the source names where it points. Then no bind matches the root,
+--- and the shim maps container paths to the other spelling, a second buffer
+--- for every file. The project is mounted at the root as Neovim spells it,
+--- so that spelling wins. A source outside the project keeps the
+--- filesystem's.
+---@param source string
+---@param root string
+---@return string
+local function in_root_spelling(source, root)
+  local real = vim.uv.fs_realpath(root)
+  if not real or real == root then
+    return source
+  end
+  if path.under(source, real) then
+    return root .. source:sub(#real + 1)
+  end
+  if path.under(real, source) then
+    -- `source` holds the project: the part of the root below it is spelled
+    -- the same both ways unless the symlink is in that part.
+    local below = real:sub(#source + 1)
+    if root:sub(-#below) == below then
+      return root:sub(1, #root - #below)
+    end
   end
   return source
 end
@@ -112,6 +155,10 @@ local function build_app(raw)
     workdir = vim.tbl_get(raw, 'Config', 'WorkingDir') or '',
     mounts = parse_mounts(raw.Mounts),
     compose = parse_compose(vim.tbl_get(raw, 'Config', 'Labels')),
+    -- Set on the containers rift starts itself (`run.lua`'s labels). They
+    -- mount the project at its host path, so discovery would take them for
+    -- the app.
+    rift_kind = vim.tbl_get(raw, 'Config', 'Labels', 'rift.kind'),
   }
 end
 
@@ -418,6 +465,52 @@ local function discover_explicit(cfg, root)
   return nil, miss or { kind = 'none', message = 'rift: no container binding in .rift.json' }
 end
 
+--- What to say when compose finds no service for the project, and the ways
+--- on from there.
+---
+--- In a git worktree this is the usual case: the compose file is the other
+--- checkout's too, but compose names the project after the directory, so
+--- the stack started there is not this one's. Its app is still one the
+--- worktree can bind, since `resolve` moves its binds onto this checkout.
+--- So the running containers that mount another checkout of the repository
+--- are named, never bound: choosing one is the developer's call. Asked only
+--- on this miss, never on a connect.
+---@param cfg table
+---@param root string
+---@return string
+local function no_services(cfg, root)
+  local lines = {
+    'rift: no compose services found for this project. Start them (`docker compose up -d`), '
+      .. 'or bind a running container with :RiftInit <container>',
+  }
+
+  local other = worktree.other_checkouts(root)
+  if not other then
+    return lines[1]
+  end
+
+  local stdout, code = docker.run(cfg, { 'ps', '--format', '{{.ID}}' })
+  local ids = code == 0 and vim.split(vim.trim(stdout), '\n', { trimempty = true }) or {}
+  for _, app in ipairs(M.inspect_many(cfg, ids)) do
+    -- rift's own containers mount the other checkout too, at its host path;
+    -- they are never the app to bind.
+    for _, m in ipairs(app.rift_kind and {} or app.mounts) do
+      local checkout = m.type == 'bind' and m.source and other(m.source)
+      if checkout then
+        lines[#lines + 1] = string.format(
+          "`%s` runs another checkout of this repository (%s): `:RiftInit %s` binds it, and rift's "
+            .. 'servers read this worktree',
+          app.name,
+          checkout,
+          app.name
+        )
+        break
+      end
+    end
+  end
+  return table.concat(lines, '\n')
+end
+
 --- Priority 2: a compose file is present; bind the one running service.
 ---@param cfg table
 ---@param root string
@@ -430,7 +523,7 @@ local function discover_compose(cfg, root)
   end
 
   if #services == 0 then
-    return nil, { kind = 'none', message = 'rift: no compose services found for this project' }
+    return nil, { kind = 'none', message = no_services(cfg, root) }
   end
 
   local running = {}
@@ -489,10 +582,11 @@ local function discover_bind_mount(cfg, root)
   end
 
   -- One inspect for all of them; the platform lookup only for the ones that
-  -- turn out to be candidates.
+  -- turn out to be candidates. Never rift's own: another Neovim's servers
+  -- for this project mount it too.
   local candidates = {}
   for _, app in ipairs(M.inspect_many(cfg, ids)) do
-    if M.project_mount(app, root) then
+    if not app.rift_kind and M.project_mount(app, root) then
       with_platform(cfg, app)
       candidates[#candidates + 1] = app
     end
@@ -525,7 +619,8 @@ end
 ---
 --- The app comes back as rift's servers see it: when `root` is a worktree
 --- and the app mounts another checkout of the repository, its binds are
---- moved onto `root`'s (`worktree.rebase`).
+--- moved onto `root`'s (`worktree.rebase`), and the binds inside the
+--- project are spelled as `root` is (`in_root_spelling`).
 ---@param cfg table
 ---@param root string
 ---@return table? app
@@ -534,6 +629,11 @@ function M.resolve(cfg, root)
   local app, err = discover_explicit(cfg, root)
   if app then
     app = worktree.rebase(app, root)
+    for _, m in ipairs(app.mounts) do
+      if m.type == 'bind' and m.source then
+        m.source = in_root_spelling(m.source, root)
+      end
+    end
   end
   return app, err
 end
@@ -566,20 +666,41 @@ end
 ---@return table? mount
 function M.project_mount(app, root)
   for _, m in ipairs(app.mounts) do
-    if m.type == 'bind' and m.source and path.under(root, m.source) then
+    if m.type == 'bind' and m.source and path.under(root, in_root_spelling(m.source, root)) then
       return m
     end
   end
   return nil
 end
 
---- Whether `root` is under a path Docker Desktop shares into its VM by
---- default. Returns `nil` when it is fine (including always on Linux, where
---- the daemon has no VM in the way), else a message pointing at the fix.
+--- Whether `root` is under a path `engine` shares into its VM by default.
+--- Returns `nil` when it is fine, else a message pointing at the fix.
+---
+--- Only the engines whose defaults are known are judged: Docker Desktop
+--- shares a few top-level directories, colima only the home directory.
+--- OrbStack shares the whole Mac, Linux has no VM in the way, and an engine
+--- rift cannot name gets no guess.
 ---@param root string
+---@param engine string? `docker.engine`
 ---@return string? warning
-function M.shareable(root)
+function M.shareable(root, engine)
   if vim.fn.has('linux') == 1 then
+    return nil
+  end
+
+  if engine == 'colima' then
+    local home = vim.uv.os_homedir()
+    if not home or path.under(root, home) then
+      return nil
+    end
+    return string.format(
+      "rift: `%s` is outside colima's default mount, your home directory; unless colima was "
+        .. 'started with a `--mount` for it, restart it with one, or move the project',
+      root
+    )
+  end
+
+  if engine ~= 'docker-desktop' then
     return nil
   end
 
@@ -594,6 +715,18 @@ function M.shareable(root)
       .. 'Settings → Resources → File sharing, or move the project',
     root
   )
+end
+
+--- `shareable` for the engine `cfg` reaches. Linux is answered first, so it
+--- never waits on a `docker info` whose answer cannot matter.
+---@param cfg table
+---@param root string
+---@return string? warning
+function M.share_warning(cfg, root)
+  if vim.fn.has('linux') == 1 then
+    return nil
+  end
+  return M.shareable(root, docker.engine(cfg))
 end
 
 return M

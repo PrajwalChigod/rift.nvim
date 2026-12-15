@@ -15,6 +15,7 @@ local docker = require('rift.docker')
 local log = require('rift.log')
 local path = require('rift.path')
 local provision = require('rift.provision')
+local run = require('rift.run')
 local session = require('rift.session')
 
 local health = vim.health
@@ -177,6 +178,162 @@ local function check_host_tools()
   end
 end
 
+--- The engines `docker.engine_of` can name: what to call each, and how to
+--- give its VM more memory.
+local ENGINES = {
+  ['docker-desktop'] = {
+    name = 'Docker Desktop',
+    memory = 'raise Docker Desktop → Settings → Resources → Memory',
+  },
+  orbstack = {
+    name = 'OrbStack',
+    memory = 'raise OrbStack → Settings → System → Memory limit',
+  },
+  colima = {
+    name = 'colima',
+    memory = 'restart colima with more (`colima stop`, then `colima start --memory <GiB>`)',
+  },
+}
+
+--- The filesystem the line of `/proc/mounts` mounting `root` names: how the
+--- project reaches the engine's VM. The last such line, since a later mount
+--- covers an earlier one. `/proc/mounts` spells a space, tab, newline and
+--- backslash in a path as octal escapes.
+---@param text string `/proc/mounts`, or more after it
+---@param root string
+---@return string?
+function M.share_type(text, root)
+  local found
+  for line in vim.gsplit(text, '\n', { plain = true }) do
+    local mountpoint, fstype = line:match('^%S+ (%S+) (%S+) ')
+    if mountpoint then
+      mountpoint = mountpoint:gsub('\\(%d%d%d)', function(octal)
+        return string.char(tonumber(octal, 8))
+      end)
+      if mountpoint == root then
+        found = fstype
+      end
+    end
+  end
+  return found
+end
+
+--- Whether the kernel command line is Docker VMM's, which marks itself with
+--- `sailor.*` parameters.
+---@param cmdline string
+---@return boolean
+function M.docker_vmm(cmdline)
+  return cmdline:find('%f[%S]sailor%.') ~= nil
+end
+
+--- Whether the project is on one of Docker Desktop's synchronized file
+--- shares, which keep a copy inside the VM (a paid Docker plan).
+---@param root string
+local function check_synchronized_share(root)
+  local share, file = synchronized_share(root)
+  if share then
+    health.ok(string.format('project is on the synchronized file share %s', share))
+  elseif file then
+    health.info(
+      'project is not on a synchronized file share; for a large repo, Docker Desktop → '
+        .. 'Settings → Resources → File sharing → Synchronized file shares replaces virtiofs '
+        .. 'with a faster cache'
+    )
+  else
+    health.info(
+      string.format(
+        'synchronized file shares not checked: %s is not readable '
+          .. '(macOS keeps it inside an app group container)',
+        M.settings_files()[1]
+      )
+    )
+  end
+end
+
+--- How the project reaches the engine's VM, read from inside it: one probe
+--- in the app's image, the way a tooling container mounts the project. The
+--- settings file that would say is often unreadable to a terminal Neovim
+--- (macOS privacy protection), and other engines have none.
+---
+--- Numbers from the macOS file-sharing measurements of 2026-10-31; see
+--- `:h rift-macos-performance`.
+---@param cfg table
+---@param app table
+---@param root string
+---@param engine string?
+local function check_file_sharing(cfg, app, root, engine)
+  local out, err = run.probe(
+    cfg,
+    app,
+    root,
+    'cat',
+    { '/proc/mounts', '/proc/cmdline' },
+    { name = run.name(root, 'probe-share') }
+  )
+  if not out then
+    health.info(
+      "how the project reaches docker's VM was not checked: "
+        .. (err == 'missing' and 'the image has no `cat`' or tostring(err))
+    )
+    return
+  end
+
+  local fstype = M.share_type(out, root)
+  if fstype == 'fuse.grpcfuse' then
+    health.warn(
+      "the project reaches Docker Desktop's VM over gRPC FUSE, measured 3.5-4x slower than "
+        .. 'VirtioFS (gopls on 9,000 files: 24 s instead of 7 s)',
+      {
+        'Docker Desktop → Settings → General → file sharing implementation: VirtioFS',
+        'see :h rift-macos-performance',
+      }
+    )
+  elseif fstype then
+    health.info(string.format("the project reaches docker's VM over %s", fstype))
+  end
+
+  if engine == 'docker-desktop' and M.docker_vmm(out) then
+    health.info(
+      'Docker Desktop runs on Docker VMM: over the file share 15-20% faster than Apple '
+        .. 'Virtualization at 9,000 files, but 10-30% slower for work inside the VM, and without '
+        .. 'Rosetta, so amd64 images run under slow emulation (:h rift-macos-performance)'
+    )
+  end
+end
+
+--- What only macOS has: the engine's VM between the project and the
+--- containers. Whether the VM can see the project, how it gets at it, and
+--- what would be faster.
+---@param cfg table
+---@param app table
+---@param root string
+---@param engine string? `docker.engine_of`
+---@param probe boolean false for a remote daemon, which sees none of this machine
+local function check_vm(cfg, app, root, engine, probe)
+  local warning = container.shareable(root, engine)
+  if warning then
+    health.warn(warning)
+  elseif engine == 'docker-desktop' then
+    health.ok("project is under one of Docker Desktop's shared paths")
+  end
+
+  if engine == 'docker-desktop' then
+    check_synchronized_share(root)
+  end
+
+  if probe then
+    check_file_sharing(cfg, app, root, engine)
+  end
+
+  if engine == 'docker-desktop' then
+    health.info(
+      "OrbStack's file sharing measured 2-3x faster than Docker Desktop's on the same Mac "
+        .. '(gopls on 9,000 files: 2.2-2.5 s instead of 6.9-7.2 s); '
+        .. 'see :h rift-macos-performance'
+    )
+  end
+end
+
 function M.check()
   health.start('rift')
 
@@ -206,7 +363,7 @@ function M.check()
         stderr ~= '' and stderr or 'no answer'
       ),
       {
-        'is Docker Desktop running?',
+        'is your docker engine (Docker Desktop, OrbStack, colima) running?',
         'if the docker binary is not on your $PATH, set `docker.bin` in .rift.json',
       }
     )
@@ -227,17 +384,19 @@ function M.check()
     )
   end
 
-  -- One call for both: the init binary, and the memory and CPUs every
-  -- container on this daemon shares (Docker Desktop's VM, or the host).
-  local info_out, init_code = docker.run(
-    cfg,
-    { 'info', '--format', '{{.InitBinary}}\t{{.MemTotal}}\t{{.NCPU}}' },
-    { timeout = 5000 }
-  )
+  -- One call for all of it: the init binary, the memory and CPUs every
+  -- container on this daemon shares (its VM's, or the host's), and which
+  -- engine it is.
+  local info_out, init_code = docker.run(cfg, {
+    'info',
+    '--format',
+    '{{.InitBinary}}\t{{.MemTotal}}\t{{.NCPU}}\t{{.OperatingSystem}}\t{{.Name}}',
+  }, { timeout = 5000 })
   -- Not trimmed whole: an empty first field would take the others' places.
   local fields = vim.split((info_out or ''):gsub('%s+$', ''), '\t', { plain = true })
   local init_binary = vim.trim(fields[1] or '')
   local memory, cpus = tonumber(fields[2]), tonumber(fields[3])
+  local engine = init_code == 0 and docker.engine_of(fields[4], fields[5]) or nil
   if init_code ~= 0 or init_binary == '' then
     health.warn('the daemon reports no init binary, so `docker run --init` may fail', {
       'servers still run, but nothing reaps zombie processes inside a tooling container',
@@ -254,6 +413,9 @@ function M.check()
         cpus or 0
       )
     )
+  end
+  if engine then
+    health.info('engine: ' .. ENGINES[engine].name)
   end
 
   if status == 'invalid' then
@@ -282,8 +444,9 @@ function M.check()
       string.format(
         "rust-analyzer's `cargo check` runs within those %.1f GiB: in an 8 GiB Docker VM, "
           .. '`rustc` ran out of memory on a crate of 6,000 files (3,000 fit). For a large '
-          .. 'crate, raise Docker Desktop → Settings → Resources → Memory',
-        memory / 2 ^ 30
+          .. 'crate, %s',
+        memory / 2 ^ 30,
+        engine and ENGINES[engine].memory or "raise the memory of docker's VM"
       )
     )
   end
@@ -334,31 +497,7 @@ function M.check()
   end
 
   if vim.fn.has('linux') == 0 then
-    local warning = container.shareable(root)
-    if warning then
-      health.warn(warning)
-    else
-      health.ok("project is under one of Docker Desktop's shared paths")
-    end
-
-    local share, file = synchronized_share(root)
-    if share then
-      health.ok(string.format('project is on the synchronized file share %s', share))
-    elseif file then
-      health.info(
-        'project is not on a synchronized file share; for a large repo, Docker Desktop → '
-          .. 'Settings → Resources → File sharing → Synchronized file shares replaces virtiofs '
-          .. 'with a faster cache'
-      )
-    else
-      health.info(
-        string.format(
-          'synchronized file shares not checked: %s is not readable '
-            .. '(macOS keeps it inside an app group container)',
-          M.settings_files()[1]
-        )
-      )
-    end
+    check_vm(cfg, app, root, engine, not remote_engine)
   end
 
   local strays = 0

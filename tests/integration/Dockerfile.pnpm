@@ -1,0 +1,16 @@
+# A pnpm workspace as compose usually runs one: the root and each package
+# keep their `node_modules` on a named volume of their own.
+#
+# pnpm installs every package into the root's `.pnpm` store and links a
+# package's dependencies from its own `node_modules` with *relative*
+# symlinks into that store. So the server needs every one of those volumes
+# at its host path, the nested ones included, and the links have to land
+# inside the root's volume there.
+FROM node:22
+
+RUN npm install -g --no-audit --no-fund pnpm@9.15.9
+
+WORKDIR /src
+COPY package.json pnpm-workspace.yaml ./
+COPY packages/a/package.json packages/a/
+RUN pnpm install

@@ -58,8 +58,9 @@ M.provision = {
 
     return string.format('rust-analyzer-%s-unknown-linux-gnu.gz', platform.arch_name)
   end,
-  -- Neither build is static, so a cached artifact from a project on the
-  -- other C library must not be reused: see `provision.wrong_libc`.
+  -- Neither build is static, so each C library has a release directory and
+  -- a link of its own (`rust-analyzer-gnu`, `rust-analyzer-musl`): see
+  -- `provision.link_name`.
   libc_sensitive = true,
   bin = 'rust-analyzer',
 }

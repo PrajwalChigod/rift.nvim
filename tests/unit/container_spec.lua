@@ -261,6 +261,179 @@ describe('rift.container', function()
     end)
   end)
 
+  -- compose takes a bind's source from the shell's `$PWD`, so a stack
+  -- started from `~/Projects/app` stores that spelling even when the
+  -- directory is `~/projects/app` on disk. macOS accepts both; Neovim's
+  -- `getcwd()` and buffer names are always the on-disk spelling, and a
+  -- string comparison of the two never matches.
+  describe("a bind source spelled differently from the host's filesystem", function()
+    --- Paths the stubbed `vim.uv.fs_realpath` resolves (`false`: not on
+    --- this host); any other path asks the real filesystem.
+    local real, original_realpath
+
+    before_each(function()
+      real = {}
+      original_realpath = vim.uv.fs_realpath
+      vim.uv.fs_realpath = function(p, ...)
+        if real[p] ~= nil then
+          return real[p] or nil
+        end
+        return original_realpath(p, ...)
+      end
+    end)
+
+    after_each(function()
+      vim.uv.fs_realpath = original_realpath
+    end)
+
+    local function inspect_with(mounts)
+      local one = vim.json.decode(read_fixture('inspect_no_compose.json'))[1]
+      one.Mounts = mounts
+      return vim.json.encode({ one })
+    end
+
+    local function bind(source)
+      return { Type = 'bind', Source = source, Destination = '/app', RW = true }
+    end
+
+    local function inspected(mounts)
+      local restore = stub_docker({
+        { match = is_inspect, stdout = inspect_with(mounts) },
+        PLATFORM_HANDLER,
+      })
+      local app = assert(container.inspect(cfg, 'plain-run'))
+      restore()
+      return app
+    end
+
+    it('reads the source back in the spelling the filesystem has', function()
+      real['/Users/me/Projects/app'] = '/Users/me/projects/app'
+
+      local app = inspected({ bind('/Users/me/Projects/app') })
+
+      assert.equals('/Users/me/projects/app', app.mounts[1].source)
+    end)
+
+    it("finds the project mount from Neovim's spelling of the root", function()
+      real['/Users/me/Projects/app'] = '/Users/me/projects/app'
+
+      local app = inspected({ bind('/Users/me/Projects/app') })
+
+      local m = assert(container.project_mount(app, '/Users/me/projects/app'))
+      assert.equals('/Users/me/projects/app', m.source)
+    end)
+
+    it('keeps a source this host does not have, such as a path inside the VM', function()
+      real['/opt/vm-only'] = false
+
+      local app = inspected({ bind('/opt/vm-only') })
+
+      assert.equals('/opt/vm-only', app.mounts[1].source)
+    end)
+
+    it('respells a source after stripping /host_mnt', function()
+      real['/Users/me/Projects/app'] = '/Users/me/projects/app'
+      local original_fs_stat = vim.uv.fs_stat
+      vim.uv.fs_stat = function(p, ...)
+        if p == '/host_mnt/Users/me/Projects/app' then
+          return nil
+        elseif p == '/Users/me/Projects/app' then
+          return { type = 'directory' }
+        end
+        return original_fs_stat(p, ...)
+      end
+
+      local ok, app = pcall(inspected, { bind('/host_mnt/Users/me/Projects/app') })
+      vim.uv.fs_stat = original_fs_stat
+
+      assert(ok, app)
+      assert.equals('/Users/me/projects/app', app.mounts[1].source)
+    end)
+
+    it('resolves a symlinked source to the directory it names, as getcwd() does', function()
+      local dir = scratch_dir()
+      vim.fn.mkdir(dir .. '/real', 'p')
+      assert(vim.uv.fs_symlink(dir .. '/real', dir .. '/link'))
+
+      local app = inspected({ bind(dir .. '/link') })
+
+      assert.equals(original_realpath(dir .. '/real'), app.mounts[1].source)
+    end)
+
+    describe('and a root reached through the same symlink', function()
+      --- `<dir>/link -> <dir>/real`, the project at `<dir>/real/app`, and
+      --- the root as `nvim <dir>/link/app/main.go` spells it.
+      local dir, root
+
+      before_each(function()
+        dir = scratch_dir()
+        vim.fn.mkdir(dir .. '/real/app', 'p')
+        assert(vim.uv.fs_symlink(dir .. '/real', dir .. '/link'))
+        root = dir .. '/link/app'
+      end)
+
+      after_each(function()
+        vim.fn.delete(dir, 'rf')
+      end)
+
+      local function resolved(mounts)
+        local restore = stub_docker({
+          { match = is_inspect, stdout = inspect_with(mounts) },
+          PLATFORM_HANDLER,
+        })
+        local named = vim.tbl_extend('force', cfg, { container = { name = 'plain-run' } })
+        local app, err = container.resolve(named, root)
+        restore()
+        return assert(app, err and err.message)
+      end
+
+      it('still finds the project mount', function()
+        local app = inspected({ bind(root) })
+
+        assert.is_truthy(container.project_mount(app, root))
+      end)
+
+      it("gives the app the root's spelling, so its paths map to Neovim's buffers", function()
+        assert.equals(root, resolved({ bind(root) }).mounts[1].source)
+      end)
+
+      it("respells a source above the root, and one below it, the root's way", function()
+        local app = resolved({
+          { Type = 'bind', Source = dir .. '/link', Destination = '/w', RW = true },
+          { Type = 'bind', Source = root .. '/src', Destination = '/w/app/src', RW = true },
+        })
+
+        assert.equals(dir .. '/link', app.mounts[1].source)
+        assert.equals(root .. '/src', app.mounts[2].source)
+        assert.is_truthy(container.project_mount(app, root))
+      end)
+
+      it('leaves a source outside the project as the filesystem spells it', function()
+        vim.fn.mkdir(dir .. '/real/other', 'p')
+
+        local app = resolved({ bind(dir .. '/link/other') })
+
+        assert.equals(original_realpath(dir .. '/real/other'), app.mounts[1].source)
+      end)
+    end)
+
+    it("never touches a volume's source", function()
+      real['/var/lib/docker/volumes/nm/_data'] = '/elsewhere'
+
+      local app = inspected({
+        {
+          Type = 'volume',
+          Name = 'nm',
+          Source = '/var/lib/docker/volumes/nm/_data',
+          Destination = '/app/node_modules',
+          RW = true,
+        },
+      })
+
+      assert.equals('/var/lib/docker/volumes/nm/_data', app.mounts[1].source)
+    end)
+  end)
+
   describe('discover() — explicit binding', function()
     it('binds by compose_service', function()
       local explicit_cfg =
@@ -796,7 +969,97 @@ describe('rift.container', function()
 
         assert.is_nil(app)
         assert.equals('none', err.kind)
+        assert.truthy(err.message:find(':RiftInit <container>', 1, true))
       end)
+    end)
+
+    it("names a running container of another checkout when a worktree's stack is not up", function()
+      local scratch = scratch_dir()
+      local main, wt = scratch .. '/c-main', scratch .. '/c-feat'
+      local function git(dir, ...)
+        local result = vim.system({ 'git', '-C', dir, ... }):wait()
+        assert(result.code == 0, result.stderr)
+      end
+      vim.fn.mkdir(main, 'p')
+      git(main, 'init', '-q', '-b', 'main')
+      vim.fn.writefile({ 'services: {}' }, main .. '/compose.yml')
+      git(main, 'add', '.')
+      git(main, '-c', 'user.email=r@x.invalid', '-c', 'user.name=r', 'commit', '-q', '-m', 'i')
+      git(main, 'worktree', 'add', '-q', wt, '-b', 'feat')
+
+      local of_main = read_fixture('inspect_no_compose.json')
+        :gsub('/plain%-run', '/c-main-app-1')
+        :gsub('/Users/me/proj', main)
+      local real_system = vim.system
+      local restore = stub_docker({
+        { match = is_compose_ps, stdout = '' },
+        { match = is_ps, stdout = '6c7d8e9f0a1b\n' },
+        { match = is_inspect, stdout = of_main },
+      })
+      local stubbed = vim.system
+      vim.system = function(argv, ...)
+        if argv[1] == 'git' then
+          return real_system(argv, ...)
+        end
+        return stubbed(argv, ...)
+      end
+
+      local app, err = container.discover(cfg, wt)
+      restore()
+      vim.fn.delete(scratch, 'rf')
+
+      assert.is_nil(app)
+      assert.equals('none', err.kind)
+      assert.truthy(err.message:find('`c-main-app-1` runs another checkout', 1, true))
+      assert.truthy(err.message:find('`:RiftInit c-main-app-1` binds it', 1, true))
+    end)
+
+    it("never names rift's own containers as another checkout's app", function()
+      local scratch = scratch_dir()
+      local main, wt = scratch .. '/c-main', scratch .. '/c-feat'
+      local function git(dir, ...)
+        local result = vim.system({ 'git', '-C', dir, ... }):wait()
+        assert(result.code == 0, result.stderr)
+      end
+      vim.fn.mkdir(main, 'p')
+      git(main, 'init', '-q', '-b', 'main')
+      vim.fn.writefile({ 'services: {}' }, main .. '/compose.yml')
+      git(main, 'add', '.')
+      git(main, '-c', 'user.email=r@x.invalid', '-c', 'user.name=r', 'commit', '-q', '-m', 'i')
+      git(main, 'worktree', 'add', '-q', wt, '-b', 'feat')
+
+      -- A Neovim open in the main checkout: its gopls mounts that checkout
+      -- at its host path, as every tooling container does.
+      local app = vim.json.decode(read_fixture('inspect_no_compose.json'))[1]
+      app.Name = '/c-main-app-1'
+      app.Mounts[1].Source = main
+      local tooling = vim.deepcopy(app)
+      tooling.Id = 'bbb'
+      tooling.Name = '/rift-c-main-gopls-4242-ab12'
+      tooling.Config.Labels = { ['rift.kind'] = 'lsp', ['rift.project'] = main }
+      tooling.Mounts = { { Type = 'bind', Source = main, Destination = main, RW = true } }
+
+      local real_system = vim.system
+      local restore = stub_docker({
+        { match = is_compose_ps, stdout = '' },
+        { match = is_ps, stdout = 'bbb\n6c7d8e9f0a1b\n' },
+        { match = is_inspect, stdout = vim.json.encode({ tooling, app }) },
+      })
+      local stubbed = vim.system
+      vim.system = function(argv, ...)
+        if argv[1] == 'git' then
+          return real_system(argv, ...)
+        end
+        return stubbed(argv, ...)
+      end
+
+      local found, err = container.discover(cfg, wt)
+      restore()
+      vim.fn.delete(scratch, 'rf')
+
+      assert.is_nil(found)
+      assert.truthy(err.message:find('`c-main-app-1` runs another checkout', 1, true))
+      assert.is_nil(err.message:find('rift-c-main-gopls', 1, true), err.message)
     end)
 
     it('returns kind = "stopped" when no service is running', function()
@@ -881,6 +1144,29 @@ describe('rift.container', function()
       end
     )
 
+    it("binds the app, not rift's own containers that mount the project too", function()
+      local root = '/Users/me/proj'
+      -- Another Neovim already serves this project: its tooling container
+      -- mounts the project at its host path.
+      local app = vim.json.decode(read_fixture('inspect_no_compose.json'))[1]
+      local tooling = vim.deepcopy(app)
+      tooling.Id = 'bbb'
+      tooling.Name = '/rift-proj-pyright-4242-ab12'
+      tooling.Config.Labels = { ['rift.kind'] = 'lsp', ['rift.project'] = root }
+      tooling.Mounts = { { Type = 'bind', Source = root, Destination = root, RW = true } }
+      local restore = stub_docker({
+        { match = is_ps, stdout = 'bbb\n6c7d8e9f0a1b\n' },
+        { match = is_inspect, stdout = vim.json.encode({ tooling, app }) },
+        PLATFORM_HANDLER,
+      })
+
+      local found, err = container.discover(cfg, root)
+      restore()
+
+      assert.is_nil(err)
+      assert.equals('plain-run', found.name)
+    end)
+
     it('returns kind = "none" when no running container mounts root', function()
       local root = '/Users/me/somewhere-else'
       local restore = stub_docker({
@@ -955,20 +1241,100 @@ describe('rift.container', function()
   end)
 
   describe('shareable()', function()
-    it('returns nil for a path under a default Docker Desktop shared prefix', function()
-      if vim.fn.has('linux') == 1 then
-        return -- Linux always ok; the shared-prefix check doesn't apply
+    local original_has
+
+    before_each(function()
+      -- The check is macOS's: Linux has no VM in the way.
+      original_has = vim.fn.has
+      vim.fn.has = function(feature)
+        if feature == 'linux' then
+          return 0
+        end
+        return original_has(feature)
       end
-      assert.is_nil(container.shareable('/Users/me/proj'))
     end)
 
-    it('returns a warning for a path outside the shared prefixes', function()
-      if vim.fn.has('linux') == 1 then
-        return
+    after_each(function()
+      vim.fn.has = original_has
+    end)
+
+    it('returns nil for a path under a default Docker Desktop shared prefix', function()
+      assert.is_nil(container.shareable('/Users/me/proj', 'docker-desktop'))
+    end)
+
+    it("warns about a path outside Docker Desktop's shared prefixes", function()
+      local warning = container.shareable('/opt/proj', 'docker-desktop')
+      assert.is_truthy(warning:find('/opt/proj', 1, true))
+      assert.is_truthy(warning:find('Docker Desktop', 1, true))
+    end)
+
+    it("warns about a path outside colima's home directory mount", function()
+      local home = vim.uv.os_homedir()
+      assert.is_nil(container.shareable(home .. '/proj', 'colima'))
+      assert.is_truthy(container.shareable('/opt/proj', 'colima'):find('--mount', 1, true))
+    end)
+
+    it(
+      'guesses nothing for OrbStack, which shares the whole Mac, or an engine it cannot name',
+      function()
+        assert.is_nil(container.shareable('/opt/proj', 'orbstack'))
+        assert.is_nil(container.shareable('/opt/proj', nil))
       end
-      local warning = container.shareable('/opt/proj')
-      assert.is_not_nil(warning)
-      assert.is_true(warning:find('/opt/proj', 1, true) ~= nil)
+    )
+
+    it('is nil on Linux whatever the engine', function()
+      vim.fn.has = original_has
+      if vim.fn.has('linux') == 1 then
+        assert.is_nil(container.shareable('/opt/proj', 'docker-desktop'))
+      end
+    end)
+  end)
+
+  describe('share_warning()', function()
+    local original_has, linux
+
+    before_each(function()
+      original_has = vim.fn.has
+      vim.fn.has = function(feature)
+        if feature == 'linux' then
+          return linux and 1 or 0
+        end
+        return original_has(feature)
+      end
+    end)
+
+    after_each(function()
+      vim.fn.has = original_has
+    end)
+
+    it('asks the daemon nothing on Linux, which has no VM to share into', function()
+      linux = true
+      -- No handlers: any docker call fails the test.
+      local restore = stub_docker({})
+      local ok, warning = pcall(container.share_warning, cfg, '/opt/proj')
+      restore()
+
+      assert.is_true(ok, tostring(warning))
+      assert.is_nil(warning)
+    end)
+
+    it('judges the path by the engine the daemon names elsewhere', function()
+      linux = false
+      local restore = stub_docker({
+        {
+          match = function(argv)
+            return argv[2] == 'info'
+          end,
+          stdout = 'Docker Desktop\tdocker-desktop\n',
+        },
+      })
+      local warning = container.share_warning(
+        { docker = { bin = 'docker-share-warning', args = {} } },
+        '/opt/proj'
+      )
+      restore()
+
+      assert.is_truthy(warning:find('Docker Desktop', 1, true))
     end)
   end)
 end)

@@ -27,6 +27,13 @@ js_volume="${RIFT_IT_JS_VOLUME:-rift-it-js-node-modules}"
 ts_image="${RIFT_IT_TS_IMAGE:-rift-it-ts5-img}"
 ts_container="${RIFT_IT_TS_CONTAINER:-rift-it-ts5-app}"
 ts_volume="${RIFT_IT_TS_VOLUME:-rift-it-ts5-node-modules}"
+pnpm_image="${RIFT_IT_PNPM_IMAGE:-rift-it-pnpm-img}"
+pnpm_container="${RIFT_IT_PNPM_CONTAINER:-rift-it-pnpm-app}"
+pnpm_root_volume="${RIFT_IT_PNPM_ROOT_VOLUME:-rift-it-pnpm-node-modules}"
+pnpm_a_volume="${RIFT_IT_PNPM_A_VOLUME:-rift-it-pnpm-a-node-modules}"
+
+py_musl_image="${RIFT_IT_PY_MUSL_IMAGE:-rift-it-py-musl-img}"
+py_musl_container="${RIFT_IT_PY_MUSL_CONTAINER:-rift-it-py-musl}"
 
 docker build -q -t "$image" -f "$here/Dockerfile" "$here" >/dev/null
 docker rm -f "$container" >/dev/null 2>&1 || true
@@ -132,3 +139,35 @@ docker run -d --init --name "$ts_container" \
   "$ts_image" sleep infinity >/dev/null
 
 echo "$ts_container is up (image $ts_image, node_modules on volume $ts_volume)"
+
+# A pnpm workspace: the root's `node_modules` and the package's each on a
+# volume of their own, the usual compose shape for a monorepo. The nested
+# one is the point -- `packages/a`'s dependencies resolve only through it,
+# so the server needs it at its host path too.
+docker build -q -t "$pnpm_image" -f "$here/Dockerfile.pnpm" "$here/pnpmfixture" >/dev/null
+docker rm -f "$pnpm_container" >/dev/null 2>&1 || true
+for volume in "$pnpm_root_volume" "$pnpm_a_volume"; do
+  docker volume rm "$volume" >/dev/null 2>&1 || true
+  docker volume create "$volume" >/dev/null
+done
+
+docker run -d --init --name "$pnpm_container" \
+  -v "$here/pnpmfixture:/src" \
+  -v "$pnpm_root_volume:/src/node_modules" \
+  -v "$pnpm_a_volume:/src/packages/a/node_modules" \
+  -w /src \
+  "$pnpm_image" sleep infinity >/dev/null
+
+echo "$pnpm_container is up (image $pnpm_image, node_modules on volumes $pnpm_root_volume and $pnpm_a_volume)"
+
+# A musl Python image without libstdc++, as `python:*-alpine` ships. rift's
+# Node cannot run there, so the Node servers are refused, while `ty`, a
+# static binary, attaches.
+docker build -q -t "$py_musl_image" -f "$here/Dockerfile.py-musl" "$here" >/dev/null
+docker rm -f "$py_musl_container" >/dev/null 2>&1 || true
+
+docker run -d --init --name "$py_musl_container" \
+  -v "$here/pymuslfixture:/app" -w /app \
+  "$py_musl_image" sleep infinity >/dev/null
+
+echo "$py_musl_container is up (image $py_musl_image)"

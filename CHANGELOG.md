@@ -4,6 +4,53 @@ All notable changes to rift.nvim are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/).
 
+## [0.1.17] - 2026-12-15
+
+### Added
+
+- rift tells you when a Go project's modules are downloaded on every
+  start, the same way it already does for Rust's crates. When `go.mod`
+  names modules the image's module cache lacks, and there is no vendor
+  directory and no module cache on a volume of the app, gopls fetches
+  them into each throwaway container on every start and cannot load the
+  workspace offline. rift now probes once per image, `go.mod` and
+  `go.sum`, and says so at connect and in `:checkhealth rift.lsp`, with
+  the fixes: the module cache on a named volume, or `go mod download` in
+  the app and `:RiftSnapshot`.
+- `:checkhealth rift` tells Docker Desktop, OrbStack and colima apart
+  instead of assuming Docker Desktop. Each engine gets its own memory
+  setting and shared-path check, and on macOS a probe reports how the
+  project reaches the engine's VM, with a warning for gRPC FUSE and a
+  comparison against OrbStack's share. See `:h rift-macos-performance`.
+
+### Fixed
+
+- `:RiftInit` in a git worktree no longer stops at "no compose services
+  found for this project" with no way forward. compose names the project
+  after the directory, so a worktree found none of the main checkout's
+  services although its app container, bindable since 0.1.16, was running
+  all along. The message now says to start the stack or bind a running
+  container, and in a worktree also names each container that mounts
+  another checkout of the repository, with the command to bind it.
+- rust-analyzer's glibc and musl builds no longer share one link. A
+  connect to a project on the other C library moved it, so a
+  rust-analyzer of the first project that restarted afterward ran a build
+  it could not exec. Each C library now has its own link,
+  rust-analyzer-gnu and rust-analyzer-musl, and a connect only ever moves
+  its own.
+- A bind mount whose source is spelled differently from the project path
+  -- for example a stack started from `~/Projects/app` while the
+  directory is `~/projects/app` on disk -- is now matched. Discovery
+  compared compose's spelling against the on-disk path Neovim uses and
+  missed the mount, so go-to-definition answered with the container path
+  instead of the host one. Each bind source is now resolved the same way
+  `getcwd()` is before the comparison. A project opened through a
+  symlinked directory is matched the same way.
+- `:RiftInit` no longer offers rift's own server containers as the app to
+  bind. They mount the project at its host path too, so with servers
+  running, discovery could list them next to the app, or ask you to pick
+  between them.
+
 ## [0.1.16] - 2026-11-20
 
 ### Fixed
@@ -415,6 +462,7 @@ committed file in your project changes.
 - Docker on this machine: Docker Engine, Docker Desktop or colima. A remote
   Docker engine is refused, and Podman is not supported.
 
+[0.1.17]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.17
 [0.1.16]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.16
 [0.1.15]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.15
 [0.1.14]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.14

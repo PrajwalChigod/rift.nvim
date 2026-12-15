@@ -144,6 +144,11 @@ describe('rift.health', function()
       return resolved_app, resolve_err
     end
 
+    -- The file-sharing probe finds no `cat` unless a test says otherwise.
+    run.probe = function()
+      return nil, 'missing', 127
+    end
+
     run.cache_dir = function()
       return cache
     end
@@ -219,6 +224,40 @@ describe('rift.health', function()
 
     it('is nil when nothing is shared', function()
       assert.is_nil(health.covering({}, '/Users/me/proj'))
+    end)
+  end)
+
+  describe('share_type()', function()
+    local MOUNTS = table.concat({
+      'overlay / overlay rw,relatime 0 0',
+      'mac /Users/me/proj virtiofs rw,relatime 0 0',
+      'grpcfuse /Users/me/my\\040proj fuse.grpcfuse rw,nosuid 0 0',
+      '/dev/vda1 /opt/rift ext4 ro 0 0',
+      'console=hvc0 sailor.x=1',
+    }, '\n')
+
+    it("names the filesystem of the project's own mount", function()
+      assert.equals('virtiofs', health.share_type(MOUNTS, '/Users/me/proj'))
+    end)
+
+    it('reads the octal escapes /proc/mounts writes for a space', function()
+      assert.equals('fuse.grpcfuse', health.share_type(MOUNTS, '/Users/me/my proj'))
+    end)
+
+    it('is nil for a path nothing mounts, and for a parent of a mount', function()
+      assert.is_nil(health.share_type(MOUNTS, '/Users/me'))
+      assert.is_nil(health.share_type('', '/Users/me/proj'))
+    end)
+  end)
+
+  describe('docker_vmm()', function()
+    it("recognises Docker VMM's kernel command line by its sailor parameters", function()
+      assert.is_true(health.docker_vmm('console=hvc0 sailor.foo=bar virtiofs.poll_us=200'))
+    end)
+
+    it('is false for any other kernel', function()
+      assert.is_false(health.docker_vmm('init=/opt/orb/vinit console=hvc0 quiet'))
+      assert.is_false(health.docker_vmm('mysailor.x=1'))
     end)
   end)
 
@@ -484,6 +523,8 @@ describe('rift.health', function()
 
       it("says what it means for a Rust project's cargo check on Docker Desktop", function()
         on_docker_desktop()
+        docker_responses.info =
+          { '/usr/bin/docker-init\t8214155264\t8\tDocker Desktop\tdocker-desktop\n', 0 }
         assert.is_true(config.save(root, bound_config({ languages = { enabled = { 'rust' } } })))
 
         health.check()
@@ -491,7 +532,29 @@ describe('rift.health', function()
         local note = matching("rust%-analyzer's `cargo check` runs within those 7%.7 GiB")
         assert.equals(1, #note)
         assert.equals('info', note[1].level)
-        assert.is_truthy(note[1].msg:find('Resources → Memory', 1, true))
+        assert.is_truthy(
+          note[1].msg:find('Docker Desktop → Settings → Resources → Memory', 1, true)
+        )
+      end)
+
+      it("names each engine's own memory setting, and none it cannot name", function()
+        on_docker_desktop()
+        assert.is_true(config.save(root, bound_config({ languages = { enabled = { 'rust' } } })))
+        local function advice_for(os_name, name)
+          docker_responses.info = {
+            string.format('/usr/bin/docker-init\t8214155264\t8\t%s\t%s\n', os_name, name),
+            0,
+          }
+          report = {}
+          health.check()
+          return matching('cargo check')[1].msg
+        end
+
+        assert.is_truthy(advice_for('OrbStack', 'orbstack'):find('OrbStack → Settings', 1, true))
+        assert.is_truthy(advice_for('Ubuntu 24.04 LTS', 'colima'):find('--memory', 1, true))
+        local other = advice_for('Ubuntu 24.04 LTS', 'buildbox')
+        assert.is_truthy(other:find("the memory of docker's VM", 1, true))
+        assert.is_nil(other:find('Docker Desktop', 1, true))
       end)
 
       it('says nothing of the kind for another language, or on Linux', function()
@@ -683,19 +746,126 @@ describe('rift.health', function()
       )
     end)
 
-    it('names a synchronized file share the project sits on', function()
-      assert.is_true(config.save(root, bound_config()))
-      vim.fn.writefile({
-        vim.json.encode({ SynchronizedDirectories = { vim.fs.normalize(root) } }),
-      }, root .. '/settings-store.json')
+    describe("the engine's VM, on macOS", function()
+      local probes
 
-      health.check()
-
-      if vim.fn.has('linux') == 1 then
-        assert.same({}, matching('synchronized file share'))
-      else
-        assert.equals(1, #matching('on the synchronized file share'))
+      --- `docker info` as `engine` answers it, on a Mac.
+      local function on_mac(os_name, name)
+        vim.fn.has = function(feature)
+          if feature == 'linux' then
+            return 0
+          end
+          return originals.has(feature)
+        end
+        docker_responses.info = {
+          string.format('/usr/bin/docker-init\t8214155264\t8\t%s\t%s\n', os_name, name),
+          0,
+        }
       end
+
+      --- The probe answers `/proc/mounts` with the project on `fstype`, then
+      --- `cmdline`.
+      local function shared_over(fstype, cmdline)
+        run.probe = function(_, _, _, entrypoint, args)
+          probes[#probes + 1] = { entrypoint = entrypoint, args = args }
+          return string.format(
+            'overlay / overlay rw 0 0\nshare %s %s rw 0 0\n%s\n',
+            root:gsub(' ', '\\040'),
+            fstype,
+            cmdline or 'console=hvc0'
+          ),
+            nil,
+            0
+        end
+      end
+
+      before_each(function()
+        probes = {}
+        assert.is_true(config.save(root, bound_config()))
+      end)
+
+      it('names a synchronized file share the project sits on, on Docker Desktop', function()
+        on_mac('Docker Desktop', 'docker-desktop')
+        vim.fn.writefile({
+          vim.json.encode({ SynchronizedDirectories = { vim.fs.normalize(root) } }),
+        }, root .. '/settings-store.json')
+
+        health.check()
+
+        assert.equals(1, #matching('on the synchronized file share'))
+      end)
+
+      it('warns about gRPC FUSE, with the measured cost and the setting that fixes it', function()
+        on_mac('Docker Desktop', 'docker-desktop')
+        shared_over('fuse.grpcfuse')
+
+        health.check()
+
+        local warning = matching('over gRPC FUSE')
+        assert.equals(1, #warning)
+        assert.equals('warn', warning[1].level)
+        assert.is_truthy(warning[1].msg:find('3.5-4x slower than VirtioFS', 1, true))
+        assert.is_truthy(warning[1].advice[1]:find('VirtioFS', 1, true))
+        assert.same({ entrypoint = 'cat', args = { '/proc/mounts', '/proc/cmdline' } }, probes[1])
+      end)
+
+      it(
+        "says what Docker VMM trades, and points a Docker Desktop user at OrbStack's numbers",
+        function()
+          on_mac('Docker Desktop', 'docker-desktop')
+          shared_over('fakeowner', 'console=hvc0 sailor.x=1')
+
+          health.check()
+
+          assert.equals(1, #matching('runs on Docker VMM'))
+          assert.equals(1, #matching('over fakeowner$'))
+          assert.equals(1, #matching("OrbStack's file sharing measured 2%-3x faster"))
+          -- The figures of the table it points at, `:h rift-macos-performance`.
+          assert.equals(1, #matching('2%.2%-2%.5 s instead of 6%.9%-7%.2 s'))
+          assert.same({}, lines('error'))
+        end
+      )
+
+      it('says nothing about Docker Desktop on OrbStack, and names the share it uses', function()
+        on_mac('OrbStack', 'orbstack')
+        shared_over('virtiofs', 'console=hvc0 sailor.x=1')
+
+        health.check()
+
+        assert.equals(1, #matching('^engine: OrbStack$'))
+        assert.equals(1, #matching("reaches docker's VM over virtiofs"))
+        assert.same({}, matching('Docker Desktop'))
+        assert.same({}, matching('synchronized file share'))
+        assert.same({}, matching('Docker VMM'))
+      end)
+
+      it('says the share was not checked when the image has no cat', function()
+        on_mac('OrbStack', 'orbstack')
+
+        health.check()
+
+        assert.equals(1, #matching('not checked: the image has no `cat`'))
+      end)
+
+      it('runs no probe against a remote daemon', function()
+        on_mac('Docker Desktop', 'docker-desktop')
+        shared_over('virtiofs')
+        remote_message = 'rift: the docker engine at ssh://box is remote'
+
+        health.check()
+
+        assert.same({}, probes)
+      end)
+
+      it('runs none of it on Linux', function()
+        shared_over('ext4')
+
+        if vim.fn.has('linux') == 1 then
+          health.check()
+          assert.same({}, probes)
+          assert.same({}, matching('synchronized file share'))
+        end
+      end)
     end)
   end)
 end)

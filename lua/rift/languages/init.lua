@@ -17,6 +17,7 @@
 --- guessed host-side -- it comes out of the toolchain's own mouth, through
 --- `run.probe`.
 local async = require('rift.async')
+local path = require('rift.path')
 
 local M = {}
 
@@ -68,6 +69,24 @@ function M.env(app, key)
     end
   end
   return found
+end
+
+--- Whether a volume or bind of the app holds `p`: a throwaway container
+--- gets it through `--volumes-from`, and what a server writes there stays.
+---@param app table from `container.inspect`
+---@param p string
+---@return boolean
+function M.on_a_mount(app, p)
+  for _, m in ipairs(app.mounts or {}) do
+    if
+      (m.type == 'volume' or m.type == 'bind')
+      and type(m.destination) == 'string'
+      and path.under(p, m.destination)
+    then
+      return true
+    end
+  end
+  return false
 end
 
 --- Resolutions for this session, keyed

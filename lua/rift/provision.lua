@@ -885,16 +885,35 @@ function M.link(link, target)
   return true, nil
 end
 
---- Link `bin/<platform>/<bin>` at `found`, an executable somewhere under
---- the mount, and make it executable for whatever user the container runs
---- as. The last step of every kind that delivers one binary at the mount
---- root (`static_binary`, `go_install`).
+--- The name of the shared link `latest` of a one-binary kind runs from,
+--- under the mount root: the descriptor's `bin`, or `<bin>-<libc>` for a
+--- libc-sensitive build.
+---
+--- Neither of rust-analyzer's builds runs on the other's image. With one
+--- link, a connect to a project on the other C library moved it, and a
+--- server of this project that started again afterwards could not exec. So
+--- each C library has a link of its own, as Node has (`provision/node.lua`),
+--- and a connect only ever moves its own.
+---@param ctx rift.provision.Ctx
+---@return string
+function M.link_name(ctx)
+  local desc = ctx.descriptor
+  if desc.libc_sensitive then
+    return desc.bin .. '-' .. M.libc(ctx.cfg, ctx.app, ctx.root)
+  end
+  return desc.bin
+end
+
+--- Link `bin/<platform>/<link_name>` at `found`, an executable somewhere
+--- under the mount, and make it executable for whatever user the container
+--- runs as. The last step of every kind that delivers one binary at the
+--- mount root (`static_binary`, `go_install`).
 ---@param ctx rift.provision.Ctx
 ---@param found string absolute path inside `ctx.bin_dir`
 ---@return string? link
 ---@return string? err
 function M.install_bin(ctx, found)
-  local link = ctx.bin_dir .. '/' .. ctx.descriptor.bin
+  local link = ctx.bin_dir .. '/' .. M.link_name(ctx)
   local relative = found:sub(#ctx.bin_dir + 2)
   vim.uv.fs_chmod(found, 493) -- 0755
   local ok, err = M.link(link, relative)
@@ -1165,7 +1184,7 @@ end
 --- Every project on the machine runs whatever it points at, which is why
 --- only `latest` may move it. A kind whose entrypoint is not at the mount
 --- root says where it is (`npm_binary`, `release_dir`); the rest put it
---- there under the descriptor's `bin`.
+--- there under `link_name`.
 ---@param ctx rift.provision.Ctx
 ---@param kind table
 ---@return string
@@ -1173,7 +1192,7 @@ local function link_for(ctx, kind)
   if type(kind.host_bin) == 'function' then
     return kind.host_bin(ctx.bin_dir, ctx.descriptor)
   end
-  return ctx.bin_dir .. '/' .. ctx.descriptor.bin
+  return ctx.bin_dir .. '/' .. M.link_name(ctx)
 end
 
 --- Make sure `adapter`'s artifact is in the cache for `app`'s platform and
@@ -1215,7 +1234,7 @@ function M.ensure(cfg, app, adapter, opts)
   end
 
   -- Not the shared link: a pin, running from its own versioned directory,
-  -- or a runtime with a link per C library (`js_bundle`'s Node).
+  -- or `js_bundle`'s Node, a runtime with a link per C library.
   if vim.fs.normalize(host_bin) ~= vim.fs.normalize(link_for(ctx, kind)) then
     return M.container_path(ctx, host_bin), nil, extra
   end
@@ -1228,7 +1247,7 @@ function M.ensure(cfg, app, adapter, opts)
     return kind.server_bin(ctx.descriptor), nil, extra
   end
 
-  return M.RIFT_BIN .. '/' .. ctx.descriptor.bin, nil, extra
+  return M.RIFT_BIN .. '/' .. M.link_name(ctx), nil, extra
 end
 
 --- rift's own Node for `app`'s platform and C library, by its in-container

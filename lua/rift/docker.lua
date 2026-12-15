@@ -301,19 +301,33 @@ function M.available(cfg)
   return code == 0, vim.trim(out), vim.trim(stderr)
 end
 
+--- What picks the daemon: the binary, its args (`docker.args` may name a
+--- context), and the two variables the CLI reads, `DOCKER_HOST` and
+--- `DOCKER_CONTEXT`. What rift learns about a daemon is kept per key.
+---@param cfg table
+---@return string
+local function daemon_key(cfg)
+  return table.concat({
+    cfg.docker.bin,
+    table.concat(cfg.docker.args, ' '),
+    vim.env.DOCKER_HOST or '',
+    vim.env.DOCKER_CONTEXT or '',
+  }, '\0')
+end
+
 local endpoints = {}
 
 --- Where the CLI's daemon is: `DOCKER_HOST` when set, else the current
 --- context's endpoint. `''` when neither says (a CLI without contexts, such
 --- as podman's, reaches its default socket).
 ---
---- Asked once per binary, args and `DOCKER_HOST`: `docker.args` may pick a
---- context, and a session's servers all run against the answer it got first.
+--- Asked once per `daemon_key`: a session's servers all run against the
+--- answer it got first.
 ---@param cfg table
 ---@return string endpoint
 function M.endpoint(cfg)
   local host = vim.env.DOCKER_HOST
-  local key = table.concat({ cfg.docker.bin, table.concat(cfg.docker.args, ' '), host or '' }, '\0')
+  local key = daemon_key(cfg)
   if endpoints[key] then
     return endpoints[key]
   end
@@ -354,6 +368,54 @@ function M.remote(cfg)
       .. 'checkout on that host with a Neovim running there.',
     host
   )
+end
+
+--- Which desktop engine a daemon is, from what `docker info` says about
+--- itself: its `OperatingSystem` and `Name`. `docker-desktop`, `orbstack`,
+--- `colima`, or nil for anything else -- a native engine, rootless docker,
+--- podman -- which has no VM of its own to give advice about.
+---@param os_name string? `{{.OperatingSystem}}`
+---@param name string? `{{.Name}}`
+---@return string?
+function M.engine_of(os_name, name)
+  os_name, name = os_name or '', name or ''
+  if os_name == 'Docker Desktop' or name == 'docker-desktop' then
+    return 'docker-desktop'
+  end
+  if os_name == 'OrbStack' or name == 'orbstack' then
+    return 'orbstack'
+  end
+  -- A colima profile other than the default is `colima-<profile>`.
+  if name == 'colima' or name:match('^colima%-') then
+    return 'colima'
+  end
+  return nil
+end
+
+local engines = {}
+
+--- `engine_of` for the daemon `cfg` reaches. Asked once per `daemon_key`,
+--- like `endpoint`; nil when the daemon does not answer.
+--- Only an answer is kept: an engine still starting when Neovim did is
+--- asked again next time.
+---@param cfg table
+---@return string?
+function M.engine(cfg)
+  local key = daemon_key(cfg)
+  if engines[key] == nil then
+    local out, code = M.run(
+      cfg,
+      { 'info', '--format', '{{.OperatingSystem}}\t{{.Name}}' },
+      { timeout = 5000 }
+    )
+    if code ~= 0 then
+      return nil
+    end
+    -- Not trimmed whole: an empty first field would take the second's place.
+    local fields = vim.split((out or ''):gsub('%s+$', ''), '\t', { plain = true })
+    engines[key] = M.engine_of(vim.trim(fields[1] or ''), vim.trim(fields[2] or '')) or false
+  end
+  return engines[key] or nil
 end
 
 return M
