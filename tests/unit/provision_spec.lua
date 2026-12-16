@@ -609,14 +609,27 @@ describe('rift.provision', function()
       assert.equals('/opt/rift/ty-musl', bin)
     end)
 
-    it('accepts a binary the developer placed by hand', function()
+    it("never runs a binary placed by hand at a libc-sensitive server's plain name", function()
+      -- rift owns `bin/<platform>/`; a pin is how to choose a version. A
+      -- regular file names no C library, so it is not adopted either.
+      local sensitive = vim.deepcopy(ADAPTER)
+      sensitive.provision.libc_sensitive = true
       vim.fn.mkdir(cache .. '/bin/linux-arm64', 'p')
       vim.fn.writefile({ 'bin' }, cache .. '/bin/linux-arm64/ty')
+      local original_libc = provision.libc
+      provision.libc = function()
+        return 'gnu'
+      end
       vim.system = function(argv)
         error('unexpected vim.system call: ' .. table.concat(argv, ' '))
       end
 
-      assert.equals('/opt/rift/ty', provision.ensure(cfg(), APP, ADAPTER))
+      local bin, err = provision.ensure(cfg(), APP, sensitive, { dry_run = true })
+      provision.libc = original_libc
+
+      assert.is_nil(bin)
+      assert.is_truthy(err)
+      assert.is_nil(vim.uv.fs_lstat(cache .. '/bin/linux-arm64/ty-gnu'))
     end)
 
     it('runs a pinned version already extracted from its own directory, without network', function()
