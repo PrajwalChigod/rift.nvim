@@ -212,10 +212,12 @@ end
 function M.ensure(ctx)
   local desc, name = ctx.descriptor, ctx.adapter.name
 
-  -- Hot path. Whatever is at the link -- our symlink or a binary the
-  -- developer placed by hand -- is what the container will run; a
-  -- libc-sensitive one's link names this image's C library. A pin runs the
-  -- version it names, wherever that version already is.
+  -- Hot path. The link rift made is what the container will run; a
+  -- libc-sensitive one's link names this image's C library. rift owns
+  -- `bin/<platform>/`: a binary placed there by hand is not supported, and
+  -- one at a libc-sensitive server's plain name is never run. Choosing a
+  -- version is the pin's job. A pin runs the version it names, wherever
+  -- that version already is.
   if ctx.version == 'latest' then
     local link = link_of(ctx)
     if vim.fn.filereadable(link) == 1 then

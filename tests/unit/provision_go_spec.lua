@@ -375,6 +375,30 @@ describe('rift.provision.ensure(go_install)', function()
     assert.equals(after_first, #argvs, 'the hot path started a container')
   end)
 
+  it('looks for the link under the name it links it at', function()
+    -- `provision.link_name`, as `install_bin` uses: `<bin>-<libc>` for a
+    -- libc-sensitive build. gopls is not one; the next `go_install` server
+    -- may be.
+    local sensitive = vim.deepcopy(ADAPTER)
+    sensitive.provision.libc_sensitive = true
+    local original_libc = provision.libc
+    provision.libc = function()
+      return 'musl'
+    end
+    local argvs
+    argvs, restore = stub_build({ produce = true })
+
+    local first = provision.ensure(cfg(), APP, sensitive)
+    local after_first = #argvs
+    local second, err = provision.ensure(cfg(), APP, sensitive)
+    provision.libc = original_libc
+
+    assert.is_nil(err)
+    assert.equals('/opt/rift/gopls-musl', first)
+    assert.equals('/opt/rift/gopls-musl', second)
+    assert.equals(after_first, #argvs, 'the hot path missed its own link and built again')
+  end)
+
   it('runs a pinned version already in the cache from its own directory', function()
     local argvs
     argvs, restore = stub_build({ produce = true })

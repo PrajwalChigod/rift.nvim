@@ -478,6 +478,10 @@ adapters.lsp.overrides.<server>.version~
         needs the server and keeps running that one; |:RiftUpdate| is what
         moves it on.
 
+        rift manages its binaries folder (|rift-cache|): a server binary
+        placed there by hand is not supported. Pinning is how to choose a
+        version, and once installed a pin runs offline.
+
         Spell it the way the server's own source does: a GitHub release
         tag for `ty` and `ruff`, a dated one (`"2026-09-07"`) for
         `rust_analyzer`, a plain version for `clangd` (`"22.1.6"`), the
