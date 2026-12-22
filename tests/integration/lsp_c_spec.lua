@@ -38,6 +38,28 @@ local NATIVE_ARM64 = vim.trim(
 --- that mount: `/opt/rift/clangd` from the zip, `/opt/rift-llvm` on arm64.
 local PACKAGE = NATIVE_ARM64 and '/opt/rift-llvm' or '/opt/rift/clangd'
 
+--- The read-only mount the package is under: its own on arm64, rift's
+--- binaries folder from the zip. clangd reports its headers by their real
+--- path, so on x86_64 that is `/opt/rift/versions/…`, not the link.
+local MOUNT = NATIVE_ARM64 and '/opt/rift-llvm' or '/opt/rift'
+
+---@param cmd string[]
+---@return string? host the host side of `MOUNT`
+local function mount_source(cmd)
+  local source
+  for _, a in ipairs(cmd) do
+    source = a:match('^(.*):' .. vim.pesc(MOUNT) .. ':ro$') or source
+  end
+  return source
+end
+
+---@param cmd string[]
+---@return string? host the package's folder on the host
+local function package_dir(cmd)
+  local source = mount_source(cmd)
+  return source and (source .. PACKAGE:sub(#MOUNT + 1)) or nil
+end
+
 local ARM64_CONTAINER = os.getenv('RIFT_IT_C_ARM64_CONTAINER') or 'rift-it-c-arm64'
 
 ---@param cmd string[]
@@ -266,7 +288,7 @@ describe('rift integration (c, clangd)', function()
       'clangd is not entered from its package directory: ' .. vim.inspect(c.config.cmd)
     )
 
-    local package = assert(bind_source(c.config.cmd, PACKAGE), 'no ' .. PACKAGE .. ' mount')
+    local package = assert(package_dir(c.config.cmd), 'no ' .. MOUNT .. ' mount')
     assert.equals(1, vim.fn.executable(package .. '/bin/clangd'))
 
     -- The reason this is a directory kind at all: clangd resolves its
@@ -519,13 +541,9 @@ describe('rift integration (c, clangd)', function()
     -- Not in the app container either: it is part of the clangd package
     -- rift mounts, so `docker cp` from the app has nothing to give.
     local file = vim.uri_to_fname(location.uri or location.targetUri)
-    assert.is_truthy(
-      vim.startswith(file, PACKAGE .. '/'),
-      'expected a builtin header, got ' .. file
-    )
+    assert.is_truthy(vim.startswith(file, MOUNT .. '/'), 'expected a builtin header, got ' .. file)
 
-    local package = assert(bind_source(clangd().config.cmd, PACKAGE))
-    local host_copy = package .. file:sub(#PACKAGE + 1)
+    local host_copy = assert(mount_source(clangd().config.cmd)) .. file:sub(#MOUNT + 1)
 
     vim.lsp.util.show_document(location, 'utf-8', { focus = true })
     local header = vim.api.nvim_get_current_buf()
