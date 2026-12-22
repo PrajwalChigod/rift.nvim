@@ -102,6 +102,21 @@ docker run -d --platform linux/amd64 --init --name "$c_musl_container" \
 echo "$c_container is up (image $c_image, linux/amd64)"
 echo "$c_musl_container is up (image $c_musl_image)"
 
+# On an arm64 engine, an arm64 copy of the glibc fixture too: option A, LLVM's
+# arm64 clangd in an arm64 container (RIFT-11). An x86_64 engine has no use
+# for it, and may have no way to run it.
+c_arm64_image="${RIFT_IT_C_ARM64_IMAGE:-rift-it-c-arm64-img}"
+c_arm64_container="${RIFT_IT_C_ARM64_CONTAINER:-rift-it-c-arm64}"
+if [ "$(docker version --format '{{.Server.Arch}}')" = arm64 ]; then
+  docker build -q --platform linux/arm64 -t "$c_arm64_image" \
+    -f "$here/Dockerfile.c" "$here" >/dev/null
+  docker rm -f "$c_arm64_container" >/dev/null 2>&1 || true
+  docker run -d --platform linux/arm64 --init --name "$c_arm64_container" \
+    -v "$here/cfixture:/src" -w /src \
+    "$c_arm64_image" sleep infinity >/dev/null
+  echo "$c_arm64_container is up (image $c_arm64_image, linux/arm64)"
+fi
+
 # The JavaScript service, with `node_modules` on a **named volume** -- the
 # shape the whole JS suite exists to test. Docker populates an empty named
 # volume from the image's own content at that path, so the dependencies come
