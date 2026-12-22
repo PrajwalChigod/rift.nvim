@@ -462,6 +462,8 @@ describe('rift.provision js_bundle', function()
         { { source = '/cache/rt/e67eeead736f', dst = '/opt/rift-rt', readonly = true } },
         extra.mounts
       )
+      -- What the argv never names, recorded for :RiftCleanup (RIFT-62).
+      assert.same({ cache .. '/bin/linux-arm64/node-gnu' }, extra.uses)
       -- It asked rift's musl Node first, through the mount, in a probe.
       assert.equals(1, #probes)
       assert.equals('/opt/rift/node-musl', H.entrypoint(probes[1]))

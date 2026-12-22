@@ -326,6 +326,10 @@ local function through_runtime(ctx)
       args = { '--require', runtime.MOUNT .. '/' .. runtime.EXECPATH },
       mounts = { { source = rt, dst = runtime.MOUNT, readonly = true } },
       through_runtime = true,
+      -- The wrapper runs `node-gnu` from inside the runtime, where the
+      -- argv never names it: said here, so `:RiftCleanup` in another
+      -- project knows this one runs it (RIFT-62).
+      uses = { host_bin },
     }
 end
 
