@@ -881,10 +881,11 @@ Everything rift downloads or caches lives under `stdpath('cache')/rift/`:
                          gopls's file cache and Go's build cache (see
                          |rift-go|)
     index/<project>/     clangd's index (see |rift-c|)
-    bin/linux-arm64/rt/<digest>/
-                         rift's arm64 C runtime, mounted read-only at
-                         /opt/rift-rt, for LLVM's clangd on an arm64
-                         engine (see |rift-c|)
+    bin/<os>-<arch>/rt/<digest>/
+                         rift's own glibc runtime, mounted read-only at
+                         /opt/rift-rt: for LLVM's clangd on an arm64
+                         engine (see |rift-c|), and for rift's glibc Node
+                         in a musl image without libstdc++
     bin/linux-arm64/versions/clangd/llvm/<version>/
                          LLVM's arm64 clangd and its headers, mounted
                          read-only at /opt/rift-llvm
