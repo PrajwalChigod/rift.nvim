@@ -25,6 +25,15 @@ local path = require('rift.path')
 
 local M = {}
 
+--- The two refusals today's zip has, kept in one place: `asset` gives them,
+--- and `delivery` gives them for the hosts option D does not cover.
+local NO_ARM64_BUILD = 'clangd publishes no Linux %s build -- its only Linux asset is x86_64. '
+  .. "Run this project's container as linux/amd64 (Docker Desktop emulates it "
+  .. 'on Apple Silicon), or install clangd into the image yourself.'
+local NO_MUSL_BUILD = "clangd's official builds are glibc-linked and this image is "
+  .. 'musl-based (Alpine). Bind a glibc image -- the Debian variants of your base image -- '
+  .. 'or install clangd into the image yourself.'
+
 M.name = 'clangd'
 --- C first: it is the language module `lsp.attach` resolves against, and the
 --- two differ only in which compiler they ask the image about.
@@ -42,19 +51,10 @@ M.provision = {
   -- Linux build. `tag` is merged into the platform table by `asset_name`.
   asset = function(platform)
     if platform.arch_name ~= 'x86_64' then
-      return nil,
-        string.format(
-          'clangd publishes no Linux %s build -- its only Linux asset is x86_64. '
-            .. "Run this project's container as linux/amd64 (Docker Desktop emulates it "
-            .. 'on Apple Silicon), or install clangd into the image yourself.',
-          platform.arch_name
-        )
+      return nil, NO_ARM64_BUILD:format(platform.arch_name)
     end
     if platform.libc == 'musl' then
-      return nil,
-        "clangd's official builds are glibc-linked and this image is musl-based (Alpine). "
-          .. 'Bind a glibc image -- the Debian variants of your base image -- or install '
-          .. 'clangd into the image yourself.'
+      return nil, NO_MUSL_BUILD
     end
     return string.format('clangd-linux-%s.zip', platform.tag)
   end,
@@ -131,6 +131,39 @@ end
 ---@return string
 function M.index_dir(root)
   return c.index_dir(root)
+end
+
+--- Which clangd a host and image get (RIFT-11, option D). Pure: the engine's
+--- architecture comes from `docker.engine_arch`, the image's from
+--- `provision.platform` plus its C library.
+---
+--- | engine | image              | delivery                                  |
+--- |--------|--------------------|-------------------------------------------|
+--- | amd64  | amd64, glibc       | `zip`: clangd/clangd's x86_64 zip          |
+--- | amd64  | musl, or arm64     | refused, as today                         |
+--- | arm64  | any arch, any libc | `llvm`: LLVM's arm64 clangd, rift runtime |
+---
+--- On an arm64 engine the image does not matter: an amd64 container's
+--- processes are emulated, but the kernel is arm64, so an arm64 clangd runs
+--- in it natively (D), and in an arm64 container it simply is native (A).
+--- The runtime makes the image's C library irrelevant to clangd itself.
+--- An unknown engine architecture keeps today's behaviour, chosen by the
+--- image alone.
+---@param engine_arch string? `amd64`, `arm64`, or nil when unknown
+---@param platform { arch: string, arch_name: string, libc: string? }
+---@return 'zip'|'llvm'|nil delivery
+---@return string? err why the image is refused
+function M.delivery(engine_arch, platform)
+  if engine_arch == 'arm64' then
+    return 'llvm'
+  end
+  if platform.arch ~= 'amd64' then
+    return nil, NO_ARM64_BUILD:format(platform.arch_name)
+  end
+  if platform.libc == 'musl' then
+    return nil, NO_MUSL_BUILD
+  end
+  return 'zip'
 end
 
 return M

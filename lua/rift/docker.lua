@@ -418,4 +418,45 @@ function M.engine(cfg)
   return engines[key] or nil
 end
 
+--- The CPU architecture a `docker version` answer names, in Docker's own
+--- spelling (`amd64`, `arm64`), or nil for anything rift has no build for.
+--- Engines report Go's GOARCH; the kernel's spelling is accepted too.
+---@param raw string?
+---@return string?
+function M.arch_of(raw)
+  raw = vim.trim(raw or ''):lower()
+  if raw == 'amd64' or raw == 'x86_64' then
+    return 'amd64'
+  end
+  if raw == 'arm64' or raw == 'aarch64' then
+    return 'arm64'
+  end
+  return nil
+end
+
+local engine_archs = {}
+
+--- The architecture of the daemon's own CPU: what a container runs natively,
+--- whatever platform its image was built for. On Apple Silicon this is
+--- `arm64` even for the `linux/amd64` containers rift advises, which is why
+--- the native clangd (RIFT-11) chooses by it and not by the image.
+---
+--- One `docker version` per `daemon_key` per session, like `engine`; only an
+--- answer is kept, so an engine still starting is asked again next time.
+--- nil when the daemon does not answer or names an architecture rift has no
+--- build for.
+---@param cfg table
+---@return string? arch `amd64` or `arm64`
+function M.engine_arch(cfg)
+  local key = daemon_key(cfg)
+  if engine_archs[key] == nil then
+    local out, code = M.run(cfg, { 'version', '--format', '{{.Server.Arch}}' }, { timeout = 5000 })
+    if code ~= 0 then
+      return nil
+    end
+    engine_archs[key] = M.arch_of(out) or false
+  end
+  return engine_archs[key] or nil
+end
+
 return M
