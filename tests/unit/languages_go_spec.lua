@@ -228,6 +228,8 @@ describe('rift.languages.go', function()
       code = 1,
       stderr = 'go: github.com/pkg/errors@v0.9.1: module lookup disabled by GOPROXY=off\n',
     }
+    -- What the image's `go env` reports: where its module cache is.
+    local GO_ENV = { entrypoint = 'go', arg = 'env', stdout = GO_JSON }
     local GOPATH_APP = vim.tbl_extend('force', APP, {
       env = { 'PATH=/usr/local/go/bin:/usr/bin:/bin', 'GOPATH=/go' },
     })
@@ -237,6 +239,13 @@ describe('rift.languages.go', function()
       return vim.tbl_filter(function(call)
         return entrypoint(call.argv) == 'go'
       end, calls)
+    end
+
+    --- The `go mod download` probes among `calls`.
+    local function download_calls(calls)
+      return vim.tbl_filter(function(call)
+        return vim.tbl_contains(call.argv, 'download')
+      end, go_calls(calls))
     end
 
     local function warnings(app)
@@ -257,7 +266,7 @@ describe('rift.languages.go', function()
 
     it('says they are downloaded on every start when the module cache lacks one', function()
       local calls
-      calls, restore = stub_system({ OFFLINE })
+      calls, restore = stub_system({ GO_ENV, OFFLINE })
 
       local said = warnings()
 
@@ -268,7 +277,7 @@ describe('rift.languages.go', function()
       assert.is_truthy(said[1].advice[2]:find(':RiftSnapshot', 1, true))
 
       -- Offline, on the image's own Go, and never `-mod=vendor` from the app.
-      local probe = go_calls(calls)[1].argv
+      local probe = download_calls(calls)[1].argv
       assert.is_true(vim.tbl_contains(probe, 'mod'))
       local env = vim.fn.readfile(probe[index_of(probe, '--env-file') + 1])
       assert.is_true(vim.tbl_contains(env, 'GOPROXY=off'))
@@ -279,11 +288,11 @@ describe('rift.languages.go', function()
     it('never lets go write the project: it reads copies of go.mod and go.sum', function()
       vim.fn.writefile({ 'github.com/pkg/errors v0.9.1/go.mod h1:x=' }, root .. '/go.sum')
       local calls
-      calls, restore = stub_system({ { entrypoint = 'go', arg = 'download' } })
+      calls, restore = stub_system({ GO_ENV, { entrypoint = 'go', arg = 'download' } })
 
       warnings()
 
-      local probe = go_calls(calls)[1].argv
+      local probe = download_calls(calls)[1].argv
       local env = vim.fn.readfile(probe[index_of(probe, '--env-file') + 1])
       -- `go mod download` writes go.sum beside the module file it reads, and
       -- go.work.sum in a workspace.
@@ -300,27 +309,58 @@ describe('rift.languages.go', function()
       assert.same(vim.fn.readfile(root .. '/go.sum'), vim.fn.readfile(copies .. '/go.sum'))
     end)
 
-    it('names GOMODCACHE when the app sets it', function()
-      _, restore = stub_system({ OFFLINE })
-      local app = vim.tbl_extend('force', APP, { env = { 'GOMODCACHE=/cache/mod' } })
+    it('names the module cache the image reports, not one built from the env', function()
+      -- No GOMODCACHE or GOPATH in the app's env: `go` falls back to
+      -- `$HOME/go/pkg/mod`, which only `go env` knows.
+      _, restore = stub_system({
+        {
+          entrypoint = 'go',
+          arg = 'env',
+          stdout = vim.json.encode({ GOROOT = '/usr/local/go', GOMODCACHE = '/root/go/pkg/mod' }),
+        },
+        OFFLINE,
+      })
 
-      assert.is_truthy(warnings(app)[1].message:find('/cache/mod is not on a volume', 1, true))
+      local said = warnings(APP)
+
+      assert.is_truthy(said[1].message:find('/root/go/pkg/mod is not on a volume', 1, true))
+      assert.is_falsy(said[1].message:find('$GOMODCACHE', 1, true))
+    end)
+
+    it('asks the image once, and a restart asks nothing', function()
+      local calls
+      calls, restore = stub_system({ GO_ENV, OFFLINE })
+      warnings()
+      warnings()
+      local asked = vim.tbl_filter(function(call)
+        return vim.tbl_contains(call.argv, '-json')
+      end, calls)
+      assert.equals(1, #asked)
+
+      -- A new session, with a new go.sum, so the modules question is asked
+      -- again: where the cache is was saved for the container and its image.
+      restore()
+      languages.forget()
+      vim.fn.writefile({ 'github.com/pkg/errors v0.9.1 h1:x=' }, root .. '/go.sum')
+      calls, restore = stub_system({ GO_ENV, OFFLINE })
+      assert.is_truthy(warnings()[1].message:find('/go/pkg/mod is not on a volume', 1, true))
+      assert.same(download_calls(calls), go_calls(calls))
     end)
 
     it('says nothing when the cache has them all', function()
-      _, restore = stub_system({ { entrypoint = 'go', arg = 'download' } })
+      _, restore = stub_system({ GO_ENV, { entrypoint = 'go', arg = 'download' } })
 
       assert.same({}, warnings())
     end)
 
     it('saves the answer for the image and go.mod', function()
-      _, restore = stub_system({ OFFLINE })
+      _, restore = stub_system({ GO_ENV, OFFLINE })
       warnings()
       restore()
       languages.forget()
 
       local calls
-      calls, restore = stub_system({ OFFLINE })
+      calls, restore = stub_system({ GO_ENV, OFFLINE })
       assert.equals(1, #warnings())
       assert.same({}, go_calls(calls))
 
@@ -328,20 +368,43 @@ describe('rift.languages.go', function()
       restore()
       languages.forget()
       vim.fn.writefile({ 'github.com/pkg/errors v0.9.1 h1:x=' }, root .. '/go.sum')
-      calls, restore = stub_system({ OFFLINE })
+      calls, restore = stub_system({ GO_ENV, OFFLINE })
       warnings()
       assert.equals(1, #go_calls(calls))
     end)
 
-    it('asks nothing when the module cache is on a volume of the app', function()
+    it('downloads nothing when the module cache is on a volume of the app', function()
       local calls
-      calls, restore = stub_system({ OFFLINE })
+      calls, restore = stub_system({ GO_ENV, OFFLINE })
       local app = vim.tbl_extend('force', GOPATH_APP, {
         mounts = { { type = 'volume', name = 'gomod', destination = '/go/pkg/mod' } },
       })
 
       assert.same({}, warnings(app))
-      assert.same({}, go_calls(calls))
+      assert.same({}, download_calls(calls))
+    end)
+
+    it('finds a module cache on a volume where only go env says it is', function()
+      -- The image sets neither GOMODCACHE nor GOPATH; the volume is at the
+      -- `$HOME/go/pkg/mod` that `go` falls back to.
+      local calls
+      calls, restore = stub_system({
+        {
+          entrypoint = 'go',
+          arg = 'env',
+          stdout = vim.json.encode({
+            GOROOT = '/usr/local/go',
+            GOMODCACHE = '/home/dev/go/pkg/mod',
+          }),
+        },
+        OFFLINE,
+      })
+      local app = vim.tbl_extend('force', APP, {
+        mounts = { { type = 'volume', name = 'gomod', destination = '/home/dev/go/pkg/mod' } },
+      })
+
+      assert.same({}, warnings(app))
+      assert.same({}, download_calls(calls))
     end)
 
     it('asks nothing for a vendored project, which gopls reads from vendor/', function()
@@ -371,11 +434,11 @@ describe('rift.languages.go', function()
         stderr = 'go: go.mod requires go >= 1.99 (running go 1.25.1; GOTOOLCHAIN=local)\n',
       }
       local calls
-      calls, restore = stub_system({ old_go })
+      calls, restore = stub_system({ GO_ENV, old_go })
 
       assert.same({}, warnings())
       assert.same({}, warnings())
-      assert.equals(1, #go_calls(calls))
+      assert.equals(1, #download_calls(calls))
     end)
   end)
 end)

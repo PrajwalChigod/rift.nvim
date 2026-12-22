@@ -137,22 +137,30 @@ function M.introspect(cfg, app, root)
   return {}
 end
 
---- Where the image keeps downloaded modules, by the app's own environment:
---- `GOMODCACHE`, else the first `GOPATH` entry's `pkg/mod`, which is what
---- `go` does. nil when the image sets neither (official images set
---- `GOPATH`).
+--- Where the image's `go` keeps downloaded modules: its own `GOMODCACHE`
+--- (`introspect`), never one assembled from the app's environment. An image
+--- that sets neither `GOMODCACHE` nor `GOPATH` keeps them under
+--- `$HOME/go/pkg/mod`, and `go env` also reads its own config file, so only
+--- `go` knows for certain.
+---
+--- Saved for the container and its image, which fix the answer: a restart
+--- asks nothing. nil when the image has no `go` to ask.
+---@param cfg table
 ---@param app table from `container.inspect`
+---@param root string host project path
 ---@return string?
-local function modcache(app)
-  local dir = languages.env(app, 'GOMODCACHE')
-  if dir and dir ~= '' then
-    return dir
+local function modcache(cfg, app, root)
+  local saved = run.recall(root, app, 'gomodcache')
+  if saved then
+    return saved
   end
-  local gopath = languages.env(app, 'GOPATH')
-  if gopath and gopath ~= '' then
-    return vim.split(gopath, ':', { plain = true })[1] .. '/pkg/mod'
+  local resolved = languages.introspect(cfg, app, root, M.name)
+  local dir = resolved and resolved.info.gomodcache
+  if not dir then
+    return nil
   end
-  return nil
+  run.remember(root, app, 'gomodcache', dir)
+  return dir
 end
 
 --- What `go mod download` says when a module is not in its cache and the
@@ -217,7 +225,7 @@ local function modules(cfg, app, root)
   if vim.fn.filereadable(root .. '/vendor/modules.txt') == 1 then
     return 'ok'
   end
-  local cache = modcache(app)
+  local cache = modcache(cfg, app, root)
   if cache and languages.on_a_mount(app, cache) then
     return 'ok'
   end
@@ -288,7 +296,7 @@ function M.warnings(_resolved, app, root, cfg)
     return {}
   end
 
-  local cache = modcache(app) or '$GOMODCACHE'
+  local cache = modcache(cfg, app, root) or '$GOMODCACHE'
   return {
     {
       message = string.format(

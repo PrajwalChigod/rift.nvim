@@ -107,11 +107,12 @@ function M.host_tools()
   return { 'curl' }
 end
 
---- The shared link `latest` runs from.
+--- The shared link `latest` runs from, named as `provision.install_bin`
+--- names it (`provision.link_name`).
 ---@param ctx rift.provision.Ctx
 ---@return string
 local function link_of(ctx)
-  return ctx.bin_dir .. '/' .. ctx.descriptor.bin
+  return ctx.bin_dir .. '/' .. provision.link_name(ctx)
 end
 
 --- Build `version` in a throwaway container and return the binary to run:
