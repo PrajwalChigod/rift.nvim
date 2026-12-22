@@ -625,12 +625,40 @@ C and C++~
         compilation database, which rift creates as you -- nothing is
         ever written into it, and git does not track empty directories.
 
-        Upstream publishes exactly one Linux build, x86_64 and
-        glibc-linked. On an arm64 image, or a musl one such as Alpine,
-        rift declines and names the alternative rather than installing a
-        binary that cannot start: run the container as `linux/amd64`
-        (Docker Desktop emulates this on Apple Silicon), or install
-        clangd into the image yourself.
+        Which clangd runs depends on the engine's CPU, not the image's:
+
+        x86_64 engine   clangd/clangd's zip, its only Linux build (x86_64,
+                        glibc). An arm64 or a musl image (Alpine) is
+                        declined with the alternative: a glibc image, or
+                        `source = "image"` below.
+        arm64 engine    LLVM's own arm64 clangd (Apple Silicon, arm64
+                        Linux), started through a small arm64 C runtime
+                        rift brings, so it runs natively in any container:
+                        a `linux/amd64` one (Docker Desktop and OrbStack
+                        emulate everything else in it), an arm64 one, glibc
+                        or musl. It parses for the image's own target: rift
+                        passes `--query-driver=/**`, so clangd asks the
+                        compiler your database names (inside the tooling
+                        container) for its target and system headers.
+
+        On an arm64 engine the first start of each version downloads
+        LLVM's release, 1.8 GB, and keeps 112 MB of it (clangd and its
+        headers): 1-12 minutes, said in the progress message, once per
+        version. The archive is streamed and checked against the sha256
+        GitHub records for it; nothing that large is written to disk. The
+        runtime (4.9 MB) is copied once out of a digest-pinned arm64
+        `debian:bookworm-slim`. Versions follow clangd/clangd's tags on
+        both engines, so a pin (`"22.1.6"`) and |:RiftUpdate| work the
+        same.
+
+        The image's own clangd instead: >json
+          { "adapters": { "lsp": { "overrides": {
+              "clangd": { "source": "image" } } } } }
+<        rift runs `clangd` from the image's `PATH`, or the highest
+        `clangd-<n>` when only a versioned package is installed, and
+        downloads nothing. A distro's clangd may be several versions
+        behind; `:checkhealth rift.lsp` shows which clangd runs, its
+        version and whether it is emulated.
 
                                                               *rift-rust*
 Rust~
@@ -835,6 +863,13 @@ Everything rift downloads or caches lives under `stdpath('cache')/rift/`:
                          gopls's file cache and Go's build cache (see
                          |rift-go|)
     index/<project>/     clangd's index (see |rift-c|)
+    bin/linux-arm64/rt/<digest>/
+                         rift's arm64 C runtime, mounted read-only at
+                         /opt/rift-rt, for LLVM's clangd on an arm64
+                         engine (see |rift-c|)
+    bin/linux-arm64/versions/clangd/llvm/<version>/
+                         LLVM's arm64 clangd and its headers, mounted
+                         read-only at /opt/rift-llvm
     rust-src/<release>-<commit>/
                          std's source for a Rust toolchain whose image
                          has none, mounted read-only at /opt/rift-rust-src
@@ -859,7 +894,9 @@ none, so its zip is checked against the sha256 GitHub records for the
 asset, read from the release's asset page; a page with no digest for it
 refuses the download. GitHub records digests only for assets uploaded
 since June 2025, so a `clangd` pinned before 20.1.8 cannot be installed:
-pin 20.1.8 or later. A version appears in the cache only
+pin 20.1.8 or later. On an arm64 engine clangd comes from LLVM's release
+instead, checked the same way, the digest read from GitHub's API or the
+asset page. A version appears in the cache only
 once it is complete, so two Neovims installing the same server at once
 do not trip over each other. What a crash can leave behind is a
 `downloads/<pid>-<asset>` while a download lasts, or a
@@ -1038,7 +1075,8 @@ into the project, with the project bind-mounted as rift mounts it:
         Docker Desktop, gRPC FUSE                       5.7-5.8 s
 
     rust-analyzer, 1,000 files: Docker Desktop 6.8 s, OrbStack 5.6 s.
-    clangd: the same on both; an amd64 image is emulated on either.
+    clangd: the same on both, and native on Apple Silicon since 0.2.0
+    (|rift-c|): libuv's first answer 0.46 s against 1.25 s emulated.
 
 What that means, cheapest first:
 

@@ -233,6 +233,49 @@ describe('rift.adapters.lsp.clangd', function()
       assert.is_nil(clangd.provision_for(cfg(), APP))
     end)
 
+    it('says in checkhealth which clangd runs, and whether it is emulated', function()
+      local amd64, arm64 = APP, vim.tbl_extend('force', APP, { platform = 'linux/arm64' })
+      local launch = llvm.launch('22.1.6', '/c/llvm/22.1.6', '/c/rt/x')
+
+      docker.engine_arch = function()
+        return 'arm64'
+      end
+      local d = clangd.describe(cfg(), amd64, ROOT, launch)
+      assert.is_truthy(d:find("LLVM's arm64 build 22.1.6", 1, true), d)
+      assert.is_truthy(d:find('(option D)', 1, true), d)
+      d = clangd.describe(cfg(), arm64, ROOT, launch)
+      assert.is_truthy(d:find('(option A)', 1, true), d)
+      d = clangd.describe(cfg(), amd64, ROOT, {})
+      assert.is_truthy(d:find('emulated', 1, true), d)
+
+      docker.engine_arch = function()
+        return 'amd64'
+      end
+      d = clangd.describe(cfg(), amd64, ROOT, {})
+      assert.is_truthy(d:find('zip, native', 1, true), d)
+    end)
+
+    it("names the image's own clangd and its version", function()
+      docker.engine_arch = function()
+        return 'arm64'
+      end
+      local original_probe = run.probe
+      run.probe = function(_, _, _, entrypoint, args)
+        assert.equals('/usr/bin/clangd-18', entrypoint)
+        assert.same({ '--version' }, args)
+        return 'Ubuntu clangd version 18.1.3 (1ubuntu1)\n', nil, 0
+      end
+      local d = clangd.describe(
+        cfg(),
+        APP,
+        ROOT,
+        { from_image = true, container_bin = '/usr/bin/clangd-18' }
+      )
+      run.probe = original_probe
+
+      assert.is_truthy(d:find('/usr/bin/clangd-18 (18.1.3), emulated', 1, true), d)
+    end)
+
     it('starts clangd through the runtime loader, its own flags after the launcher', function()
       local launch = llvm.launch('22.1.6', '/cache/llvm/22.1.6', '/cache/rt/2c7d65beae86')
       local adapter = assert(adapters.get('clangd'))

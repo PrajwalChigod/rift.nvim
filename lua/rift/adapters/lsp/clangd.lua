@@ -94,6 +94,48 @@ function M.provision_for(cfg, _app)
   return nil
 end
 
+--- One line for `:checkhealth rift.lsp`: which clangd runs and whether
+--- the engine emulates it (RIFT-11 P6). `extra` is what `provision.ensure`
+--- returned with it.
+---@param cfg table
+---@param app table
+---@param root string
+---@param extra table
+---@return string
+function M.describe(cfg, app, root, extra)
+  local engine = docker.engine_arch(cfg)
+  local image = (app.platform or ''):match('^linux/(.+)$')
+
+  if extra.from_image then
+    local out = require('rift.run').probe(cfg, app, root, extra.container_bin, { '--version' })
+    local version = out and out:match('clangd version (%S+)') or 'version unknown'
+    local how = (engine and image and engine ~= image) and 'emulated' or 'native'
+    return string.format(
+      'clangd: the image\'s own, %s (%s), %s (source = "image")',
+      extra.container_bin,
+      version,
+      how
+    )
+  end
+
+  if extra.container_bin then
+    local tag = vim.fs.basename(((extra.mounts or {})[1] or {}).source or '')
+    local option = image == 'arm64' and 'A' or 'D'
+    return string.format(
+      "clangd: LLVM's arm64 build %s through rift's runtime, native on this %s engine "
+        .. '(option %s)',
+      tag,
+      engine or 'arm64',
+      option
+    )
+  end
+
+  if engine == 'arm64' and image == 'amd64' then
+    return "clangd: clangd/clangd's x86_64 zip, emulated on this arm64 engine"
+  end
+  return "clangd: clangd/clangd's x86_64 zip, native"
+end
+
 M.requires = {
   { bin = 'cc', why = 'clangd needs the system headers that come with a compiler' },
 }

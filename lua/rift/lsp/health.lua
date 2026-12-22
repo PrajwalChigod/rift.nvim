@@ -41,7 +41,7 @@ local function check_artifact(cfg, app, root, adapter, resolved)
   end
 
   local version = adapters.version(cfg, adapter, resolved)
-  local server_bin, perr = provision.ensure(cfg, app, adapter, {
+  local server_bin, perr, extra = provision.ensure(cfg, app, adapter, {
     root = root,
     version = version,
     dry_run = true,
@@ -57,6 +57,12 @@ local function check_artifact(cfg, app, root, adapter, resolved)
         version or 'latest'
       )
     )
+    -- Which build runs, for a server with more than one delivery (clangd:
+    -- the zip, LLVM's arm64 build, or the image's own), and whether it is
+    -- emulated.
+    if type(adapter.describe) == 'function' then
+      health.info(adapter.describe(cfg, app, root, extra or {}))
+    end
   else
     health.error(
       string.format('%s: %s for %s', adapter.name, perr, platform.id),
