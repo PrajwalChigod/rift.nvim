@@ -308,6 +308,14 @@ describe('rift.config', function()
         { adapters = { lsp = { overrides = { ty = { settings = 'x' } } } } },
         'adapters.lsp.overrides.ty.settings: expected an object',
       },
+      {
+        { adapters = { lsp = { overrides = { clangd = { source = 'distro' } } } } },
+        'adapters.lsp.overrides.clangd.source: expected "download" or "image"',
+      },
+      {
+        { adapters = { lsp = { overrides = { pyright = { source = 'image' } } } } },
+        'adapters.lsp.overrides.pyright.source: "image" is supported only for clangd',
+      },
       { { container = 'app' }, 'container: expected an object' },
       { { container = { name = 3 } }, 'container.name: expected a string' },
       {
@@ -347,7 +355,10 @@ describe('rift.config', function()
         adapters = {
           lsp = {
             servers = { python = { 'ty', 'ruff' }, go = 'gopls' },
-            overrides = { ty = { version = '0.0.79', settings = { a = 1 } } },
+            overrides = {
+              ty = { version = '0.0.79', settings = { a = 1 } },
+              clangd = { source = 'image' },
+            },
           },
         },
       })

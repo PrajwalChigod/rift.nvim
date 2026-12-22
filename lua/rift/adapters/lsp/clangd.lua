@@ -70,7 +70,14 @@ M.provision = {
   bin = 'clangd',
 }
 
---- On an arm64 engine, LLVM's arm64 clangd through rift's own runtime
+--- The image can bring its own clangd instead (option B, opt-in:
+--- `adapters.lsp.overrides.clangd.source = "image"`). `config.validate`
+--- accepts `source` only for an adapter that says so here.
+M.image_source = true
+M.IMAGE_DESCRIPTOR = { kind = 'image_bin', bin = 'clangd' }
+
+--- With `source = "image"`, the image's own clangd (P5). Otherwise, on an
+--- arm64 engine, LLVM's arm64 clangd through rift's own runtime
 --- (option D for an amd64 image, A for an arm64 one; RIFT-11). Anywhere else
 --- nil, which keeps the zip of `M.provision`. Asked once per daemon per
 --- session (`docker.engine_arch`), and only on the provisioning path.
@@ -78,6 +85,9 @@ M.provision = {
 ---@param _app table
 ---@return table? descriptor
 function M.provision_for(cfg, _app)
+  if adapters.overrides(cfg, M.name).source == 'image' then
+    return M.IMAGE_DESCRIPTOR
+  end
   if docker.engine_arch(cfg) == 'arm64' then
     return require('rift.provision.llvm_clangd').DESCRIPTOR
   end
