@@ -1143,6 +1143,11 @@ end
 ---@return table? kind the delivery kind's module
 local function build_ctx(cfg, app, adapter, opts)
   local desc = adapter.provision
+  -- An adapter whose delivery depends on the engine (clangd on an arm64
+  -- engine, RIFT-11) chooses its descriptor here; nil keeps the static one.
+  if type(adapter.provision_for) == 'function' then
+    desc = adapter.provision_for(cfg, app) or desc
+  end
   if type(desc) ~= 'table' or not desc.kind or not desc.bin then
     return nil, string.format('rift: adapter `%s` declares no provision', adapter.name)
   end
@@ -1231,6 +1236,13 @@ function M.ensure(cfg, app, adapter, opts)
   )
   if not host_bin then
     return nil, err
+  end
+
+  -- A kind that starts its server some other way than from `/opt/rift`
+  -- (LLVM's clangd, through rift's runtime loader on its own mounts) names
+  -- the in-container entrypoint itself.
+  if extra and extra.container_bin then
+    return extra.container_bin, nil, extra
   end
 
   -- Not the shared link: a pin, running from its own versioned directory,

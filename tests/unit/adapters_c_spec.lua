@@ -202,6 +202,80 @@ describe('rift.adapters.lsp.clangd', function()
     end
   end)
 
+  describe('on an arm64 engine (RIFT-11 P4)', function()
+    local clangd = require('rift.adapters.lsp.clangd')
+    local docker = require('rift.docker')
+    local llvm = require('rift.provision.llvm_clangd')
+    local original_engine_arch
+
+    before_each(function()
+      original_engine_arch = docker.engine_arch
+    end)
+
+    after_each(function()
+      docker.engine_arch = original_engine_arch
+    end)
+
+    it("hands provisioning LLVM's clangd, and the zip anywhere else", function()
+      docker.engine_arch = function()
+        return 'arm64'
+      end
+      assert.same(llvm.DESCRIPTOR, clangd.provision_for(cfg(), APP))
+
+      docker.engine_arch = function()
+        return 'amd64'
+      end
+      assert.is_nil(clangd.provision_for(cfg(), APP))
+
+      docker.engine_arch = function()
+        return nil
+      end
+      assert.is_nil(clangd.provision_for(cfg(), APP))
+    end)
+
+    it('starts clangd through the runtime loader, its own flags after the launcher', function()
+      local launch = llvm.launch('22.1.6', '/cache/llvm/22.1.6', '/cache/rt/2c7d65beae86')
+      local adapter = assert(adapters.get('clangd'))
+      local resolved = { language = 'c', env = {}, workdir = ROOT, info = {} }
+      local mounts = lsp.mounts(resolved, adapter)
+      vim.list_extend(mounts, launch.mounts)
+
+      local conf = adapter.inject({
+        cfg = cfg(),
+        app = APP,
+        root = ROOT,
+        resolved = resolved,
+        server_bin = launch.container_bin,
+        name = run.name(ROOT, 'clangd'),
+        bin_mount = '/cache/bin/linux-amd64',
+        extra_mounts = mounts,
+        launch = launch.args,
+      })
+
+      local cmd = conf.cmd
+      local entry = vim.fn.index(cmd, '--entrypoint') + 1
+      assert.equals('/opt/rift-rt/ld-linux-aarch64.so.1', cmd[entry + 1])
+      local first = vim.fn.index(cmd, '--library-path') + 1
+      assert.is_true(first > entry, 'the launcher is not after the entrypoint')
+      local after_image = vim.list_slice(cmd, first, first + 7)
+      assert.same({
+        '--library-path',
+        '/opt/rift-rt',
+        '/opt/rift-llvm/bin/clangd',
+        '--resource-dir=/opt/rift-llvm/lib/clang/22',
+        '--query-driver=/**',
+        '--background-index',
+        '--clang-tidy',
+        '--header-insertion=iwyu',
+      }, after_image)
+      -- Both arm64 directories read-only, beside the image's own /opt/rift.
+      local bound = binds(cmd)
+      assert.is_true(vim.tbl_contains(bound, '/cache/llvm/22.1.6:/opt/rift-llvm:ro'))
+      assert.is_true(vim.tbl_contains(bound, '/cache/rt/2c7d65beae86:/opt/rift-rt:ro'))
+      assert.is_true(vim.tbl_contains(bound, '/cache/bin/linux-amd64:/opt/rift:ro'))
+    end)
+  end)
+
   describe('the argv', function()
     it('enters through the package directory, not a bare binary', function()
       local conf = inject()

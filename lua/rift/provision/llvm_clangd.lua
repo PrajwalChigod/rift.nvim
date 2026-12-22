@@ -27,6 +27,7 @@
 local log = require('rift.log')
 local provision = require('rift.provision')
 local run = require('rift.run')
+local runtime = require('rift.provision.runtime')
 
 local M = {}
 
@@ -280,6 +281,135 @@ function M.ensure_version(tag, opts)
       return dir, nil
     end
     return install(tag)
+  end)
+end
+
+--- As a delivery kind (P4): what `clangd.provision_for` hands
+--- `provision.ensure` on an arm64 engine, in place of the zip's
+--- `release_dir`. `repo` is the version line (`latest`, `:RiftUpdate`),
+--- which is clangd/clangd's; the download itself is LLVM's.
+M.DESCRIPTOR = { kind = 'llvm_clangd', repo = 'clangd/clangd', bin = 'clangd' }
+
+--- Where the container sees this clangd and rift's runtime. Mounts of their
+--- own, beside `/opt/rift`: for an amd64 image that one is `bin/linux-amd64`,
+--- and these two are arm64 whatever the image is.
+M.MOUNT = '/opt/rift-llvm'
+M.RT_MOUNT = '/opt/rift-rt'
+
+--- The shared link `latest` runs from: `bin/linux-arm64/clangd-llvm`.
+---@return string
+function M.link()
+  return run.cache_dir() .. '/bin/linux-arm64/clangd-llvm'
+end
+
+--- The tag the shared link points at, without asking the network.
+---@return string?
+local function linked_tag()
+  local target = vim.uv.fs_realpath(M.link())
+  if target and vim.uv.fs_stat(target .. '/bin/clangd') then
+    return vim.fs.basename(target)
+  end
+  return nil
+end
+
+--- Point the shared link at `tag`.
+---@param tag string
+---@return boolean ok
+---@return string? err
+local function link_to(tag)
+  return provision.link(M.link(), 'versions/clangd/llvm/' .. tag)
+end
+
+--- How the container starts this clangd: through the runtime's loader, so
+--- the image's own C library never matters to it (P4).
+---
+--- `--library-path` rather than `LD_LIBRARY_PATH`: it applies to clangd
+--- alone, not to the compiler `--query-driver` runs. `--resource-dir`
+--- because clangd looks for its builtin headers beside the running program,
+--- which is now the loader. `--query-driver=/**` because on an amd64 image
+--- the image's compiler is what tells clangd its target is x86_64, and the
+--- glob matches whatever compiler the database names; it runs inside the
+--- throwaway container, as the build does (RIFT-11 R-CI, 2026-12-22: 0
+--- errors in A and D only with both flags).
+---@param tag string
+---@param dir string host version directory
+---@param rt string host runtime directory
+---@return { container_bin: string, args: string[], mounts: table[] }
+function M.launch(tag, dir, rt)
+  return {
+    container_bin = M.RT_MOUNT .. '/' .. runtime.LOADER,
+    args = {
+      '--library-path',
+      M.RT_MOUNT,
+      M.MOUNT .. '/bin/clangd',
+      string.format('--resource-dir=%s/lib/clang/%s', M.MOUNT, M.major(tag)),
+      '--query-driver=/**',
+    },
+    mounts = {
+      { source = dir, dst = M.MOUNT, readonly = true },
+      { source = rt, dst = M.RT_MOUNT, readonly = true },
+    },
+  }
+end
+
+--- The delivery kind's entry. Returns the host binary, and as `extra` the
+--- launcher `provision.ensure` passes on: the in-container entrypoint (the
+--- loader), the arguments before clangd's own, and the two mounts.
+---@param ctx rift.provision.Ctx
+---@return string? host_bin
+---@return string? err
+---@return table? extra
+function M.ensure(ctx)
+  local tag = ctx.version ~= 'latest' and ctx.version or linked_tag()
+  if not tag then
+    if ctx.dry_run then
+      return nil, provision.not_installed('clangd for linux/arm64')
+    end
+    local terr
+    tag, terr = provision.github_latest(ctx.descriptor.repo, ctx.downloads)
+    if not tag then
+      return nil, 'rift: cannot resolve the latest clangd release: ' .. terr
+    end
+  end
+
+  local dir, err = M.ensure_version(tag, { dry_run = ctx.dry_run })
+  if not dir then
+    return nil, err
+  end
+  if ctx.version == 'latest' and linked_tag() ~= tag then
+    local ok, lerr = link_to(tag)
+    if not ok then
+      return nil, 'rift: ' .. lerr
+    end
+  end
+
+  local rt, rerr = runtime.ensure(ctx.cfg, ctx.root, { dry_run = ctx.dry_run })
+  if not rt then
+    return nil, rerr
+  end
+
+  return dir .. '/bin/clangd', nil, M.launch(tag, dir, rt)
+end
+
+--- Move the shared link to the newest clangd release, for `:RiftUpdate`.
+---@param ctx rift.provision.Ctx
+---@return rift.provision.Update?
+---@return string? err
+function M.update(ctx)
+  local tag, terr = provision.github_latest(ctx.descriptor.repo, ctx.downloads, { force = true })
+  if not tag then
+    return nil, 'rift: cannot resolve the latest clangd release: ' .. terr
+  end
+  return provision.updated(M.link(), M.dir(tag), tag, function()
+    local dir, err = M.ensure_version(tag)
+    if not dir then
+      return nil, err
+    end
+    local ok, lerr = link_to(tag)
+    if not ok then
+      return nil, 'rift: ' .. lerr
+    end
+    return dir, nil
   end)
 end
 
