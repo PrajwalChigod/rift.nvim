@@ -148,7 +148,7 @@ describe('rift.provision.llvm_clangd', function()
       end
       local src = fake_release('22.1.6')
 
-      local dir, err = llvm.ensure('22.1.6')
+      local dir, err = llvm.ensure_version('22.1.6')
 
       assert.is_nil(err)
       assert.equals(llvm.dir('22.1.6'), dir)
@@ -169,7 +169,7 @@ describe('rift.provision.llvm_clangd', function()
       end
       local src = fake_release('22.1.6', { digest = HEX })
 
-      local dir, err = llvm.ensure('22.1.6')
+      local dir, err = llvm.ensure_version('22.1.6')
 
       assert.is_nil(dir)
       assert.is_truthy(err:match('rejected'), err)
@@ -184,8 +184,8 @@ describe('rift.provision.llvm_clangd', function()
         error('no network on the hot path')
       end
 
-      assert.equals(llvm.dir('22.1.6'), llvm.ensure('22.1.6'))
-      local dir, err = llvm.ensure('23.1.0', { dry_run = true })
+      assert.equals(llvm.dir('22.1.6'), llvm.ensure_version('22.1.6'))
+      local dir, err = llvm.ensure_version('23.1.0', { dry_run = true })
       assert.is_nil(dir)
       assert.is_truthy(err:match('23%.1%.0'), err)
     end)

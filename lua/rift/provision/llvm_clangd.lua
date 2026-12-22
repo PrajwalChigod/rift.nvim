@@ -267,7 +267,7 @@ end
 ---@param opts { dry_run: boolean? }?
 ---@return string? dir
 ---@return string? err
-function M.ensure(tag, opts)
+function M.ensure_version(tag, opts)
   local dir = M.dir(tag)
   if vim.uv.fs_stat(dir .. '/bin/clangd') then
     return dir, nil
