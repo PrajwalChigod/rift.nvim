@@ -32,8 +32,9 @@ Nothing rift does lands in shared project infrastructure. It never edits
 your Dockerfile, `docker-compose.yml`, `.dockerignore` or
 `devcontainer.json`, never recreates your container, and never writes
 anything into it. Its entire footprint is a cache under
-`stdpath('cache')/rift/` and, in the project, a single gitignored
-`.rift.json`. See |rift-how-it-works|.
+`stdpath('cache')/rift/`, Docker volumes labelled `rift.kind` (see
+|rift-volumes|) and, in the project, a single gitignored `.rift.json`.
+See |rift-how-it-works|.
 
 Phase 1 covers LSP. DAP and NeoTest are built on the same mechanism and
 come later.
@@ -66,13 +67,14 @@ come later.
 rift works without any setup call: |:RiftInit|, |:RiftConnect|,
 |:RiftDisconnect|, |:RiftUpdate|, |:RiftSnapshot| and |:RiftCleanup| are
 always defined. Calling `setup()` adds connecting automatically at startup,
-and is where the three options live.
+and is where the four options live.
 
 >lua
     require('rift').setup({
       log_level = 'info',
       auto_connect = true,
       hold_timeout = 30000,
+      volumes = true,
     })
 <
 With lazy.nvim: >lua
@@ -122,6 +124,46 @@ hold_timeout                                               *rift-hold_timeout*
         rift; it replaces them when it does connect. `0` holds until
         connecting finishes, however long that takes. A connect that fails
         always releases them at once.
+
+volumes                                                       *rift-volumes*
+        boolean. Default `true`.
+
+        Keep std's source for rust-analyzer and cargo's build folder on
+        Docker volumes instead of folders in rift's cache. On Docker
+        Desktop, OrbStack or colima every file rift's cache shares into a
+        container goes through the engine's file sharing, and a volume
+        is read at the VM's own speed: on Docker Desktop that took 1.2 s
+        off each rust-analyzer start and 6.7 s off the background check
+        of every later start. Native Linux loses nothing, so every engine
+        uses them.
+
+        No server waits for a volume. The first connect starts
+        rust-analyzer on the folders and prepares the volumes in the
+        background, saying when it starts and when they are ready; the
+        next start uses them. The same happens after a Rust upgrade, or
+        when a volume has gone (a prune, an engine reset). If preparing
+        one fails, rift warns and keeps using the folder.
+
+        - `rift-rust-src-<toolchain>`: std's source, one per toolchain,
+          shared by every project on it, filled once from rift's host
+          copy, which stays: it is what going to a definition in std
+          opens. Removed with the host copy (|:RiftCleanup|).
+        - `rift-target-<platform>-<project>`: cargo's build folder, one
+          per project and platform, labelled `rift.project`. cargo
+          builds in a `target/` folder rift makes in it, owned by the
+          user the app runs as, so a non-root app can write there with
+          no `chown` in the image. The host build folder it replaces is
+          removed, and the first start on the volume builds everything
+          once.
+
+        A container that fills a volume is created from the app's own
+        image and never started. `.rift.json` records the value for
+        reference; when it and `setup()` disagree, rift follows `setup()`
+        and warns, and `:checkhealth rift` says the same.
+        `:checkhealth rift` lists the volumes. To remove every one: >
+            docker volume rm $(docker volume ls -q --filter label=rift.kind)
+<       Docker Desktop's disk image does not shrink by itself after
+        volumes are removed.
 
 ==============================================================================
 4. Commands                                                    *rift-commands*
@@ -271,11 +313,14 @@ still running waits for it to finish, and says so.
           platform), which can run to gigabytes
         - gopls's caches for the project (see |rift-go|)
         - the project's index (clangd's background index)
+        - the project's Docker volumes for cargo's build folder
+          (|rift-volumes|)
         - the project's |:RiftSnapshot| images
         - state a debug or test adapter saved for the project
 
         Then what every project on this machine shares -- a server
-        version, rift's runtime, std's source for a Rust toolchain -- goes
+        version, rift's runtime, std's source for a Rust toolchain and
+        its Docker volume -- goes
         too, once no other project uses it, and rift names what it kept
         and for which project. Each attach records which of these the
         project runs from, in `use/<project>.json` in the cache. A version
@@ -688,7 +733,8 @@ Rust~
         Because those runs *build*, rift gives cargo a build directory of
         its own under `stdpath('cache')/rift/target/`, keyed by project
         and image platform, and mounts it into the tooling container as
-        `CARGO_TARGET_DIR`. Nothing is written to your project's
+        `CARGO_TARGET_DIR` (on a Docker volume once one is ready, see
+        |rift-volumes|). Nothing is written to your project's
         `target/`, so a `cargo build` on the host and the server in the
         container never overwrite each other's artifacts. The cache
         outlives both the tooling container and a `docker compose down
@@ -707,7 +753,8 @@ Rust~
         `stdpath('cache')/rift/rust-src/`, checks it against its published
         checksum and against the commit your `rustc` was built from, and
         mounts it read-only at `/opt/rift-rust-src` with `RUST_SRC_PATH`
-        pointing at it. An image that has the source keeps using its own,
+        pointing at it (from a Docker volume once one is ready, see
+        |rift-volumes|). An image that has the source keeps using its own,
         and a `RUST_SRC_PATH` your container sets is left alone. Stable
         toolchains, and nightly or beta ones whose build can be found by
         date, are covered; for any other rust-analyzer fetches the source
@@ -901,6 +948,9 @@ Everything rift downloads or caches lives under `stdpath('cache')/rift/`:
                          `state/<adapter>/<project>/`
     use/<project>.json   which shared versions each project runs from,
                          for |:RiftCleanup|
+    volumes/<volume>.json
+                         when each of rift's Docker volumes was ready
+                         (|rift-volumes|)
     downloads/           release archives and the cached "latest" answer
 
 The architecture is the image's, not the host's: a `linux/amd64` image

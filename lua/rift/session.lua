@@ -23,6 +23,7 @@ local provision = require('rift.provision')
 local remote = require('rift.remote')
 local run = require('rift.run')
 local usage = require('rift.usage')
+local volume = require('rift.volume')
 local worktree = require('rift.worktree')
 
 local M = {}
@@ -1233,6 +1234,12 @@ function M.connect(root, opts)
     return false
   end
 
+  local drift = volume.drift(cfg)
+  if drift and not reported_notes[drift] then
+    reported_notes[drift] = true
+    log.warn(drift)
+  end
+
   local app, err = container.resolve(cfg, root)
   if not app then
     -- Leave the clients alone: a server that can no longer reach its
@@ -1339,12 +1346,17 @@ function M.connect(root, opts)
   -- above existed.
   report_foreign()
 
-  if stored.id ~= app.id or stored.image ~= real_image or stored.name ~= app.name then
+  local unrecorded = cfg.volumes == nil
+  if unrecorded or stored.id ~= app.id or stored.image ~= real_image or stored.name ~= app.name then
     config.update(root, function(tbl)
       tbl.container = tbl.container or {}
       tbl.container.name = app.name
       tbl.container.id = app.id
       tbl.container.image = real_image
+      -- A project bound before 0.2.0 has no record of it yet.
+      if tbl.volumes == nil then
+        tbl.volumes = volume.enabled()
+      end
     end)
   end
 
@@ -1546,7 +1558,18 @@ function M.cleanup(root)
     end
   end
 
-  local shared = usage.release(cfg or config.defaults(), root)
+  -- cargo's build folders on volumes are this project's alone (RIFT-63).
+  local engine = cfg or config.defaults()
+  local volumes_gone = 0
+  for _, name in ipairs(volume.targets_of(root)) do
+    if volume.remove(engine, name) then
+      volumes_gone = volumes_gone + 1
+    end
+  end
+  if volumes_gone > 0 then
+    removed[#removed + 1] = "cargo's build volume"
+  end
+  local shared = usage.release(engine, root)
   if #shared.removed > 0 then
     removed[#removed + 1] = table.concat(shared.removed, ', ') .. ', which no other project uses'
   end
@@ -1761,6 +1784,8 @@ local function adopt(app, root)
       id = app.id,
       image = app.image,
     }
+    -- For reference: `setup()` decides (RIFT-15).
+    tbl.volumes = volume.enabled()
     if app.compose then
       -- Prefer the service: `docker compose up` recreates containers, so the
       -- id changes and the name may too, while the service never does. With

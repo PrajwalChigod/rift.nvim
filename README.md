@@ -84,7 +84,10 @@ working.
 
 <h2 align="center" id="footprint">Footprint</h2>
 
-- **Host** — a cache under `stdpath('cache')/rift/`
+- **Host** — a cache under `stdpath('cache')/rift/`, and Docker volumes
+  labelled `rift.kind` for std's source and cargo's build folder, which a
+  VM engine reads faster than shared folders (`setup({ volumes = false })`
+  turns them off)
 - **Project** — one `.rift.json`, which rift adds to
   `.git/info/exclude` rather than the shared `.gitignore`. A server that
   insists on writing beside your source gets a directory from rift's cache

@@ -16,6 +16,7 @@ local log = require('rift.log')
 local provision = require('rift.provision')
 local run = require('rift.run')
 local rust_src = require('rift.provision.rust_src')
+local volume = require('rift.volume')
 
 local M = {}
 
@@ -57,6 +58,31 @@ local function target_dir(app, root)
   -- a native arm64 one produce artifacts for different targets, and sharing
   -- one directory between them would make every switch a full rebuild.
   return provision.project_dir('target', root, (app.platform or 'unknown'):gsub('/', '-'))
+end
+
+--- cargo's build folder on a Docker volume once one is ready (RIFT-63):
+--- `/opt/rift-target` is the volume, and cargo builds in the `target/`
+--- folder rift made in it, owned by the app's user. The host folder it
+--- replaces is a duplicate from then on, and goes.
+---@param cfg table
+---@param app table
+---@param root string
+---@return table? env, info and mounts, nil to use the host folder
+local function target_volume(cfg, app, root)
+  local configured = languages.env(app, 'CARGO_TARGET_DIR')
+  if configured and configured ~= '' then
+    return nil
+  end
+  local name = volume.rust_target(cfg, app, root)
+  if not name then
+    return nil
+  end
+  local host = provision.project_path('target', root, (app.platform or 'unknown'):gsub('/', '-'))
+  volume.remove_host_dir(cfg, app, host)
+  return {
+    dir = M.TARGET_DIR .. '/target',
+    mounts = { { volume = name, dst = M.TARGET_DIR } },
+  }
 end
 
 --- The files rustup reads to pick a project's toolchain. Which `rustc`
@@ -248,8 +274,13 @@ function M.resolve(cfg, app, root)
   )
   local env = {}
 
-  local host_target = target_dir(app, root)
-  if host_target then
+  local on_volume = target_volume(cfg, app, root)
+  local host_target = not on_volume and target_dir(app, root)
+  if on_volume then
+    env.CARGO_TARGET_DIR = on_volume.dir
+    info.target_dir = on_volume.dir
+    info.extra_mounts = on_volume.mounts
+  elseif host_target then
     env.CARGO_TARGET_DIR = M.TARGET_DIR
     info.target_dir = M.TARGET_DIR
     info.extra_mounts = { { source = host_target, dst = M.TARGET_DIR } }
@@ -464,12 +495,17 @@ local unavailable = {}
 ---
 --- When the source cannot be fetched the server starts as before, and
 --- fetches it itself if it can.
----@param _cfg table
----@param _app table
----@param _root string
+---
+--- Once std's source is ready in a Docker volume (RIFT-15) the volume is
+--- mounted instead, and the host copy stays: it fills the volume again,
+--- serves when the volume cannot, and is what going to a definition in std
+--- opens.
+---@param cfg table
+---@param app table
+---@param root string
 ---@param resolved rift.Resolved
 ---@return rift.Resolved
-function M.deliver(_cfg, _app, _root, resolved)
+function M.deliver(cfg, app, root, resolved)
   local toolchain = resolved.info.toolchain
   if resolved.info.std_source ~= 'rift' or not toolchain then
     return resolved
@@ -496,7 +532,12 @@ function M.deliver(_cfg, _app, _root, resolved)
   end
 
   resolved.env.RUST_SRC_PATH = rust_src.SRC_PATH
-  table.insert(resolved.info.extra_mounts, { source = host, dst = rust_src.MOUNT, readonly = true })
+  local name = volume.rust_src(cfg, app, root, key, host, toolchain.release)
+  table.insert(
+    resolved.info.extra_mounts,
+    name and { volume = name, host = host, dst = rust_src.MOUNT, readonly = true }
+      or { source = host, dst = rust_src.MOUNT, readonly = true }
+  )
   return resolved
 end
 
@@ -505,6 +546,7 @@ end
 function M.forget()
   unavailable = {}
   undecided = {}
+  volume.forget()
 end
 
 return M

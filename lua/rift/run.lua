@@ -493,6 +493,28 @@ function M.builder_argv(cfg, spec)
   return argv
 end
 
+--- `docker create` of a container that is never started: something to
+--- `docker cp` into a volume through, from the app's own image, so it needs
+--- no shell or `tar` there. Labelled like a builder, so it can be found if
+--- Neovim dies before removing it.
+---@param cfg table
+---@param spec { image: string, project: string, name: string,
+---  mounts: { volume: string, destination: string }[] }
+---@return string[] argv
+function M.create_argv(cfg, spec)
+  local argv = { cfg.docker.bin }
+  vim.list_extend(argv, cfg.docker.args or {})
+  vim.list_extend(argv, { 'create', '--name', spec.name })
+  vim.list_extend(argv, labels(spec.project, 'build'))
+  for _, mount in ipairs(spec.mounts or {}) do
+    vim.list_extend(argv, { '-v', mount.volume .. ':' .. mount.destination })
+  end
+  -- An image with no default command (distroless) refuses a create without
+  -- one; it never runs.
+  vim.list_extend(argv, { '--entrypoint', '/rift-never-runs', spec.image })
+  return argv
+end
+
 --- Create, as the developer, the directories the app's volumes and binds
 --- below `moved` mount on in its new source. The daemon creates a missing
 --- mountpoint itself, and a native Linux daemon does it as root, inside the

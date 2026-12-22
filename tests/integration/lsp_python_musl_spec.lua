@@ -158,14 +158,28 @@ describe('rift integration (python, musl image)', function()
   end)
 
   it('reports the planted error through pyright too', function()
-    local ok, err = pcall(wait_for, 'a pyright diagnostic on the planted line', function()
+    local function planted()
       for _, d in ipairs(vim.diagnostic.get(main_buf)) do
         if d.lnum == 5 and (d.source or ''):lower():match('pyright') then
           return true
         end
       end
       return false
-    end)
+    end
+    -- pyright registers pull diagnostics twice while it starts. When its
+    -- answer to the first pull lands after the second registration, Neovim
+    -- (0.12) keeps the answer's result id but shows nothing, and every later
+    -- pull is answered "unchanged": the file shows no pyright error until it
+    -- changes. Seen on amd64 and arm64 runners 2026-12-22, through rift and
+    -- not because of it; a change to the buffer makes pyright answer in full.
+    vim.wait(60000, planted, 200)
+    if not planted() then
+      local line = vim.api.nvim_buf_get_lines(main_buf, 0, 1, false)[1]
+      vim.api.nvim_buf_set_lines(main_buf, 0, 1, false, { line .. ' ' })
+      vim.api.nvim_buf_set_lines(main_buf, 0, 1, false, { line })
+      vim.bo[main_buf].modified = false
+    end
+    local ok, err = pcall(wait_for, 'a pyright diagnostic on the planted line', planted)
     if not ok then
       -- What the server said, so a failure on CI can be read without a rerun.
       local lines = vim.fn.readfile(vim.lsp.log.get_filename())

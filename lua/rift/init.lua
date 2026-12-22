@@ -18,6 +18,10 @@ local defaults = {
   --- any warm connect many times over; a first-time install (a gopls
   --- build) outlasts it, and the user's server runs until rift takes over.
   hold_timeout = 30000,
+  --- Keep std's source for rust-analyzer and cargo's build folder on
+  --- Docker volumes, which a VM engine reads at native speed. Mirrored into
+  --- `.rift.json`; rift warns when the two differ.
+  volumes = true,
 }
 
 M.options = vim.deepcopy(defaults)
