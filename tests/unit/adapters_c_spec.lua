@@ -162,6 +162,49 @@ describe('rift.adapters.lsp.clangd', function()
     end)
   end)
 
+  describe('delivery(), the choice by host and image (RIFT-11 P1)', function()
+    local clangd = require('rift.adapters.lsp.clangd')
+    local P = {
+      amd64 = { arch = 'amd64', arch_name = 'x86_64' },
+      arm64 = { arch = 'arm64', arch_name = 'aarch64' },
+    }
+    local function image(arch, libc)
+      return vim.tbl_extend('force', P[arch], { libc = libc })
+    end
+
+    -- Every row of "what changes for whom" in the native clangd plan.
+    local rows = {
+      { 'amd64', 'amd64', 'gnu', 'zip' },
+      { 'amd64', 'amd64', 'musl', nil, 'Alpine' },
+      { 'amd64', 'arm64', 'gnu', nil, 'aarch64' },
+      { 'amd64', 'arm64', 'musl', nil, 'aarch64' },
+      { 'arm64', 'amd64', 'gnu', 'llvm' },
+      { 'arm64', 'amd64', 'musl', 'llvm' },
+      { 'arm64', 'arm64', 'gnu', 'llvm' },
+      { 'arm64', 'arm64', 'musl', 'llvm' },
+      -- An engine that did not say keeps today's choice, by the image alone.
+      { nil, 'amd64', 'gnu', 'zip' },
+      { nil, 'arm64', 'gnu', nil, 'aarch64' },
+      { nil, 'amd64', 'musl', nil, 'glibc' },
+    }
+    for _, row in ipairs(rows) do
+      local engine, arch, libc, want, says = unpack(row, 1, 5)
+      local name = string.format('%s engine, %s %s image', engine or 'unknown', arch, libc)
+      it(
+        name .. ': ' .. (want or 'refused'),
+        function()
+          local got, err = clangd.delivery(engine, image(arch, libc))
+          assert.equals(want, got)
+          if says then
+            assert.is_truthy(err and err:match(says), err)
+          else
+            assert.is_nil(err)
+          end
+        end
+      )
+    end
+  end)
+
   describe('the argv', function()
     it('enters through the package directory, not a bare binary', function()
       local conf = inject()

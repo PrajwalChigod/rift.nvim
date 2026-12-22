@@ -353,6 +353,76 @@ describe('rift.docker', function()
     end)
   end)
 
+  describe('arch_of()', function()
+    it("uses Docker's spelling, accepting the kernel's", function()
+      assert.equals('amd64', docker.arch_of('amd64\n'))
+      assert.equals('amd64', docker.arch_of('x86_64'))
+      assert.equals('arm64', docker.arch_of(' arm64 '))
+      assert.equals('arm64', docker.arch_of('AARCH64'))
+    end)
+
+    it('names nothing rift has no build for', function()
+      assert.is_nil(docker.arch_of('s390x'))
+      assert.is_nil(docker.arch_of(''))
+      assert.is_nil(docker.arch_of(nil))
+    end)
+  end)
+
+  describe('engine_arch()', function()
+    it('asks docker version once per binary, for the server side', function()
+      local calls, seen = 0, nil
+      local restore = stub_system(function(argv)
+        calls = calls + 1
+        seen = argv
+        return system_result({ code = 0, stdout = 'arm64\n' })
+      end)
+      local cfg = { docker = { bin = 'docker-arch-spec', args = {} } }
+
+      local first, second = docker.engine_arch(cfg), docker.engine_arch(cfg)
+      restore()
+
+      assert.equals('arm64', first)
+      assert.equals('arm64', second)
+      assert.equals(1, calls)
+      assert.same({ 'docker-arch-spec', 'version', '--format', '{{.Server.Arch}}' }, seen)
+    end)
+
+    it('asks again after a failure: an engine still starting answers later', function()
+      local up = false
+      local restore = stub_system(function()
+        if up then
+          return system_result({ code = 0, stdout = 'amd64\n' })
+        end
+        return system_result({ code = 1, stderr = 'Cannot connect to the Docker daemon\n' })
+      end)
+      local cfg = { docker = { bin = 'docker-arch-starting', args = {} } }
+
+      local before = docker.engine_arch(cfg)
+      up = true
+      local after = docker.engine_arch(cfg)
+      restore()
+
+      assert.is_nil(before)
+      assert.equals('amd64', after)
+    end)
+
+    it('is nil, and stays so, for an architecture rift has no build for', function()
+      local calls = 0
+      local restore = stub_system(function()
+        calls = calls + 1
+        return system_result({ code = 0, stdout = 'riscv64\n' })
+      end)
+      local cfg = { docker = { bin = 'docker-arch-riscv', args = {} } }
+
+      local first, second = docker.engine_arch(cfg), docker.engine_arch(cfg)
+      restore()
+
+      assert.is_nil(first)
+      assert.is_nil(second)
+      assert.equals(1, calls)
+    end)
+  end)
+
   describe('engine()', function()
     it('asks docker info once per binary and answers from that', function()
       local calls = 0
