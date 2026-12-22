@@ -14,6 +14,12 @@ uses [Semantic Versioning](https://semver.org/).
   runtime instead, so nothing has to change in the image, and
   `:checkhealth rift.lsp` says so, with the package as the way to use
   the musl build. (RIFT-52, #55)
+- A server started again just after it stopped -- `:lsp stop` or a
+  crash, then a file of its type opened before docker had removed the
+  old container -- no longer quits with "exit code 125". rift waits up to
+  about 3 seconds for the old container to go and starts the server
+  again, saying nothing; container names stay as they were. (RIFT-64,
+  #60)
 - The Go modules check finds the module cache where the image's own
   `go env` puts it. An image that set neither `GOMODCACHE` nor `GOPATH`
   keeps modules under `$HOME/go/pkg/mod`, so a module cache on a volume

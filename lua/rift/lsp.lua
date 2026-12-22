@@ -296,11 +296,91 @@ end
 ---@param server_name string
 ---@param container_name string the tooling container this client runs
 ---@return fun(code: integer, signal: integer, client_id: integer)
+--- `docker run`'s own status when it could not start the container, rather
+--- than the server's.
+local DOCKER_REFUSED = 125
+
+--- How long a start that lost the race for its container's name waits for
+--- the old container to go before starting again (RIFT-64).
+---@return integer milliseconds
+function M.name_wait()
+  return 3000
+end
+
+--- A server Neovim started again while its old container was still exiting
+--- -- `:lsp stop`, or a crash, then a file of its type opened before docker
+--- has removed the container -- gets the same `--name`, which docker
+--- refuses with status 125 while the old container holds it. Names stay
+--- stable, because the guard, `on_exit` and the shim all know a server by
+--- its container's name; instead the refused start waits for the old
+--- container to go, up to `name_wait`, and starts again on the open buffers.
+---
+--- Neovim's warning for the 125 is hidden by the exit callback itself
+--- (`on_exit`), before anything is asked: a client that never finished
+--- starting is reported sooner than one that ran. A 125 with no container
+--- holding the name is something else, said by rift instead and handed to
+--- `on_server_exit`.
+---@param server_name string
+---@param entry table `M.attached[server_name]`
+function M.restart_after_name_frees(server_name, entry)
+  async.run(function()
+    local function report()
+      if M.attached[server_name] == entry and type(M.on_server_exit) == 'function' then
+        M.on_server_exit(server_name, DOCKER_REFUSED, 0)
+      end
+    end
+    if not container_exists(entry.cfg, entry.container) then
+      log.warn(
+        string.format(
+          'rift: docker could not start %s (exit code %d); see :LspLog',
+          server_name,
+          DOCKER_REFUSED
+        )
+      )
+      return report()
+    end
+    log.debug(
+      string.format(
+        'rift: %s started while %s was still exiting; starting it again once that is gone',
+        server_name,
+        entry.container
+      )
+    )
+    local gone = async.wait(M.name_wait(), function()
+      return not container_exists(entry.cfg, entry.container)
+    end, 100)
+    if M.attached[server_name] ~= entry then
+      return
+    end
+    if not gone then
+      return report()
+    end
+    for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+      if
+        vim.api.nvim_buf_is_loaded(buf)
+        and vim.tbl_contains(entry.filetypes or {}, vim.bo[buf].filetype)
+      then
+        refire(buf)
+      end
+    end
+  end)
+end
+
 local function on_exit(server_name, container_name)
   return function(code, signal, client_id)
     -- Now, not in the scheduled callback: the client is unregistered soon
     -- after the exit callbacks return.
     local stopped = stop_requested(client_id)
+    -- A refused start never got going, and Neovim reports it before the
+    -- callback below runs: hide it now (RIFT-64).
+    local held = M.attached[server_name]
+    local refused = code == DOCKER_REFUSED
+      and not stopped
+      and held ~= nil
+      and held.container == container_name
+    if refused then
+      exits.expect(server_name)
+    end
 
     -- `on_exit` can run in a fast event context, where notify is not safe.
     -- Neovim's own warning comes two scheduler turns after this one, so
@@ -330,6 +410,9 @@ local function on_exit(server_name, container_name)
           exits.expect(server_name)
         end
         return
+      end
+      if refused and entry == held then
+        return M.restart_after_name_frees(server_name, entry)
       end
       if type(M.on_server_exit) == 'function' then
         M.on_server_exit(server_name, code, signal)
