@@ -17,7 +17,7 @@ local function value_of(argv, flag)
 end
 
 describe('rift.provision.runtime', function()
-  local cache, original_cache_dir, restore
+  local cache, original_cache_dir, restore, _
 
   before_each(function()
     cache = vim.fn.tempname()
