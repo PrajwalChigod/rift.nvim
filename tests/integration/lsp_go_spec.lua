@@ -312,6 +312,14 @@ describe('rift integration (go, gopls)', function()
     assert.is_false(vim.bo[dep].modifiable, 'the fetched buffer is modifiable')
     assert.is_true(vim.api.nvim_buf_line_count(dep) > 1, 'the fetched buffer is empty')
     assert.equals('go', vim.bo[dep].filetype)
+    -- The buffer joins gopls once its root is answered, a moment after it
+    -- opens. Waiting here keeps that join out of the next test, where it
+    -- would land after the stop and start gopls again (RIFT-64 now lets
+    -- that start succeed instead of failing on the name).
+    wait_for('the module-cache buffer to join gopls', function()
+      local c = gopls()
+      return c ~= nil and vim.lsp.buf_is_attached(dep, c.id)
+    end)
 
     vim.api.nvim_set_current_buf(main_buf)
   end)
