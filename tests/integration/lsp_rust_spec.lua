@@ -431,9 +431,20 @@ describe('rift integration (rust, rust-analyzer)', function()
       original(msg)
     end
 
+    -- Both commands run in the background, one after the other.
+    local function reconnect()
+      vim.cmd('RiftDisconnect')
+      wait_for('the disconnect', function()
+        return not require('rift.session').busy() and server() == nil
+      end)
+      vim.cmd('RiftConnect')
+      wait_for('the connect', function()
+        return not require('rift.session').busy() and server() ~= nil
+      end)
+    end
+
     -- This connect prepares them in the background; the servers do not wait.
-    vim.cmd('RiftDisconnect')
-    vim.cmd('RiftConnect')
+    reconnect()
     wait_for('both volumes to be ready', function()
       return #vim.tbl_filter(function(m)
         return m:find('is ready in a Docker volume', 1, true) ~= nil
@@ -442,11 +453,7 @@ describe('rift integration (rust, rust-analyzer)', function()
     log.info = original
 
     -- The next one runs on them.
-    vim.cmd('RiftDisconnect')
-    vim.cmd('RiftConnect')
-    wait_for('the rust_analyzer client to attach on the volumes', function()
-      return server() ~= nil
-    end)
+    reconnect()
     local cmd = table.concat(server().config.cmd, ' ')
     local target = volume.targets_of(FIXTURE)[1]
     assert.is_truthy(target, 'no build volume recorded')
