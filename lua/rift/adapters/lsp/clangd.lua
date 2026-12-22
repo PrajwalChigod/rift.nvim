@@ -21,6 +21,7 @@
 --- cache and the repo stays clean.
 local adapters = require('rift.adapters.lsp')
 local c = require('rift.languages.c')
+local docker = require('rift.docker')
 local path = require('rift.path')
 
 local M = {}
@@ -69,6 +70,20 @@ M.provision = {
   bin = 'clangd',
 }
 
+--- On an arm64 engine, LLVM's arm64 clangd through rift's own runtime
+--- (option D for an amd64 image, A for an arm64 one; RIFT-11). Anywhere else
+--- nil, which keeps the zip of `M.provision`. Asked once per daemon per
+--- session (`docker.engine_arch`), and only on the provisioning path.
+---@param cfg table
+---@param _app table
+---@return table? descriptor
+function M.provision_for(cfg, _app)
+  if docker.engine_arch(cfg) == 'arm64' then
+    return require('rift.provision.llvm_clangd').DESCRIPTOR
+  end
+  return nil
+end
+
 M.requires = {
   { bin = 'cc', why = 'clangd needs the system headers that come with a compiler' },
 }
@@ -82,11 +97,15 @@ M.requires = {
 function M.inject(ctx)
   local info = ctx.resolved.info or {}
 
-  local args = {
+  -- On an arm64 engine the entrypoint is rift's runtime loader, and what
+  -- it runs comes first: `--library-path <rt> <clangd> --resource-dir=…
+  -- --query-driver=…` (`provision/llvm_clangd.lua`, `launch`).
+  local args = vim.deepcopy(ctx.launch or {})
+  vim.list_extend(args, {
     '--background-index',
     '--clang-tidy',
     '--header-insertion=iwyu',
-  }
+  })
   -- Only when there is one. Pointing clangd at a directory with no
   -- compilation database in it is worse than letting it search.
   if info.compile_commands then

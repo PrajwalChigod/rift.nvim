@@ -627,6 +627,9 @@ function M.attach(cfg, app, root, server_name)
   resolved = languages.deliver(cfg, app, root, lang, resolved)
 
   local mounts, state = M.mounts(resolved, adapter)
+  -- What the delivery itself needs mounted: LLVM's clangd and rift's
+  -- runtime, on an arm64 engine.
+  vim.list_extend(mounts, (extra or {}).mounts or {})
 
   -- A server attached again while its client is up -- connect restoring
   -- rift's config after a later `vim.lsp.config` write took it -- keeps its
@@ -647,6 +650,7 @@ function M.attach(cfg, app, root, server_name)
     extra_mounts = mounts,
     state_dir = state,
     entry = (extra or {}).entry,
+    launch = (extra or {}).args,
   })
 
   -- rift never sets `cmd_env`: it would apply to the host-side `docker run`

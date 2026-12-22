@@ -5,6 +5,7 @@ local llvm = require('rift.provision.llvm_clangd')
 local provision = require('rift.provision')
 local run = require('rift.run')
 
+local H = require('tests.helpers')
 local HEX = string.rep('ab', 32)
 
 describe('rift.provision.llvm_clangd', function()
@@ -210,5 +211,146 @@ describe('rift.provision.llvm_clangd', function()
       local plain = llvm.stream_argv('22.1.6', '/t', '/t.sha', { xz = false, sha = { 'shasum' } })
       assert.is_truthy(plain[3]:find('tar -xJ', 1, true))
     end)
+  end)
+end)
+
+describe('rift.provision.llvm_clangd as a delivery kind (P4)', function()
+  local runtime = require('rift.provision.runtime')
+  local cache, saved
+
+  local APP = {
+    id = 'x',
+    name = 'app',
+    image = 'sha256:' .. string.rep('a', 64),
+    image_ref = 'gcc:14',
+    running = true,
+    user = '',
+    env = {},
+    workdir = '/src',
+    mounts = {},
+    platform = 'linux/amd64',
+  }
+  local ADAPTER = {
+    name = 'clangd',
+    languages = { 'c' },
+    provision = { kind = 'release_dir', repo = 'clangd/clangd', bin = 'clangd' },
+    provision_for = function()
+      return llvm.DESCRIPTOR
+    end,
+  }
+
+  before_each(function()
+    cache = vim.fn.tempname()
+    vim.fn.mkdir(cache, 'p')
+    saved = {
+      cache_dir = run.cache_dir,
+      ensure_version = llvm.ensure_version,
+      runtime_ensure = runtime.ensure,
+      github_latest = provision.github_latest,
+    }
+    run.cache_dir = function()
+      return cache
+    end
+    -- A version "installed" by writing its marker, as the stream would.
+    llvm.ensure_version = function(tag, opts)
+      local dir = llvm.dir(tag)
+      if not vim.uv.fs_stat(dir .. '/bin/clangd') then
+        if opts and opts.dry_run then
+          return nil, 'no clangd ' .. tag
+        end
+        vim.fn.mkdir(dir .. '/bin', 'p')
+        vim.fn.writefile({}, dir .. '/bin/clangd')
+      end
+      return dir
+    end
+    runtime.ensure = function()
+      return cache .. '/bin/linux-arm64/rt/2c7d65beae86'
+    end
+  end)
+
+  after_each(function()
+    run.cache_dir = saved.cache_dir
+    llvm.ensure_version = saved.ensure_version
+    runtime.ensure = saved.runtime_ensure
+    provision.github_latest = saved.github_latest
+    vim.fn.delete(cache, 'rf')
+  end)
+
+  it('returns the loader as the entrypoint, with the launcher and mounts', function()
+    provision.github_latest = function(repo)
+      assert.equals('clangd/clangd', repo)
+      return '22.1.6'
+    end
+
+    local bin, err, extra = provision.ensure(H.cfg(), APP, ADAPTER, { root = '/proj' })
+
+    assert.is_nil(err)
+    assert.equals('/opt/rift-rt/ld-linux-aarch64.so.1', bin)
+    assert.equals('/opt/rift-llvm/bin/clangd', extra.args[3])
+    assert.equals('--resource-dir=/opt/rift-llvm/lib/clang/22', extra.args[4])
+    assert.same({
+      { source = llvm.dir('22.1.6'), dst = '/opt/rift-llvm', readonly = true },
+      {
+        source = cache .. '/bin/linux-arm64/rt/2c7d65beae86',
+        dst = '/opt/rift-rt',
+        readonly = true,
+      },
+    }, extra.mounts)
+    -- `latest` moved the shared link, so the next start asks nothing.
+    assert.equals(llvm.dir('22.1.6'), vim.uv.fs_realpath(llvm.link()))
+  end)
+
+  it('answers from the shared link without the network', function()
+    llvm.ensure_version('22.1.6')
+    vim.uv.fs_symlink('versions/clangd/llvm/22.1.6', llvm.link())
+    provision.github_latest = function()
+      error('no network on the hot path')
+    end
+
+    local bin, err, extra = provision.ensure(H.cfg(), APP, ADAPTER, { root = '/proj' })
+
+    assert.is_nil(err)
+    assert.equals('/opt/rift-rt/ld-linux-aarch64.so.1', bin)
+    assert.equals(llvm.dir('22.1.6'), extra.mounts[1].source)
+  end)
+
+  it('runs a pin from its own directory and leaves the shared link alone', function()
+    provision.github_latest = function()
+      error('a pin needs no lookup')
+    end
+
+    local _, err, extra =
+      provision.ensure(H.cfg(), APP, ADAPTER, { root = '/proj', version = '21.1.8' })
+
+    assert.is_nil(err)
+    assert.equals(llvm.dir('21.1.8'), extra.mounts[1].source)
+    assert.equals('--resource-dir=/opt/rift-llvm/lib/clang/21', extra.args[4])
+    assert.is_nil(vim.uv.fs_lstat(llvm.link()))
+  end)
+
+  it('says it is missing on a dry run, and fetches nothing', function()
+    provision.github_latest = function()
+      error('a dry run asks nothing')
+    end
+
+    local bin, err = provision.ensure(H.cfg(), APP, ADAPTER, { root = '/proj', dry_run = true })
+
+    assert.is_nil(bin)
+    assert.is_truthy(err:match('linux/arm64'), err)
+  end)
+
+  it('moves the shared link on :RiftUpdate', function()
+    llvm.ensure_version('22.1.6')
+    vim.uv.fs_symlink('versions/clangd/llvm/22.1.6', llvm.link())
+    provision.github_latest = function(_, _, opts)
+      assert.is_true(opts.force)
+      return '23.1.0'
+    end
+
+    local update, err = provision.update(H.cfg(), APP, ADAPTER, {})
+
+    assert.is_nil(err)
+    assert.same({ changed = true, tag = '23.1.0' }, update)
+    assert.equals(llvm.dir('23.1.0'), vim.uv.fs_realpath(llvm.link()))
   end)
 end)
