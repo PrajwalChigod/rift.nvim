@@ -294,7 +294,7 @@ M.DESCRIPTOR = { kind = 'llvm_clangd', repo = 'clangd/clangd', bin = 'clangd' }
 --- own, beside `/opt/rift`: for an amd64 image that one is `bin/linux-amd64`,
 --- and these two are arm64 whatever the image is.
 M.MOUNT = '/opt/rift-llvm'
-M.RT_MOUNT = '/opt/rift-rt'
+M.RT_MOUNT = runtime.MOUNT
 
 --- The shared link `latest` runs from: `bin/linux-arm64/clangd-llvm`.
 ---@return string
@@ -337,7 +337,7 @@ end
 ---@return { container_bin: string, args: string[], mounts: table[] }
 function M.launch(tag, dir, rt)
   return {
-    container_bin = M.RT_MOUNT .. '/' .. runtime.LOADER,
+    container_bin = M.RT_MOUNT .. '/' .. runtime.loader('arm64'),
     args = {
       '--library-path',
       M.RT_MOUNT,
@@ -383,7 +383,7 @@ function M.ensure(ctx)
     end
   end
 
-  local rt, rerr = runtime.ensure(ctx.cfg, ctx.root, { dry_run = ctx.dry_run })
+  local rt, rerr = runtime.ensure(ctx.cfg, ctx.root, { dry_run = ctx.dry_run, arch = 'arm64' })
   if not rt then
     return nil, rerr
   end

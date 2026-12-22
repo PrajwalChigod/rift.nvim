@@ -8,6 +8,12 @@ uses [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- pyright, basedpyright and ts_ls work in a musl image without libstdc++,
+  as `python:*-alpine` ships. rift used to refuse them there and name
+  the package to add. It now runs its glibc Node through its own small
+  runtime instead, so nothing has to change in the image, and
+  `:checkhealth rift.lsp` says so, with the package as the way to use
+  the musl build. (RIFT-52, #55)
 - The Go modules check finds the module cache where the image's own
   `go env` puts it. An image that set neither `GOMODCACHE` nor `GOPATH`
   keeps modules under `$HOME/go/pkg/mod`, so a module cache on a volume

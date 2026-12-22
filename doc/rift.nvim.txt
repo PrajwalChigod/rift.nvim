@@ -881,10 +881,11 @@ Everything rift downloads or caches lives under `stdpath('cache')/rift/`:
                          gopls's file cache and Go's build cache (see
                          |rift-go|)
     index/<project>/     clangd's index (see |rift-c|)
-    bin/linux-arm64/rt/<digest>/
-                         rift's arm64 C runtime, mounted read-only at
-                         /opt/rift-rt, for LLVM's clangd on an arm64
-                         engine (see |rift-c|)
+    bin/<os>-<arch>/rt/<digest>/
+                         rift's own glibc runtime, mounted read-only at
+                         /opt/rift-rt: for LLVM's clangd on an arm64
+                         engine (see |rift-c|), and for rift's glibc Node
+                         in a musl image without libstdc++
     bin/linux-arm64/versions/clangd/llvm/<version>/
                          LLVM's arm64 clangd and its headers, mounted
                          read-only at /opt/rift-llvm
@@ -1195,14 +1196,19 @@ message names the other services you could bind instead: >
     :RiftInit builder
 <
 
-rift refuses pyright, basedpyright or ts_ls on an Alpine image.~
+pyright, basedpyright or ts_ls on an Alpine image without libstdc++.~
 
 These run on a Node that rift provides. Its musl build links `libgcc_s`
 and `libstdc++` from the image, and plain `alpine`, `python:*-alpine` and
-`golang:*-alpine` have neither. rift checks once per image and, rather
-than attaching a server that cannot start, names the missing library. Add
-`RUN apk add --no-cache libstdc++` to the Dockerfile (it brings `libgcc`
-with it), rebuild, and run |:RiftConnect|.
+`golang:*-alpine` have neither. rift checks once per image and, where the
+musl build cannot start, runs its glibc Node instead, through a small C
+runtime of its own mounted at `/opt/rift-rt` (copied once out of a
+digest-pinned `debian:bookworm-slim`), so the image's C library does not
+matter. `:checkhealth rift.lsp` says when that happens. To use the musl
+build instead, add `RUN apk add --no-cache libstdc++` to the Dockerfile
+(it brings `libgcc` with it), rebuild, and run |:RiftConnect|. Only when
+rift's runtime cannot be prepared does it refuse the server, naming the
+missing library.
 
 A dependency I installed in the running container is not resolved.~
 

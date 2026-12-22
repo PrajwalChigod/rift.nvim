@@ -314,9 +314,21 @@ function M.resolve(cfg, app, root)
     -- one is no reason not to know which TypeScript the project is on: ask
     -- the same question with rift's. Only now, so a project whose image has
     -- Node never downloads rift's for this.
-    local rift_node, nerr = provision.node(cfg, app, root)
+    local rift_node, nerr, launcher = provision.node(cfg, app, root)
     if rift_node then
-      stdout, err, code = run.probe(cfg, app, root, rift_node, { '-e', PROBE }, probe_opts)
+      -- Through rift's runtime on a musl image without libstdc++ (RIFT-52):
+      -- its arguments first, its mount beside the probe's own.
+      local args = vim.list_extend(vim.deepcopy((launcher or {}).args or {}), { '-e', PROBE })
+      local opts = probe_opts
+      if launcher and launcher.mounts then
+        opts = vim.tbl_extend('force', probe_opts, {
+          extra_mounts = vim.list_extend(
+            vim.deepcopy(probe_opts.extra_mounts or {}),
+            launcher.mounts
+          ),
+        })
+      end
+      stdout, err, code = run.probe(cfg, app, root, rift_node, args, opts)
       info.asked = not (err == 'missing' or err == 'not-executable')
     else
       log.debug("rift: no node in the image, and none of rift's to ask with: " .. tostring(nerr))

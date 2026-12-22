@@ -3,10 +3,12 @@
 ---
 --- rift's musl Node loads libgcc_s and libstdc++ from the image. Before
 --- 0.1.15 pyright, basedpyright and ts_ls exited 127 three times there and
---- rift gave up without saying why. Now rift runs Node once in a probe,
---- refuses the server with the library and the package to add, and starts
---- no container for it. `ty` is a static binary, so the same project still
---- gets a checker: the refusal is per server, not per image.
+--- rift gave up without saying why; 0.1.15 refused the server with the
+--- package to add. Since 0.2.0 (RIFT-52) rift runs Node once in a probe and,
+--- when it cannot run, serves the server on its glibc Node through its own
+--- runtime instead. The refusal stays for when that runtime cannot be had,
+--- covered by the unit tests. `ty` is a static binary and attaches either
+--- way.
 ---
 --- Requires `tests/integration/setup.sh` to have run. Skipped unless
 --- `RIFT_INTEGRATION` is set; `make test-integration` sets it.
@@ -143,23 +145,45 @@ describe('rift integration (python, musl image)', function()
 
   before_each(connect)
 
-  it('refuses pyright, naming the missing library and the package to add', function()
-    local refusal
-    for _, msg in ipairs(errors) do
-      if msg:match('pyright cannot run') then
-        refusal = msg
-      end
-    end
-    assert.is_truthy(refusal, 'no refusal for pyright, got: ' .. vim.inspect(errors))
-    assert.is_truthy(refusal:match('libgcc_s') or refusal:match('libstdc%+%+'), refusal)
-    assert.is_truthy(refusal:find('apk add --no-cache libstdc++', 1, true), refusal)
-    assert.is_truthy(refusal:find(CONTAINER, 1, true), refusal)
+  it("serves pyright on rift's glibc Node through rift's runtime, with no error", function()
+    assert.same({}, errors)
+    wait_for('the pyright client to attach', function()
+      return vim.lsp.get_clients({ name = 'pyright' })[1] ~= nil
+    end)
+    local client = vim.lsp.get_clients({ name = 'pyright' })[1]
+    assert.is_true(vim.lsp.buf_is_attached(main_buf, client.id), 'pyright is not on the buffer')
+    local cmd = client.config.cmd
+    assert.equals('/opt/rift-rt/node', cmd[vim.fn.index(cmd, '--entrypoint') + 2])
+    assert.is_true(vim.tbl_contains(cmd, '/opt/rift-rt/execpath.js'), vim.inspect(cmd))
   end)
 
-  it('starts no container and no client for the server it refused', function()
-    assert.same({}, vim.lsp.get_clients({ name = 'pyright' }))
-    for _, name in ipairs(tooling_containers()) do
-      assert.is_nil(name:match('%-pyright%-'), 'a pyright container is running: ' .. name)
+  it('reports the planted error through pyright too', function()
+    local ok, err = pcall(wait_for, 'a pyright diagnostic on the planted line', function()
+      for _, d in ipairs(vim.diagnostic.get(main_buf)) do
+        if d.lnum == 5 and (d.source or ''):lower():match('pyright') then
+          return true
+        end
+      end
+      return false
+    end)
+    if not ok then
+      -- What the server said, so a failure on CI can be read without a rerun.
+      local lines = vim.fn.readfile(vim.lsp.log.get_filename())
+      local said = vim.tbl_filter(function(l)
+        return l:find('stderr', 1, true) ~= nil or l:find('pyright', 1, true) ~= nil
+      end, vim.list_slice(lines, math.max(1, #lines - 400)))
+      local diags = vim.tbl_map(function(d)
+        return string.format('%s:%d %s', tostring(d.source), d.lnum, d.message:sub(1, 60))
+      end, vim.diagnostic.get(main_buf))
+      error(
+        string.format(
+          '%s\ndiagnostics: %s\nlsp.log:\n%s',
+          tostring(err),
+          vim.inspect(diags),
+          table.concat(vim.list_slice(said, math.max(1, #said - 40)), '\n')
+        ),
+        0
+      )
     end
   end)
 
@@ -183,7 +207,7 @@ describe('rift integration (python, musl image)', function()
     end)
   end)
 
-  it('gives the same advice in :checkhealth rift.lsp', function()
+  it('says so in :checkhealth rift.lsp, with the package as the alternative', function()
     -- The report opens a buffer of its own, and `config.root()` falls back
     -- to the cwd from there: without this it reports rift's own checkout.
     local cwd = vim.fn.getcwd()
@@ -201,12 +225,16 @@ describe('rift integration (python, musl image)', function()
     vim.cmd('buffer ' .. main_buf)
 
     assert.is_truthy(
+      report:find("through rift's own runtime", 1, true),
+      'no runtime line in the report:\n' .. report
+    )
+    assert.is_truthy(
       report:find('apk add --no-cache libstdc++', 1, true),
       'no libstdc++ advice in the report:\n' .. report
     )
   end)
 
-  it('takes the ty container down on :RiftDisconnect', function()
+  it('takes the containers down on :RiftDisconnect', function()
     vim.cmd('RiftDisconnect')
     wait_for('the tooling containers to go', function()
       return not require('rift.session').busy() and #tooling_containers() == 0

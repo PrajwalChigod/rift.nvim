@@ -193,7 +193,8 @@ end
 ---@param ctx rift.provision.Ctx
 ---@return string? host_bin
 ---@return string? err
----@return { entry: string }? extra the bundle's in-container path
+---@return table? extra `entry`, the bundle's in-container path, and Node's
+---  launcher (`container_bin`, `args`, `mounts`) when it runs through rift's runtime
 function M.ensure(ctx)
   local desc, name = ctx.descriptor, ctx.adapter.name
   local pkg = desc.npm
@@ -215,14 +216,17 @@ function M.ensure(ctx)
 
   -- The runtime first: it has its own hot path, and a bundle without it is
   -- not runnable anyway.
-  local node_bin, nerr = node.ensure(ctx)
+  local node_bin, nerr, launcher = node.ensure(ctx)
   if not node_bin then
     return nil, nerr
   end
 
-  --- What `ensure` answers for the entry script at `host_entry`.
+  --- What `ensure` answers for the entry script at `host_entry`: plus Node's
+  --- launcher when it runs through rift's runtime (RIFT-52).
   local function answer(host_entry)
-    return node_bin, nil, { entry = provision.container_path(ctx, host_entry) }
+    local extra = vim.deepcopy(launcher or {})
+    extra.entry = provision.container_path(ctx, host_entry)
+    return node_bin, nil, extra
   end
 
   -- Hot path. A single stat, no network. A pin runs its own version's
