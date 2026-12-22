@@ -6,6 +6,7 @@ local locations = require('rift.lsp.locations')
 local lsp = require('rift.lsp')
 local remote = require('rift.remote')
 local run = require('rift.run')
+local usage = require('rift.usage')
 local session = require('rift.session')
 local H = require('tests.helpers')
 
@@ -2121,6 +2122,34 @@ describe('rift.session', function()
       assert.equals(0, vim.fn.isdirectory(run.env_dir(root)))
       assert.equals(1, vim.fn.filereadable(other))
       assert.equals(1, #notified('the env files'))
+    end)
+
+    it('removes a server version no other project uses, and keeps one another uses', function()
+      write_config(bound_config())
+      local function version(rel)
+        local dir = cache .. '/' .. rel
+        vim.fn.mkdir(dir, 'p')
+        return dir
+      end
+      local ty = version('bin/linux-arm64/versions/ty/0.1')
+      local ruff = version('bin/linux-arm64/versions/ruff/0.9')
+      local elsewhere = vim.fn.tempname()
+      vim.fn.mkdir(elsewhere, 'p')
+      usage.record(root, 'ty', { ty })
+      usage.record(root, 'ruff', { ruff })
+      usage.record(elsewhere, 'ruff', { ruff })
+
+      session.cleanup(root)
+
+      assert.equals(0, vim.fn.isdirectory(ty))
+      assert.equals(1, vim.fn.isdirectory(ruff))
+      local done = notified('which no other project uses')
+      assert.equals(1, #done)
+      assert.is_truthy(done[1].msg:find('ty, which no other project uses', 1, true))
+      assert.is_truthy(
+        done[1].msg:find('kept ruff, which ' .. vim.fn.fnamemodify(elsewhere, ':~'), 1, true)
+      )
+      vim.fn.delete(elsewhere, 'rf')
     end)
 
     it('says so when there is nothing to clean up', function()

@@ -226,6 +226,9 @@ still running waits for it to finish, and says so.
 
         The link is shared by every project on this machine, so updating
         `ty` here updates it everywhere -- which is what `latest` means.
+        The version it replaces stays in the cache, since a server in
+        another Neovim may still run from it; |:RiftCleanup| removes it once
+        no project uses it.
 
                                                                *:RiftSnapshot*
 :RiftSnapshot
@@ -271,9 +274,24 @@ still running waits for it to finish, and says so.
         - the project's |:RiftSnapshot| images
         - state a debug or test adapter saved for the project
 
-        The server binaries in rift's cache stay, and so do the log files
-        a server keeps for itself, because every project on this machine
-        shares them. Run |:RiftInit| to use rift here again.
+        Then what every project on this machine shares -- a server
+        version, rift's runtime, std's source for a Rust toolchain -- goes
+        too, once no other project uses it, and rift names what it kept
+        and for which project. Each attach records which of these the
+        project runs from, in `use/<project>.json` in the cache. A version
+        is still in use while a project that recorded it exists on disk,
+        or while any rift container for that project is running, in any
+        Neovim; a pinned version counts like `latest`. A version nobody
+        recorded and no `latest` link points at is removed too, once it is
+        an hour old. The log files a server keeps for itself stay.
+
+        A project folder that was moved or deleted stops counting, so its
+        versions can go; its next connect downloads them again. To remove
+        all of rift's data on this machine at once, quit every Neovim
+        using rift and run: >
+            :lua vim.fn.delete(vim.fn.stdpath('cache') .. '/rift', 'rf')
+<
+        Run |:RiftInit| to use rift here again.
 
                                                              *rift-daily-flow*
 DAILY FLOW
@@ -839,11 +857,14 @@ Everything rift downloads or caches lives under `stdpath('cache')/rift/`:
                          std's source for a Rust toolchain whose image
                          has none, mounted read-only at /opt/rift-rust-src
                          (see |rift-rust|); shared by every project on that
-                         toolchain, so |:RiftCleanup| keeps it
+                         toolchain; |:RiftCleanup| removes it once no
+                         project uses it
     state/<server>/      scratch space a server writes to, mounted at
                          `/opt/rift-state/<server>`; a debug or test
                          adapter keeps a project's state in
                          `state/<adapter>/<project>/`
+    use/<project>.json   which shared versions each project runs from,
+                         for |:RiftCleanup|
     downloads/           release archives and the cached "latest" answer
 
 The architecture is the image's, not the host's: a `linux/amd64` image

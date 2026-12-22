@@ -25,6 +25,14 @@ uses [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- `:RiftCleanup` also removes the server versions, rift's runtime and
+  std's source that no other project uses, and says what it kept and for
+  which project. Each attach records which of them the project runs
+  from, in `use/<project>.json` in rift's cache; a project whose folder
+  is gone stops counting, and one with a running rift container counts
+  in any Neovim. `:RiftUpdate` still keeps the version it replaces until
+  a cleanup finds nobody using it. The help gives a one-line way to
+  remove all of rift's data. (RIFT-62, #57)
 - `:h rift` says next to `overrides.<server>.version` that a server
   binary placed in rift's binaries folder by hand is not supported, and
   that pinning is how to choose a version.
