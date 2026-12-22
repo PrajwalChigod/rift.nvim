@@ -215,6 +215,54 @@ describe('rift.volume', function()
     end)
   end)
 
+  it("removes a host folder it cannot delete itself through the app's image, as root", function()
+    local dir = cache .. '/target/linux-amd64/k'
+    vim.fn.mkdir(dir .. '/debug', 'p')
+    vim.fn.writefile({ 'x' }, dir .. '/.rustc_info.json')
+    local real = vim.fn.delete
+    local first = true
+    -- What a runner's user meets on root's files: the first delete fails.
+    vim.fn.delete = function(path, flags)
+      if first and path == dir then
+        first = false
+        return -1
+      end
+      return real(path, flags)
+    end
+    local ok = volume.remove_host_dir(H.cfg(), { image = 'img' }, dir)
+    vim.fn.delete = real
+
+    assert.is_true(ok)
+    assert.equals(0, vim.fn.isdirectory(dir))
+    local rm = calls[#calls]
+    assert.same(
+      { 'run', '--rm', '--user', '0:0', '-v', dir .. ':/rift-old' },
+      vim.list_slice(rm, 1, 6)
+    )
+    assert.same({ '--entrypoint', 'rm', 'img', '-rf' }, vim.list_slice(rm, 7, 10))
+    local targets = vim.list_slice(rm, 11)
+    table.sort(targets)
+    assert.same({ '/rift-old/.rustc_info.json', '/rift-old/debug' }, targets)
+    assert.same({}, said)
+  end)
+
+  it('says where the old copy is when even that cannot remove it', function()
+    local dir = cache .. '/target/linux-amd64/k'
+    vim.fn.mkdir(dir .. '/debug', 'p')
+    local real = vim.fn.delete
+    vim.fn.delete = function(path, flags)
+      if path == dir then
+        return -1
+      end
+      return real(path, flags)
+    end
+    local ok = volume.remove_host_dir(H.cfg(), { image = 'img' }, dir)
+    vim.fn.delete = real
+
+    assert.is_false(ok)
+    assert.equals(1, #said_like(dir))
+  end)
+
   it("lists a project's build volumes from its records", function()
     local app = { image = 'i', user = '', platform = 'linux/arm64' }
     volume.rust_target(H.cfg(), app, '/p')

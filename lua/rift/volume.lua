@@ -400,6 +400,52 @@ function M.rust_target(cfg, app, root)
   return ready and name or nil
 end
 
+--- Remove a host folder the app's user filled, which on a native Linux
+--- engine is often root's: cargo in a `rust` image builds as root, and the
+--- developer cannot delete what it wrote. Plain deletion first; what is
+--- left goes through the app's own image, as root, with its `rm` (no
+--- shell). An image with no `rm` leaves the folder, which is then said.
+---@param cfg table
+---@param app table from `container.inspect`
+---@param dir string host folder
+---@return boolean removed
+function M.remove_host_dir(cfg, app, dir)
+  if vim.fn.isdirectory(dir) == 0 or vim.fn.delete(dir, 'rf') == 0 then
+    return true
+  end
+  local args = {
+    'run',
+    '--rm',
+    '--user',
+    '0:0',
+    '-v',
+    dir .. ':/rift-old',
+    '--entrypoint',
+    'rm',
+    app.image,
+    '-rf',
+  }
+  local names = 0
+  for name in vim.fs.dir(dir) do
+    args[#args + 1] = '/rift-old/' .. name
+    names = names + 1
+  end
+  if names > 0 then
+    docker.run(cfg, args, { timeout = 120000 })
+  end
+  if vim.fn.delete(dir, 'rf') == 0 then
+    return true
+  end
+  log.info(
+    string.format(
+      "rift: cargo's build folder now lives in a Docker volume; %s, the old copy, "
+        .. 'is not yours to delete (remove it with sudo rm -rf)',
+      dir
+    )
+  )
+  return false
+end
+
 --- Remove a volume and its record. Docker refuses while a container uses
 --- it, which is the protection a shared volume needs.
 ---@param cfg table

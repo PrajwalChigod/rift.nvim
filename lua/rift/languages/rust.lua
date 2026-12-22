@@ -78,9 +78,7 @@ local function target_volume(cfg, app, root)
     return nil
   end
   local host = provision.project_path('target', root, (app.platform or 'unknown'):gsub('/', '-'))
-  if vim.fn.isdirectory(host) == 1 then
-    vim.fn.delete(host, 'rf')
-  end
+  volume.remove_host_dir(cfg, app, host)
   return {
     dir = M.TARGET_DIR .. '/target',
     mounts = { { volume = name, dst = M.TARGET_DIR } },
