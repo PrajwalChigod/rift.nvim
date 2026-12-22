@@ -46,6 +46,33 @@ function M.index_dir(root)
   return provision.project_dir('index', root)
 end
 
+--- The directory clangd stores its shards in: `index/` inside the mount.
+---
+--- rift creates it, as the developer, before clangd can. clangd creates it
+--- otherwise, as the container's user -- root, in most images -- with mode
+--- 0750 (LLVM's `create_directories` default, 0770, under the container's
+--- umask). On Docker Desktop and OrbStack file sharing hands every file to
+--- the developer, so nobody noticed. On a native Linux engine the developer
+--- then can neither read the shards nor delete them: `:RiftCleanup` and a
+--- plain `rm -rf` fail on the directory (RIFT-3; seen on a GitHub runner
+--- 2026-12-22 as "clangd saves no shards", which was the runner's user
+--- failing to list a root-only directory).
+---
+--- Made the developer's, and writable by any uid like `index_dir`: clangd
+--- still writes its shards as the container's user, but into a directory
+--- the developer owns, so they can be read and removed. A directory an older
+--- rift left behind, owned by root, is left as it is: clangd keeps using it.
+---@param root string host project path
+---@return string host_dir
+function M.storage_dir(root)
+  local dir = M.index_dir(root) .. '/index'
+  if not vim.uv.fs_stat(dir) then
+    run.mkdir(dir)
+    vim.uv.fs_chmod(dir, 511) -- 0777
+  end
+  return dir
+end
+
 --- Where clangd writes inside the container -- the path it would have used
 --- anyway, which is the point of mounting over it.
 ---
@@ -113,6 +140,7 @@ function M.resolve_for(lang, cfg, root)
   -- (verified 2026-11-14, Docker 27.5). An existing directory is mounted
   -- over as it is.
   run.mkdir(mount)
+  M.storage_dir(root)
 
   if not info.compile_commands then
     log.warn(

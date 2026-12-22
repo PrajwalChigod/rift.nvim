@@ -546,14 +546,30 @@ describe('rift integration (c, clangd)', function()
     assert.same({}, vim.fn.glob(BUILD .. '/.cache/clangd/*', false, true))
     assert.same({}, vim.fn.glob(FIXTURE .. '/.cache/clangd/*', false, true))
 
-    -- Deliberately not asserted: that clangd leaves `*.idx` shards behind.
-    -- Verified 2026-09-12 against 22.1.6 -- on a GitHub runner clangd loads
-    -- the database, reports `Indexed <file> (N symbols...)` within 60ms and
-    -- persists nothing, logging no reason; under Docker Desktop the same
-    -- image and fixture writes 31 shards in about a second. Whether a shard
-    -- reaches disk is clangd's storage decision on that host, not rift's
-    -- contract, and waiting on it cost two ten-minute CI failures that said
-    -- nothing about rift. See dev-docs/README.md, "Known issues".
+    -- 4. ...and the shards are the developer's to read and delete. rift
+    -- creates clangd's storage directory itself; when clangd created it, as
+    -- root with mode 0750, a native Linux engine (this runner) left shards
+    -- the developer could not even list, which looked like clangd saving
+    -- nothing (RIFT-3, 2026-12-22). The fixture writes ~30 within a second.
+    local storage = index .. '/index'
+    assert.equals(
+      vim.uv.getuid(),
+      assert(vim.uv.fs_stat(storage)).uid,
+      "clangd's storage directory is not the developer's"
+    )
+    local shards_ok, shards_err = pcall(
+      wait_for,
+      'clangd to save a shard the developer can read',
+      function()
+        assert(clangd(), 'the clangd client exited while waiting')
+        return #vim.fn.glob(storage .. '/*.idx', false, true) > 0
+      end,
+      60000
+    )
+    assert.is_true(
+      shards_ok,
+      string.format('%s\n  clangd said:\n%s', tostring(shards_err), clangd_said(25))
+    )
   end)
 
   it('takes the tooling container down on :RiftDisconnect', function()
