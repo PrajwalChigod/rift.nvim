@@ -158,7 +158,7 @@ describe('rift integration (python, musl image)', function()
   end)
 
   it('reports the planted error through pyright too', function()
-    wait_for('a pyright diagnostic on the planted line', function()
+    local ok, err = pcall(wait_for, 'a pyright diagnostic on the planted line', function()
       for _, d in ipairs(vim.diagnostic.get(main_buf)) do
         if d.lnum == 5 and (d.source or ''):lower():match('pyright') then
           return true
@@ -166,6 +166,25 @@ describe('rift integration (python, musl image)', function()
       end
       return false
     end)
+    if not ok then
+      -- What the server said, so a failure on CI can be read without a rerun.
+      local lines = vim.fn.readfile(vim.lsp.log.get_filename())
+      local said = vim.tbl_filter(function(l)
+        return l:find('stderr', 1, true) ~= nil or l:find('pyright', 1, true) ~= nil
+      end, vim.list_slice(lines, math.max(1, #lines - 400)))
+      local diags = vim.tbl_map(function(d)
+        return string.format('%s:%d %s', tostring(d.source), d.lnum, d.message:sub(1, 60))
+      end, vim.diagnostic.get(main_buf))
+      error(
+        string.format(
+          '%s\ndiagnostics: %s\nlsp.log:\n%s',
+          tostring(err),
+          vim.inspect(diags),
+          table.concat(vim.list_slice(said, math.max(1, #said - 40)), '\n')
+        ),
+        0
+      )
+    end
   end)
 
   it('still attaches ty, which needs nothing from the image', function()

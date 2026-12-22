@@ -130,11 +130,11 @@ local function check_runtime(cfg, app, root, adapter)
     health.info(
       string.format(
         "%s: the image cannot run rift's musl Node, so it runs rift's glibc Node through "
-          .. "rift's own runtime (%s)",
+          .. "rift's own runtime (%s). To use the musl build instead, add "
+          .. '`RUN apk add --no-cache libstdc++` to the Dockerfile',
         adapter.name,
         first:match('has no (%S-)%.?$') or 'a library is missing'
-      ),
-      { 'or add `RUN apk add --no-cache libstdc++` to the Dockerfile to use the musl build' }
+      )
     )
   end
 end

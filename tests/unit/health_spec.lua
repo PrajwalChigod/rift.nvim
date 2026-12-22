@@ -1132,7 +1132,7 @@ describe('rift.lsp.health', function()
       assert.equals(1, #reported)
       assert.equals('info', reported[1].level)
       assert.is_truthy(reported[1].msg:find('libgcc_s.so.1', 1, true), reported[1].msg)
-      assert.is_truthy(reported[1].advice[1]:find('apk add --no-cache libstdc++', 1, true))
+      assert.is_truthy(reported[1].msg:find('apk add --no-cache libstdc++', 1, true))
       assert.same({}, matching('cannot run in container'))
     end)
 
