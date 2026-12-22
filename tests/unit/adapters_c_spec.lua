@@ -190,18 +190,15 @@ describe('rift.adapters.lsp.clangd', function()
     for _, row in ipairs(rows) do
       local engine, arch, libc, want, says = unpack(row, 1, 5)
       local name = string.format('%s engine, %s %s image', engine or 'unknown', arch, libc)
-      it(
-        name .. ': ' .. (want or 'refused'),
-        function()
-          local got, err = clangd.delivery(engine, image(arch, libc))
-          assert.equals(want, got)
-          if says then
-            assert.is_truthy(err and err:match(says), err)
-          else
-            assert.is_nil(err)
-          end
+      it(name .. ': ' .. (want or 'refused'), function()
+        local got, err = clangd.delivery(engine, image(arch, libc))
+        assert.equals(want, got)
+        if says then
+          assert.is_truthy(err and err:match(says), err)
+        else
+          assert.is_nil(err)
         end
-      )
+      end)
     end
   end)
 
