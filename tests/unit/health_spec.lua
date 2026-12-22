@@ -1102,7 +1102,7 @@ describe('rift.lsp.health', function()
       assert.same({}, lines('error'))
     end)
 
-    it("is red when rift's Node cannot run in a musl image, with the package to add", function()
+    it("says rift's Node runs through rift's runtime in a musl image without libstdc++", function()
       assert.is_true(
         config.save(
           root,
@@ -1126,11 +1126,14 @@ describe('rift.lsp.health', function()
 
       lsp_health.check()
 
-      local reported = matching('pyright cannot run in container')
+      -- RIFT-52: no longer a refusal. The attach serves it through rift's
+      -- runtime, and health says so, with the package as the alternative.
+      local reported = matching("runs rift's glibc Node through rift's own runtime")
       assert.equals(1, #reported)
-      assert.equals('error', reported[1].level)
-      assert.is_truthy(reported[1].msg:find('has no libgcc_s.so.1', 1, true), reported[1].msg)
+      assert.equals('info', reported[1].level)
+      assert.is_truthy(reported[1].msg:find('libgcc_s.so.1', 1, true), reported[1].msg)
       assert.is_truthy(reported[1].advice[1]:find('apk add --no-cache libstdc++', 1, true))
+      assert.same({}, matching('cannot run in container'))
     end)
 
     it('is red when the image has no binary the adapter requires', function()

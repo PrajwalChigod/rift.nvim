@@ -21,9 +21,10 @@
 --- read `/etc/os-release` and tested for `ID=alpine`, which was a second,
 --- weaker answer to the same question.
 ---
---- "The runtime arrives with the mount" has one exception: the musl build
+--- "The runtime arrives with the mount" had one exception: the musl build
 --- links `libgcc_s` and `libstdc++` dynamically, and only the image can
---- provide them (`cannot_run`).
+--- provide them (`cannot_run`). An image without them now gets rift's glibc
+--- Node through rift's own runtime (RIFT-52, `through_runtime`).
 
 local async = require('rift.async')
 local log = require('rift.log')
@@ -105,10 +106,11 @@ function M.link_name(libc)
 end
 
 ---@param ctx rift.provision.Ctx
+---@param libc string? `gnu` or `musl`; the image's own when nil
 ---@return string? host_bin
 ---@return string? err
-local function install(ctx)
-  local libc = provision.libc(ctx.cfg, ctx.app, ctx.root)
+local function install(ctx, libc)
+  libc = libc or provision.libc(ctx.cfg, ctx.app, ctx.root)
   local link = ctx.bin_dir .. '/' .. M.link_name(libc)
 
   -- Hot path: this C library's link, which only an install for it moves.
@@ -291,6 +293,42 @@ function M.cannot_run(cfg, app, root, bin_dir, who)
   }, '\n')
 end
 
+--- rift's glibc Node, run through rift's own runtime, for a musl image that
+--- cannot run rift's musl Node (RIFT-52). The image's C library then stops
+--- mattering, as it does for clangd on an arm64 engine.
+---
+--- Started as `/opt/rift-rt/node --require /opt/rift-rt/execpath.js …`:
+--- the wrapper runs `node-gnu` through the loader, and the preload points
+--- `process.execPath` at the wrapper so a forked child (ts_ls's tsserver)
+--- goes through the loader too. R-52, 2026-12-22: pyright, basedpyright and
+--- ts_ls answered on `python:3.13-alpine` and `node:22-alpine`, amd64 and
+--- arm64; through the plain loader ts_ls's tsserver exits 127.
+---@param ctx rift.provision.Ctx
+---@return string? host_bin the glibc Node
+---@return string? err
+---@return table? extra the launcher: `container_bin`, `args`, `mounts`
+local function through_runtime(ctx)
+  local runtime = require('rift.provision.runtime')
+  local host_bin, err = async.exclusive('node\0' .. ctx.bin_dir, function()
+    return install(ctx, 'gnu')
+  end)
+  if not host_bin then
+    return nil, err
+  end
+  local rt, rerr = runtime.ensure(ctx.cfg, ctx.root, { arch = ctx.platform.arch })
+  if not rt then
+    return nil, rerr
+  end
+  return host_bin,
+    nil,
+    {
+      container_bin = runtime.MOUNT .. '/' .. runtime.NODE,
+      args = { '--require', runtime.MOUNT .. '/' .. runtime.EXECPATH },
+      mounts = { { source = rt, dst = runtime.MOUNT, readonly = true } },
+      through_runtime = true,
+    }
+end
+
 --- Make sure `<bin_dir>/node-<libc>` exists for this image's platform and libc,
 --- and that it runs there.
 ---
@@ -298,11 +336,17 @@ end
 --- it and the others wait (`async.exclusive`): two installs in one Neovim
 --- would share a staging directory, which is named by pid.
 ---
+--- A musl image that lacks the libraries rift's musl Node links gets rift's
+--- glibc Node through rift's runtime instead (`through_runtime`, RIFT-52).
+--- Only when that cannot be had either is it refused, with the 0.1.15
+--- sentence and the reason the runtime failed.
+---
 --- A dry run asks the image nothing: `:checkhealth rift.lsp` asks
 --- `cannot_run` itself, so its advice can be the right one.
 ---@param ctx rift.provision.Ctx
 ---@return string? host_bin
 ---@return string? err
+---@return table? extra a launcher, when Node runs through rift's runtime
 function M.ensure(ctx)
   local host_bin, err = async.exclusive('node\0' .. ctx.bin_dir, function()
     return install(ctx)
@@ -313,10 +357,18 @@ function M.ensure(ctx)
 
   local refusal =
     M.cannot_run(ctx.cfg, ctx.app, ctx.root, ctx.bin_dir, ctx.adapter and ctx.adapter.name)
-  if refusal then
-    return nil, refusal
+  if not refusal then
+    return host_bin, nil
   end
-  return host_bin, nil
+
+  local glibc, gerr, extra = through_runtime(ctx)
+  if glibc then
+    log.debug(
+      "rift: the image cannot run rift's musl Node; using its glibc Node through rift's runtime"
+    )
+    return glibc, nil, extra
+  end
+  return nil, refusal .. '\n  ' .. tostring(gerr)
 end
 
 return M

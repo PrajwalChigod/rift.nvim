@@ -1,6 +1,7 @@
---- rift's own arm64 glibc runtime: a loader and five libraries that let a
---- dynamically linked arm64 program run in any container on an arm64
---- engine, whatever the image's architecture or C library (RIFT-11, P2).
+--- rift's own glibc runtime: a loader and the libraries that let a
+--- dynamically linked glibc program run in any container, whatever the
+--- image's C library: LLVM's arm64 clangd on an arm64 engine (RIFT-11, P2),
+--- and rift's glibc Node in a musl image without libstdc++ (RIFT-52).
 ---
 --- LLVM's arm64 clangd links the system's libstdc++, libgcc_s and zlib and
 --- needs glibc 2.32 or newer. An amd64 image has no arm64 libraries at all,
@@ -29,27 +30,66 @@ local run = require('rift.run')
 
 local M = {}
 
---- The image the files are copied from, pinned to its arm64 manifest so
---- `docker run --platform linux/arm64` pulls exactly these bytes.
+--- The image the files are copied from, pinned to its multi-architecture
+--- index: `docker run --platform linux/<arch>` then pulls the manifest that
+--- index names for the architecture, so every byte is still content
+--- addressed. The arm64 manifest under it (`sha256:2c7d65be…62a1f`) is the
+--- one R-D2 checked.
 M.IMAGE = 'debian:bookworm-slim'
-M.DIGEST = 'sha256:2c7d65beae867ab7d97e2dac88cd42dc17224fe1bc8e763c350bc2ce34962a1f'
-M.PLATFORM = 'linux/arm64'
+M.DIGEST = 'sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e'
 
---- Where the files are in that image. `/lib` is a symlink to `usr/lib`.
-M.LIBDIR = '/usr/lib/aarch64-linux-gnu'
+--- Per architecture: where the files are in that image (`/lib` is a symlink
+--- to `usr/lib`) and the program interpreter its binaries name.
+M.ARCH = {
+  arm64 = { libdir = '/usr/lib/aarch64-linux-gnu', loader = 'ld-linux-aarch64.so.1' },
+  amd64 = { libdir = '/usr/lib/x86_64-linux-gnu', loader = 'ld-linux-x86-64.so.2' },
+}
 
---- The program interpreter LLVM's arm64 build names (`readelf -l`).
-M.LOADER = 'ld-linux-aarch64.so.1'
-
---- The loader first: it is the marker a complete runtime has.
-M.FILES = {
-  M.LOADER,
+--- What clangd (RIFT-11) and Node (RIFT-52) need, beside the loader:
+--- `libz` is clangd's, `libdl` and `libpthread` (stubs in glibc 2.34+) are
+--- named by Node's `NEEDED` list.
+M.LIBS = {
   'libc.so.6',
   'libm.so.6',
   'libstdc++.so.6',
   'libgcc_s.so.1',
   'libz.so.1',
+  'libdl.so.2',
+  'libpthread.so.0',
 }
+
+--- Where the container sees the runtime, read-only.
+M.MOUNT = '/opt/rift-rt'
+
+--- The two files rift writes beside the libraries for Node (RIFT-52), and
+--- the marker a complete runtime has: written last.
+---
+--- `node` is the entrypoint: rift's glibc Node started through the loader.
+--- `execpath.js`, preloaded with `--require`, points `process.execPath` at
+--- that wrapper, because through the loader `process.execPath` is the loader
+--- itself and `child_process.fork` (ts_ls starting tsserver) would run the
+--- loader with a script for a program (R-52: exit 127). `fork` passes
+--- `execArgv` on, so every child does the same.
+M.NODE = 'node'
+M.EXECPATH = 'execpath.js'
+M.MARKER = M.EXECPATH
+
+--- The glibc Node every runtime wrapper runs: `node-gnu` at the root of the
+--- image's own `/opt/rift` (`provision/node.lua`).
+local NODE_GNU = '/opt/rift/node-gnu'
+
+---@param arch string `amd64` or `arm64`
+---@return string
+function M.loader(arch)
+  return M.ARCH[arch].loader
+end
+
+--- Everything copied out of the image for `arch`, the loader first.
+---@param arch string
+---@return string[]
+function M.files(arch)
+  return vim.list_extend({ M.loader(arch) }, M.LIBS)
+end
 
 --- Copying 4.9 MB out of an image is quick; the bound is for the first
 --- pull of ~28 MB on a slow network.
@@ -61,14 +101,15 @@ function M.reference()
   return M.IMAGE .. '@' .. M.DIGEST
 end
 
---- The host directory this pin's runtime lives in. Under `bin/linux-arm64/`
---- whatever the app image's platform: an amd64 container on an arm64 engine
---- mounts its own `/opt/rift` from `bin/linux-amd64/`, and gets this one as
---- a second mount (P4).
+--- The host directory this pin's runtime for `arch` lives in. For clangd it
+--- is always arm64's, whatever the image: an amd64 container on an arm64
+--- engine mounts its own `/opt/rift` from `bin/linux-amd64/` and this one as
+--- a second mount (RIFT-11 P4). For Node it is the image's own architecture.
+---@param arch string? default `arm64`
 ---@return string
-function M.dir()
+function M.dir(arch)
   local prefix = M.DIGEST:match('^sha256:(%x+)$'):sub(1, 12)
-  return string.format('%s/bin/linux-arm64/rt/%s', run.cache_dir(), prefix)
+  return string.format('%s/bin/linux-%s/rt/%s', run.cache_dir(), arch or 'arm64', prefix)
 end
 
 --- The builder's argv: `cp -L` every file, following the image's symlinks
@@ -77,17 +118,19 @@ end
 ---@param cfg table
 ---@param root string host project path, for the container's labels
 ---@param out string host staging directory
+---@param arch string? default `arm64`
 ---@return string[]
-function M.builder_argv(cfg, root, out)
+function M.builder_argv(cfg, root, out, arch)
+  arch = arch or 'arm64'
   local args = { '-L' }
-  for _, file in ipairs(M.FILES) do
-    args[#args + 1] = M.LIBDIR .. '/' .. file
+  for _, file in ipairs(M.files(arch)) do
+    args[#args + 1] = M.ARCH[arch].libdir .. '/' .. file
   end
   args[#args + 1] = '/out/'
 
   return run.builder_argv(cfg, {
     image = M.reference(),
-    platform = M.PLATFORM,
+    platform = 'linux/' .. arch,
     project = root,
     name = run.name(root, 'build-runtime'),
     kind = 'build',
@@ -97,12 +140,13 @@ function M.builder_argv(cfg, root, out)
   })
 end
 
---- Which of `M.FILES` are missing from `dir`.
+--- Which of `arch`'s files are missing from `dir`.
 ---@param dir string
+---@param arch string
 ---@return string[]
-local function missing(dir)
+local function missing(dir, arch)
   local gone = {}
-  for _, file in ipairs(M.FILES) do
+  for _, file in ipairs(M.files(arch)) do
     if not vim.uv.fs_stat(dir .. '/' .. file) then
       gone[#gone + 1] = file
     end
@@ -110,75 +154,106 @@ local function missing(dir)
   return gone
 end
 
+--- The Node wrapper for `arch`: rift's glibc Node through the loader.
+---@param arch string
+---@return string[]
+function M.node_wrapper(arch)
+  return {
+    '#!/bin/sh',
+    string.format(
+      'exec %s/%s --library-path %s %s "$@"',
+      M.MOUNT,
+      M.loader(arch),
+      M.MOUNT,
+      NODE_GNU
+    ),
+  }
+end
+
 --- Copy the runtime into place.
 ---@param cfg table
 ---@param root string
 ---@param dir string
+---@param arch string
 ---@return string? dir
 ---@return string? err
-local function build(cfg, root, dir)
+local function build(cfg, root, dir, arch)
   local tmp = provision.stage_version(dir)
-  log.progress(string.format("rift: preparing rift's arm64 runtime from %s (once)…", M.IMAGE))
+  log.progress(string.format("rift: preparing rift's %s runtime from %s (once)…", arch, M.IMAGE))
 
-  local argv = M.builder_argv(cfg, root, tmp)
+  local argv = M.builder_argv(cfg, root, tmp, arch)
   local _, code, stderr = docker.exec(argv, { timeout = BUILD_TIMEOUT_MS })
   if code ~= 0 then
     vim.fn.delete(tmp, 'rf')
     return nil,
       string.format(
-        "rift: copying rift's arm64 runtime out of %s failed: %s",
+        "rift: copying rift's %s runtime out of %s failed: %s",
+        arch,
         M.reference(),
         vim.trim(stderr)
       )
   end
 
-  local gone = missing(tmp)
+  local gone = missing(tmp, arch)
   if #gone > 0 then
     vim.fn.delete(tmp, 'rf')
     return nil,
       string.format(
-        "rift: %s has no %s, which rift's arm64 runtime needs",
+        "rift: %s has no %s, which rift's %s runtime needs",
         M.reference(),
-        table.concat(gone, ', ')
+        table.concat(gone, ', '),
+        arch
       )
   end
 
   -- Read-only for everyone, executable for the loader: a program the
   -- container runs, and nothing should write into it.
-  for _, file in ipairs(M.FILES) do
-    vim.uv.fs_chmod(tmp .. '/' .. file, file == M.LOADER and 365 or 292) -- 0555 / 0444
+  for _, file in ipairs(M.files(arch)) do
+    vim.uv.fs_chmod(tmp .. '/' .. file, file == M.loader(arch) and 365 or 292) -- 0555 / 0444
   end
+  vim.fn.writefile(M.node_wrapper(arch), tmp .. '/' .. M.NODE)
+  vim.uv.fs_chmod(tmp .. '/' .. M.NODE, 365) -- 0555
+  vim.fn.writefile(
+    { string.format("process.execPath = '%s/%s';", M.MOUNT, M.NODE) },
+    tmp .. '/' .. M.EXECPATH
+  )
+  vim.uv.fs_chmod(tmp .. '/' .. M.EXECPATH, 292) -- 0444
 
-  local ok, err = provision.commit_version(tmp, dir, M.LOADER)
+  local ok, err = provision.commit_version(tmp, dir, M.MARKER)
   if not ok then
     return nil, 'rift: ' .. err
   end
-  log.debug('rift: arm64 runtime ready at ' .. dir)
+  log.debug(string.format('rift: %s runtime ready at %s', arch, dir))
   return dir, nil
 end
 
---- Make sure this pin's runtime is in the cache and return its host
---- directory. Hot path: one stat.
+--- Make sure this pin's runtime for `opts.arch` (default arm64) is in the
+--- cache and return its host directory. Hot path: one stat.
 ---@param cfg table
 ---@param root string host project path, for the builder's labels
----@param opts { dry_run: boolean? }?
+---@param opts { dry_run: boolean?, arch: string? }?
 ---@return string? dir
 ---@return string? err
 function M.ensure(cfg, root, opts)
-  local dir = M.dir()
-  if vim.uv.fs_stat(dir .. '/' .. M.LOADER) then
+  opts = opts or {}
+  local arch = opts.arch or 'arm64'
+  if not M.ARCH[arch] then
+    return nil, string.format('rift: no runtime for %s', tostring(arch))
+  end
+  local dir = M.dir(arch)
+  if vim.uv.fs_stat(dir .. '/' .. M.MARKER) then
     return dir, nil
   end
-  if opts and opts.dry_run then
-    return nil, provision.not_installed("rift's arm64 runtime")
+  if opts.dry_run then
+    return nil, provision.not_installed(string.format("rift's %s runtime", arch))
   end
 
   return async.exclusive('runtime\0' .. dir, function()
     -- Another task may have finished it while this one waited.
-    if vim.uv.fs_stat(dir .. '/' .. M.LOADER) then
+    if vim.uv.fs_stat(dir .. '/' .. M.MARKER) then
       return dir, nil
     end
-    return build(cfg, root, dir)
+    return build(cfg, root, dir, arch)
   end)
 end
 

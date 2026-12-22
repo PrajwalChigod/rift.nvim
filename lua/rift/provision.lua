@@ -1289,9 +1289,12 @@ function M.node(cfg, app, root)
     version = 'latest',
     downloads = run.cache_dir() .. '/downloads',
   }
-  local host_bin, err = require('rift.provision.node').ensure(ctx)
+  local host_bin, err, extra = require('rift.provision.node').ensure(ctx)
   if not host_bin then
     return nil, err
+  end
+  if extra and extra.container_bin then
+    return extra.container_bin, nil, extra
   end
   return M.container_path(ctx, host_bin), nil
 end

@@ -508,7 +508,9 @@ function M.config(ctx, adapter, spec)
       app = ctx.app,
       project = ctx.root,
       entrypoint = ctx.server_bin,
-      args = spec.args or {},
+      -- A delivery started through a loader or wrapper (LLVM's clangd, rift's
+      -- Node on a musl image) puts its own arguments first.
+      args = vim.list_extend(vim.deepcopy(ctx.launch or {}), spec.args or {}),
       env = ctx.resolved.env,
       name = ctx.name,
       server = adapter.name,

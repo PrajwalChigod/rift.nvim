@@ -424,35 +424,74 @@ describe('rift.provision js_bundle', function()
       libc = 'musl'
     end)
 
-    it('refuses the server, naming the library and the package that brings it', function()
+    --- rift's runtime for the image's architecture, as if already copied.
+    local function stub_runtime(dir_or_err)
+      local runtime = require('rift.provision.runtime')
+      local original = runtime.ensure
+      runtime.ensure = function(_, _, opts)
+        assert.equals('arm64', opts.arch)
+        if dir_or_err:sub(1, 1) == '/' then
+          return dir_or_err
+        end
+        return nil, dir_or_err
+      end
+      return function()
+        runtime.ensure = original
+      end
+    end
+
+    it("serves the server on rift's glibc Node through rift's runtime (RIFT-52)", function()
+      stub_curl({
+        archive = node_tarball('arm64'),
+        probe = { code = 127, stderr = LOADER },
+      })
+      local unstub = stub_runtime('/cache/rt/e67eeead736f')
+
+      local bin, err, extra = node.ensure(musl_ctx())
+      unstub()
+
+      assert.is_nil(err)
+      -- The glibc build, installed beside the musl one.
+      assert.equals(cache .. '/bin/linux-arm64/node-gnu', bin)
+      assert.equals(1, vim.fn.filereadable(cache .. '/bin/linux-arm64/node-gnu'))
+      -- Started through the wrapper, with execPath pointed at it so forks
+      -- go through the loader too.
+      assert.equals('/opt/rift-rt/node', extra.container_bin)
+      assert.same({ '--require', '/opt/rift-rt/execpath.js' }, extra.args)
+      assert.same(
+        { { source = '/cache/rt/e67eeead736f', dst = '/opt/rift-rt', readonly = true } },
+        extra.mounts
+      )
+      -- It asked rift's musl Node first, through the mount, in a probe.
+      assert.equals(1, #probes)
+      assert.equals('/opt/rift/node-musl', H.entrypoint(probes[1]))
+    end)
+
+    it('asks the image once: the answer is saved for it', function()
       stub_curl({ archive = node_tarball('arm64'), probe = { code = 127, stderr = LOADER } })
+      local unstub = stub_runtime('/cache/rt/e67eeead736f')
+      node.ensure(musl_ctx())
+
+      local _, err, extra = node.ensure(musl_ctx())
+      unstub()
+
+      assert.is_nil(err)
+      assert.equals('/opt/rift-rt/node', extra.container_bin)
+      assert.equals(1, #probes)
+    end)
+
+    it('still refuses, with the 0.1.15 sentence, when the runtime cannot be had', function()
+      stub_curl({ archive = node_tarball('arm64'), probe = { code = 127, stderr = LOADER } })
+      local unstub = stub_runtime("rift: copying rift's arm64 runtime failed: offline")
 
       local bin, err = node.ensure(musl_ctx())
+      unstub()
 
       assert.is_nil(bin)
       assert.is_truthy(err:find('pyright cannot run in container `api-1`', 1, true), err)
       assert.is_truthy(err:find('python:3.13-alpine has no libgcc_s.so.1', 1, true), err)
       assert.is_truthy(err:find('apk add --no-cache libstdc++', 1, true), err)
-      -- It asked rift's own Node, through the mount, in a probe container.
-      assert.equals(1, #probes)
-      assert.equals('/opt/rift/node-musl', H.entrypoint(probes[1]))
-      assert.is_truthy(
-        vim.tbl_contains(probes[1], cache .. '/bin/linux-arm64:/opt/rift:ro'),
-        vim.inspect(probes[1])
-      )
-      -- Node stays in the cache: the image is what has to change.
-      assert.equals(1, vim.fn.filereadable(cache .. '/bin/linux-arm64/node-musl'))
-    end)
-
-    it('asks the image once: the refusal is saved for it', function()
-      stub_curl({ archive = node_tarball('arm64'), probe = { code = 127, stderr = LOADER } })
-      node.ensure(musl_ctx())
-
-      local bin, err = node.ensure(musl_ctx())
-
-      assert.is_nil(bin)
-      assert.is_truthy(err:find('libgcc_s.so.1', 1, true), err)
-      assert.equals(1, #probes)
+      assert.is_truthy(err:find('offline', 1, true), err)
     end)
 
     it('runs when the image has them, and saves that too', function()

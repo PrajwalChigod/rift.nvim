@@ -149,15 +149,15 @@ M.requires = {
 function M.inject(ctx)
   local info = ctx.resolved.info or {}
 
-  -- On an arm64 engine the entrypoint is rift's runtime loader, and what
-  -- it runs comes first: `--library-path <rt> <clangd> --resource-dir=…
-  -- --query-driver=…` (`provision/llvm_clangd.lua`, `launch`).
-  local args = vim.deepcopy(ctx.launch or {})
-  vim.list_extend(args, {
+  -- On an arm64 engine the entrypoint is rift's runtime loader, and what it
+  -- runs comes first (`--library-path <rt> <clangd> --resource-dir=…
+  -- --query-driver=…`, `provision/llvm_clangd.lua`): `adapters.config` puts
+  -- `ctx.launch` before these.
+  local args = {
     '--background-index',
     '--clang-tidy',
     '--header-insertion=iwyu',
-  })
+  }
   -- Only when there is one. Pointing clangd at a directory with no
   -- compilation database in it is worse than letting it search.
   if info.compile_commands then
