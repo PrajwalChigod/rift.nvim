@@ -177,6 +177,7 @@ describe('rift integration (python, musl image)', function()
       local line = vim.api.nvim_buf_get_lines(main_buf, 0, 1, false)[1]
       vim.api.nvim_buf_set_lines(main_buf, 0, 1, false, { line .. ' ' })
       vim.api.nvim_buf_set_lines(main_buf, 0, 1, false, { line })
+      vim.bo[main_buf].modified = false
     end
     local ok, err = pcall(wait_for, 'a pyright diagnostic on the planted line', planted)
     if not ok then
