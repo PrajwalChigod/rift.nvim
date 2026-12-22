@@ -2,9 +2,12 @@
 --- cannot be separated from its bundled headers, the background index kept
 --- out of the project, and the refusal on an image whose libc cannot run it.
 ---
---- Both fixture containers are **linux/amd64**, because clangd publishes
---- exactly one Linux asset and it is x86_64 glibc. On an arm64 host docker
---- emulates them, which is the same answer rift gives a developer there.
+--- Both fixture containers are **linux/amd64**, the image rift's advice puts
+--- an Apple Silicon developer on. What serves them depends on the engine
+--- (RIFT-11): on x86_64, clangd/clangd's zip, which refuses the musl image;
+--- on arm64, LLVM's arm64 clangd through rift's runtime (option D), which
+--- serves both. An arm64 engine also gets an arm64 copy of the glibc fixture
+--- (option A), when setup.sh started one.
 ---
 --- Requires `tests/integration/setup.sh` to have run. Skipped unless
 --- `RIFT_INTEGRATION` is set; `make test-integration` sets it.
@@ -23,6 +26,51 @@ if not enabled or enabled == '' then
     pending('set RIFT_INTEGRATION=1 and run tests/integration/setup.sh first', function() end)
   end)
   return
+end
+
+--- The engine's own CPU, which decides the delivery (RIFT-11).
+local NATIVE_ARM64 = vim.trim(
+  vim.system({ 'docker', 'version', '--format', '{{.Server.Arch}}' }, { text = true }):wait().stdout
+    or ''
+) == 'arm64'
+
+--- Where clangd's package is in the tooling container, and the host side of
+--- that mount: `/opt/rift/clangd` from the zip, `/opt/rift-llvm` on arm64.
+local PACKAGE = NATIVE_ARM64 and '/opt/rift-llvm' or '/opt/rift/clangd'
+
+--- The read-only mount the package is under: its own on arm64, rift's
+--- binaries folder from the zip. clangd reports its headers by their real
+--- path, so on x86_64 that is `/opt/rift/versions/…`, not the link.
+local MOUNT = NATIVE_ARM64 and '/opt/rift-llvm' or '/opt/rift'
+
+---@param cmd string[]
+---@return string? host the host side of `MOUNT`
+local function mount_source(cmd)
+  local source
+  for _, a in ipairs(cmd) do
+    source = a:match('^(.*):' .. vim.pesc(MOUNT) .. ':ro$') or source
+  end
+  return source
+end
+
+---@param cmd string[]
+---@return string? host the package's folder on the host
+local function package_dir(cmd)
+  local source = mount_source(cmd)
+  return source and (source .. PACKAGE:sub(#MOUNT + 1)) or nil
+end
+
+local ARM64_CONTAINER = os.getenv('RIFT_IT_C_ARM64_CONTAINER') or 'rift-it-c-arm64'
+
+---@param cmd string[]
+---@param dst string
+---@return string? host the source of the read-only bind at `dst`
+local function bind_source(cmd, dst)
+  local found
+  for _, a in ipairs(cmd) do
+    found = a:match('^(.*):' .. vim.pesc(dst) .. ':ro$') or found
+  end
+  return found
 end
 
 ---@param ms integer
@@ -236,22 +284,28 @@ describe('rift integration (c, clangd)', function()
     assert.is_true(vim.lsp.buf_is_attached(main_buf, c.id), 'clangd is not on the buffer')
     assert.equals('docker', c.config.cmd[1], 'clangd is not running through docker')
     assert.is_true(
-      vim.tbl_contains(c.config.cmd, '/opt/rift/clangd/bin/clangd'),
+      vim.tbl_contains(c.config.cmd, PACKAGE .. '/bin/clangd'),
       'clangd is not entered from its package directory: ' .. vim.inspect(c.config.cmd)
     )
 
-    local bin_mount
-    for _, a in ipairs(c.config.cmd) do
-      bin_mount = a:match('^(.*):/opt/rift:ro$') or bin_mount
-    end
-    assert.is_truthy(bin_mount, 'no /opt/rift mount in the argv')
-    assert.equals(1, vim.fn.executable(bin_mount .. '/clangd/bin/clangd'))
+    local package = assert(package_dir(c.config.cmd), 'no ' .. MOUNT .. ' mount')
+    assert.equals(1, vim.fn.executable(package .. '/bin/clangd'))
 
     -- The reason this is a directory kind at all: clangd resolves its
     -- builtin headers relative to itself and fails on the first #include
     -- without them.
-    local builtins = vim.fn.glob(bin_mount .. '/clangd/lib/clang/*/include/stddef.h', false, true)
+    local builtins = vim.fn.glob(package .. '/lib/clang/*/include/stddef.h', false, true)
     assert.is_true(#builtins > 0, 'the bundled headers did not come with the binary')
+
+    -- On an arm64 engine it runs through rift's runtime loader (option D),
+    -- with the headers named explicitly: the running program is the loader.
+    if NATIVE_ARM64 then
+      local entry = c.config.cmd[vim.fn.index(c.config.cmd, '--entrypoint') + 2]
+      assert.equals('/opt/rift-rt/ld-linux-aarch64.so.1', entry)
+      local rt = assert(bind_source(c.config.cmd, '/opt/rift-rt'), 'no /opt/rift-rt mount')
+      assert.equals(1, vim.fn.filereadable(rt .. '/ld-linux-aarch64.so.1'))
+      assert.is_true(vim.tbl_contains(c.config.cmd, '--query-driver=/**'))
+    end
   end)
 
   it('takes its flags from the compilation database, and reports the planted error', function()
@@ -487,13 +541,9 @@ describe('rift integration (c, clangd)', function()
     -- Not in the app container either: it is part of the clangd package
     -- rift mounts, so `docker cp` from the app has nothing to give.
     local file = vim.uri_to_fname(location.uri or location.targetUri)
-    assert.is_truthy(vim.startswith(file, '/opt/rift/'), 'expected a builtin header, got ' .. file)
+    assert.is_truthy(vim.startswith(file, MOUNT .. '/'), 'expected a builtin header, got ' .. file)
 
-    local bin_mount
-    for _, a in ipairs(clangd().config.cmd) do
-      bin_mount = a:match('^(.*):/opt/rift:ro$') or bin_mount
-    end
-    local host_copy = bin_mount .. file:sub(#'/opt/rift' + 1)
+    local host_copy = assert(mount_source(clangd().config.cmd)) .. file:sub(#MOUNT + 1)
 
     vim.lsp.util.show_document(location, 'utf-8', { focus = true })
     local header = vim.api.nvim_get_current_buf()
@@ -616,6 +666,23 @@ describe('rift integration (c, musl image)', function()
     assert.equals(FIXTURE, config.root(), 'the fixture must be its own project root')
   end)
 
+  -- On an arm64 engine option D serves a musl image: clangd's C library is
+  -- rift's runtime, and the image only lends its compiler and headers.
+  if NATIVE_ARM64 then
+    it('serves it through rift runtime on an arm64 engine', function()
+      local errors = capturing_errors(function()
+        vim.cmd('RiftInit ' .. MUSL_CONTAINER)
+      end)
+      assert.same({}, errors)
+      wait_for('the clangd client to attach', function()
+        return clangd() ~= nil
+      end)
+      local entry = clangd().config.cmd[vim.fn.index(clangd().config.cmd, '--entrypoint') + 2]
+      assert.equals('/opt/rift-rt/ld-linux-aarch64.so.1', entry)
+    end)
+    return
+  end
+
   it('refuses, naming the libc and what to do instead', function()
     local errors = capturing_errors(function()
       vim.cmd('RiftInit ' .. MUSL_CONTAINER)
@@ -644,3 +711,56 @@ describe('rift integration (c, musl image)', function()
     assert.same({}, tooling_containers())
   end)
 end)
+
+-- Option A: an arm64 copy of the glibc fixture, natively. Only on an arm64
+-- engine, and only when setup.sh started it.
+local arm64_running = sh(
+  'docker',
+  'ps',
+  '--filter',
+  'name=^' .. ARM64_CONTAINER .. '$',
+  '--format',
+  '{{.Names}}'
+) == ARM64_CONTAINER
+if NATIVE_ARM64 and arm64_running then
+  describe('rift integration (c, arm64 image, option A)', function()
+    it('serves an arm64 image natively, with the planted error from the database', function()
+      require('rift.lsp').detach('clangd')
+      require('rift.lsp').forget()
+      require('rift.adapters.lsp').forget()
+      assert.is_true(config.save(FIXTURE, { version = 1 }))
+      vim.cmd('filetype on')
+      vim.cmd('runtime plugin/rift.lua')
+      vim.cmd('edit ' .. vim.fn.fnameescape(MAIN))
+      local buf = vim.api.nvim_get_current_buf()
+
+      local errors = capturing_errors(function()
+        vim.cmd('RiftInit ' .. ARM64_CONTAINER)
+      end)
+      assert.same({}, errors)
+      wait_for('the clangd client to attach', function()
+        return clangd() ~= nil
+      end)
+      local cmd = clangd().config.cmd
+      assert.equals(
+        '/opt/rift-rt/ld-linux-aarch64.so.1',
+        cmd[vim.fn.index(cmd, '--entrypoint') + 2]
+      )
+
+      wait_for('diagnostics to arrive', function()
+        return #vim.diagnostic.get(buf) > 0
+      end)
+      local messages = vim.tbl_map(function(d)
+        return d.message
+      end, vim.diagnostic.get(buf))
+      local planted = vim.tbl_filter(function(m)
+        return m:match('[Ii]ncompatible pointer to integer conversion') ~= nil
+      end, messages)
+      assert.is_true(#planted > 0, 'expected the planted error, got: ' .. vim.inspect(messages))
+      local unresolved = vim.tbl_filter(function(m)
+        return m:match('file not found') ~= nil
+      end, messages)
+      assert.same({}, unresolved)
+    end)
+  end)
+end

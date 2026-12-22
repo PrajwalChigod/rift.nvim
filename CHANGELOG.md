@@ -25,6 +25,15 @@ uses [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- clangd runs natively on an arm64 Docker engine (Apple Silicon, arm64
+  Linux). clangd publishes no arm64 Linux build, so rift used to run the
+  amd64 one under emulation. It now streams LLVM's own arm64 clangd,
+  verified against GitHub's recorded sha256, and starts it through a small
+  glibc runtime rift copies once out of a pinned `debian:bookworm-slim`,
+  so it works on any image, musl included. `overrides.clangd.source =
+  "image"` uses the image's own clangd instead, and `:checkhealth
+  rift.lsp` says which one runs. (RIFT-11, #49, #50, #51, #52, #53, #56,
+  #58)
 - `:RiftCleanup` also removes the server versions, rift's runtime and
   std's source that no other project uses, and says what it kept and for
   which project. Each attach records which of them the project runs
