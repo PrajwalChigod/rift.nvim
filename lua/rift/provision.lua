@@ -78,6 +78,20 @@ function M.bin_mount(app)
   return run.bin_mount(app), nil
 end
 
+--- Where `project_dir` puts a project's directory, without creating it.
+---@param kind string
+---@param root string
+---@param scope string?
+---@return string
+function M.project_path(kind, root, scope)
+  local parts = { run.cache_dir(), kind }
+  if scope and scope ~= '' then
+    parts[#parts + 1] = scope
+  end
+  parts[#parts + 1] = run.project_key(root)
+  return table.concat(parts, '/')
+end
+
 --- A writable per-project directory in the host cache, created on demand.
 ---
 --- For the servers that insist on writing beside the source: cargo builds
@@ -96,15 +110,7 @@ end
 ---  platforms -- cargo artifacts are per target triple, an index is not
 ---@return string host_dir
 function M.project_dir(kind, root, scope)
-  local key = run.project_key(root)
-
-  local parts = { run.cache_dir(), kind }
-  if scope and scope ~= '' then
-    parts[#parts + 1] = scope
-  end
-  parts[#parts + 1] = key
-
-  local dir = table.concat(parts, '/')
+  local dir = M.project_path(kind, root, scope)
   run.mkdir(dir)
   -- The container runs as the app's user, whose uid need not be the host
   -- user's, and the server must be able to write here. rift's own cache

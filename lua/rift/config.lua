@@ -163,6 +163,7 @@ local KNOWN = {
   run = { extra_args = true },
   languages = true,
   adapters = { lsp = { servers = true, overrides = true } },
+  volumes = true,
 }
 
 --- The keys under `languages.<lang>`, per language. A language not listed

@@ -48,6 +48,19 @@ uses [Semantic Versioning](https://semver.org/).
   in any Neovim. `:RiftUpdate` still keeps the version it replaces until
   a cleanup finds nobody using it. The help gives a one-line way to
   remove all of rift's data. (RIFT-62, #57)
+- rust-analyzer reads std's source, and cargo builds, on Docker volumes
+  instead of folders in rift's cache, which a VM engine (Docker Desktop,
+  OrbStack, colima) shares slowly: measured on Docker Desktop, 1.2 s off
+  each start and 6.7 s off the background check of every later start.
+  No server waits for one: the first connect prepares them in the
+  background and the next start uses them; if that fails, rift keeps
+  using the folders and says so. The build volume's folder is owned by
+  the app's user, so a non-root app can write there. `setup({ volumes =
+  false })` turns this off; `.rift.json` records the value and rift warns
+  when the two differ. `:RiftCleanup` removes the project's build volume,
+  and std's volume with its host copy. rift's footprint is now its cache,
+  `.rift.json` and Docker volumes labelled `rift.kind`. (RIFT-15,
+  RIFT-63, #59)
 - `:h rift` says next to `overrides.<server>.version` that a server
   binary placed in rift's binaries folder by hand is not supported, and
   that pinning is how to choose a version.

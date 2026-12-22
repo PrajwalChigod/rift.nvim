@@ -110,6 +110,9 @@ describe('rift integration (rust, rust-analyzer)', function()
     prepared = true
 
     assert.is_true(config.save(FIXTURE, { version = 1 }), 'could not write the fixture .rift.json')
+    -- The host folders first; the last tests move to Docker volumes. A
+    -- volume an earlier run left would otherwise decide the tests above.
+    require('rift').options.volumes = false
 
     vim.cmd('filetype on')
     vim.cmd('runtime plugin/rift.lua')
@@ -413,6 +416,75 @@ describe('rift integration (rust, rust-analyzer)', function()
 
     assert.is_true(kept, 'rust-analyzer restarted without CARGO_TARGET_DIR: ' .. env)
     assert.is_false(leaked, 'rust-analyzer built into the project after the restart')
+  end)
+
+  it("moves std's source and cargo's build folder to Docker volumes on the next connect", function()
+    ensure_attached()
+    local volume = require('rift.volume')
+    local rift = require('rift')
+    rift.options.volumes = true
+    local said = {}
+    local log = require('rift.log')
+    local original = log.info
+    log.info = function(msg)
+      said[#said + 1] = msg
+      original(msg)
+    end
+
+    -- This connect prepares them in the background; the servers do not wait.
+    vim.cmd('RiftDisconnect')
+    vim.cmd('RiftConnect')
+    wait_for('both volumes to be ready', function()
+      return #vim.tbl_filter(function(m)
+        return m:find('is ready in a Docker volume', 1, true) ~= nil
+      end, said) >= 2
+    end)
+    log.info = original
+
+    -- The next one runs on them.
+    vim.cmd('RiftDisconnect')
+    vim.cmd('RiftConnect')
+    wait_for('the rust_analyzer client to attach on the volumes', function()
+      return server() ~= nil
+    end)
+    local cmd = table.concat(server().config.cmd, ' ')
+    local target = volume.targets_of(FIXTURE)[1]
+    assert.is_truthy(target, 'no build volume recorded')
+    assert.is_truthy(cmd:find(target .. ':/opt/rift-target', 1, true), cmd)
+    assert.is_truthy(cmd:find('rift-rust-src-[^:]+:/opt/rift%-rust%-src:ro'), cmd)
+    assert.equals(
+      0,
+      vim.fn.isdirectory(
+        require('rift.provision').project_path(
+          'target',
+          FIXTURE,
+          (require('rift.session').current().app.platform:gsub('/', '-'))
+        )
+      ),
+      'the host build folder outlived the switch'
+    )
+
+    -- cargo builds in the volume's own folder.
+    local name = require('rift.lsp').attached.rust_analyzer.container
+    wait_for('cargo to write into the build volume', function()
+      local out, code =
+        sh('docker', 'exec', name, 'sh', '-c', 'ls /opt/rift-target/target 2>/dev/null')
+      return code == 0 and out ~= ''
+    end)
+    assert.equals(0, vim.fn.isdirectory(FIXTURE .. '/target'), 'cargo built into the project')
+
+    rift.options.volumes = false
+  end)
+
+  it(':RiftCleanup removes the build volume', function()
+    local target = require('rift.volume').targets_of(FIXTURE)[1]
+    assert.is_truthy(target)
+    -- What the command runs once it has asked.
+    require('rift.session').cleanup(FIXTURE)
+    local _, code = sh('docker', 'volume', 'inspect', target)
+    assert.are_not.equal(0, code, 'the build volume is still there')
+    -- Bind the fixture again for the test below.
+    prepared = false
   end)
 
   it('takes the tooling container down when the client stops', function()

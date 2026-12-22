@@ -35,7 +35,7 @@ end
 --- `cfg.docker.bin`) goes through the same logging and never throws either.
 --- Inside a rift task it yields to the editor while the command runs.
 ---@param argv string[]
----@param opts { timeout: integer?, cwd: string? }?
+---@param opts { timeout: integer?, cwd: string?, stdin: string?, binary: boolean? }?
 ---@return string stdout
 ---@return integer code
 ---@return string stderr
@@ -43,8 +43,13 @@ function M.exec(argv, opts)
   opts = opts or {}
   log.debug('rift.docker: ' .. table.concat(argv, ' '))
 
-  local result, err =
-    async.system(argv, { text = true, timeout = opts.timeout or 10000, cwd = opts.cwd })
+  local result, err = async.system(argv, {
+    -- A tar stream (`docker cp … -`) is bytes, which `text` would mangle.
+    text = not opts.binary,
+    timeout = opts.timeout or 10000,
+    cwd = opts.cwd,
+    stdin = opts.stdin,
+  })
 
   if not result then
     log.debug('rift.docker: failed to run: ' .. tostring(err))

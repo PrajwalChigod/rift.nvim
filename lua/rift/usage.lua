@@ -76,7 +76,7 @@ function M.server_paths(bin_mount, server_bin, extra, mounts)
     end
   end
   for _, m in ipairs(mounts or {}) do
-    paths[#paths + 1] = m.source
+    paths[#paths + 1] = m.source or m.host
   end
   vim.list_extend(paths, extra.uses or {})
   return paths
@@ -390,6 +390,11 @@ function M.release(cfg, root)
     elseif not (c.orphan and unrecorded_running) then
       if vim.fn.delete(cache .. '/' .. c.path, 'rf') == 0 then
         removed_paths[#removed_paths + 1] = c.path
+        -- A toolchain's std volume goes with its host copy (RIFT-15).
+        if vim.startswith(c.path, 'rust-src/') then
+          local volume = require('rift.volume')
+          volume.remove(cfg, volume.rust_src_name(c.path))
+        end
         if not vim.tbl_contains(result.removed, label) then
           result.removed[#result.removed + 1] = label
         end

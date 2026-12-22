@@ -2152,6 +2152,44 @@ describe('rift.session', function()
       vim.fn.delete(elsewhere, 'rf')
     end)
 
+    it("removes the project's build volumes, and only those", function()
+      write_config(bound_config())
+      local volume = require('rift.volume')
+      local mine = volume.target_name(root, 'linux/arm64')
+      local theirs = volume.target_name(root .. '-b', 'linux/arm64')
+      vim.fn.mkdir(cache .. '/volumes', 'p')
+      vim.fn.writefile({ '{}' }, cache .. '/volumes/' .. mine .. '.json')
+      vim.fn.writefile({ '{}' }, cache .. '/volumes/' .. theirs .. '.json')
+
+      session.cleanup(root)
+
+      local removed = {}
+      for _, args in ipairs(docker_calls) do
+        if args[1] == 'volume' and args[2] == 'rm' then
+          removed[#removed + 1] = args[3]
+        end
+      end
+      assert.same({ mine }, removed)
+      assert.equals(1, #notified("cargo's build volume"))
+      assert.same(
+        { volume.target_name(root .. '-b', 'linux/arm64') },
+        volume.targets_of(root .. '-b')
+      )
+    end)
+
+    it('warns once when .rift.json and setup() disagree about volumes', function()
+      write_config(bound_config({ volumes = false }))
+      assert.is_true(session.connect(root))
+      assert.is_true(session.connect(root))
+      assert.equals(1, #notified('rift follows setup()'))
+    end)
+
+    it('records the setup() value in .rift.json for a project bound before 0.2.0', function()
+      write_config(bound_config())
+      assert.is_true(session.connect(root))
+      assert.is_true(config.load(root).volumes)
+    end)
+
     it('says so when there is nothing to clean up', function()
       session.cleanup(root)
 
