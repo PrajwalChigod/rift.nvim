@@ -1911,6 +1911,13 @@ function M.update(name, root)
       })
       if not result then
         log.error(uerr)
+      elseif result.from_image then
+        log.info(
+          string.format(
+            'rift: %s comes from the image (source = "image"), so there is nothing to update',
+            server
+          )
+        )
       elseif result.pinned then
         -- Which source it was matters: one is a line the developer can
         -- delete, one is the project's own dependency, and one moves only
