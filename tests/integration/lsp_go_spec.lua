@@ -84,9 +84,36 @@ local function tooling_containers()
   return vim.split(stdout, '\n', { plain = true, trimempty = true })
 end
 
+--- rift's gopls client, or nil.
+---
+--- Not just the first client named `gopls`: a host gopls can share the name
+--- (a config that enabled it before rift connected, or one rift is in the
+--- middle of replacing), and `[1]` is whichever started first. Picking that
+--- one made the first test fail on a machine where one turned up, and made
+--- `ensure_attached` stop waiting before rift's client existed. Whether a
+--- host gopls is left on the buffer is asserted on its own, below.
 ---@return table? client
 local function gopls()
-  return vim.lsp.get_clients({ name = 'gopls' })[1]
+  for _, c in ipairs(vim.lsp.get_clients({ name = 'gopls' })) do
+    if c.config.cmd[1] == 'docker' and not c:is_stopped() then
+      return c
+    end
+  end
+  return nil
+end
+
+--- Every gopls client on `buf` that is not running through docker: the
+--- host server rift promises to replace (README, "Your LSP config").
+---@param buf integer
+---@return string[] cmds, one line each
+local function host_gopls(buf)
+  local found = {}
+  for _, c in ipairs(vim.lsp.get_clients({ name = 'gopls', bufnr = buf })) do
+    if c.config.cmd[1] ~= 'docker' and not c:is_stopped() then
+      found[#found + 1] = string.format('client %d: %s', c.id, table.concat(c.config.cmd, ' '))
+    end
+  end
+  return found
 end
 
 --- Capture what rift reports instead of letting it render.
@@ -186,6 +213,11 @@ describe('rift integration (go, gopls)', function()
     assert.is_truthy(c, 'gopls did not attach')
     assert.is_true(vim.lsp.buf_is_attached(main_buf, c.id), 'gopls is not on the buffer')
     assert.equals('docker', c.config.cmd[1], 'gopls is not running through docker')
+    -- rift's client being there is not enough: a host gopls left attached
+    -- beside it keeps answering from the host, where the image's modules are
+    -- not. This is what still fails if rift stops replacing one.
+    local host = host_gopls(main_buf)
+    assert.same({}, host, 'a host gopls is still on the buffer: ' .. vim.inspect(host))
     -- The fixture pins gopls, so it runs from its own version directory and
     -- leaves `bin/<platform>/gopls` -- which every project on this machine
     -- reads -- wherever it was.
