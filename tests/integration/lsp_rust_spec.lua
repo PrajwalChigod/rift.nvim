@@ -458,7 +458,7 @@ describe('rift integration (rust, rust-analyzer)', function()
     local target = volume.targets_of(FIXTURE)[1]
     assert.is_truthy(target, 'no build volume recorded')
     assert.is_truthy(cmd:find(target .. ':/opt/rift-target', 1, true), cmd)
-    assert.is_truthy(cmd:find('rift-rust-src-[^:]+:/opt/rift%-rust%-src:ro'), cmd)
+    assert.is_truthy(cmd:find('rift%-rust%-src%-[^:]+:/opt/rift%-rust%-src:ro'), cmd)
     assert.equals(
       0,
       vim.fn.isdirectory(
