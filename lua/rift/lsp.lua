@@ -17,6 +17,7 @@ local log = require('rift.log')
 local path = require('rift.path')
 local provision = require('rift.provision')
 local run = require('rift.run')
+local usage = require('rift.usage')
 
 local M = {}
 
@@ -630,6 +631,8 @@ function M.attach(cfg, app, root, server_name)
   -- What the delivery itself needs mounted: LLVM's clangd and rift's
   -- runtime, on an arm64 engine.
   vim.list_extend(mounts, (extra or {}).mounts or {})
+  -- So `:RiftCleanup` in another project knows this one still needs them.
+  usage.record(root, server_name, usage.server_paths(bin_mount, server_bin, extra, mounts))
 
   -- A server attached again while its client is up -- connect restoring
   -- rift's config after a later `vim.lsp.config` write took it -- keeps its

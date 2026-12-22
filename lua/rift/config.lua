@@ -62,6 +62,12 @@ local function with_defaults(tbl)
   return vim.tbl_deep_extend('keep', tbl, vim.deepcopy(defaults))
 end
 
+--- A copy of the defaults: the engine to ask when no `.rift.json` names one.
+---@return table
+function M.defaults()
+  return vim.deepcopy(defaults)
+end
+
 --- Sort a table's keys for deterministic, human-diffable output.
 ---@param tbl table
 ---@return table

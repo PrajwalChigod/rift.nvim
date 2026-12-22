@@ -903,6 +903,16 @@ describe('rift.lsp', function()
     assert.equals(lsp.fingerprint(cfg(), APP, 'ty'), lsp.attached.ty.fingerprint)
   end)
 
+  it('records which cached binary this project runs, for :RiftCleanup', function()
+    place_binary()
+    stub_system()
+    stub_lsp()
+
+    assert.is_true(lsp.attach(cfg(), APP, ROOT, 'ty'))
+    local paths = require('rift.usage').records()[ROOT]
+    assert.is_truthy(paths and vim.tbl_contains(paths, 'bin/linux-arm64/ty'), vim.inspect(paths))
+  end)
+
   describe('fingerprint()', function()
     it('is the same for the same inputs', function()
       assert.equals(lsp.fingerprint(cfg(), APP, 'ty'), lsp.fingerprint(cfg(), APP, 'ty'))

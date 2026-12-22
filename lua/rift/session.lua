@@ -22,6 +22,7 @@ local lsp = require('rift.lsp')
 local provision = require('rift.provision')
 local remote = require('rift.remote')
 local run = require('rift.run')
+local usage = require('rift.usage')
 local worktree = require('rift.worktree')
 
 local M = {}
@@ -1486,10 +1487,11 @@ local CACHE_KINDS = {
 --- fetched out of the bound image and every per-project directory
 --- (`provision.project_dirs`: build artifacts, the index, saved state).
 ---
---- The server binaries under `bin/` and each server's own `state/<server>`
---- files stay: every project on this machine shares them, and gopls takes
---- minutes to build again. Removing fetched files another project also uses
---- costs nothing but a refetch: they are a cache.
+--- Then what every project shares -- a server version, rift's runtime,
+--- std's source -- goes too once no other project uses it
+--- (`usage.release`); the rest is kept and the message says for whom. Each
+--- server's own `state/<server>` files stay. Removing fetched files another
+--- project also uses costs nothing but a refetch: they are a cache.
 ---@param root string?
 function M.cleanup(root)
   root = root or (state and state.root) or config.root()
@@ -1544,11 +1546,33 @@ function M.cleanup(root)
     end
   end
 
-  if #removed == 0 then
-    log.info('rift: nothing to clean up')
-  else
-    log.info('rift: removed ' .. table.concat(removed, ', ') .. '; run :RiftInit to start again')
+  local shared = usage.release(cfg or config.defaults(), root)
+  if #shared.removed > 0 then
+    removed[#removed + 1] = table.concat(shared.removed, ', ') .. ', which no other project uses'
   end
+  local kept = {}
+  for label, other in pairs(shared.kept) do
+    kept[#kept + 1] =
+      string.format('%s, which %s also uses', label, vim.fn.fnamemodify(other, ':~'))
+  end
+  table.sort(kept)
+  if shared.skipped then
+    kept[#kept + 1] = 'the shared server binaries, because ' .. shared.skipped
+  end
+
+  local msg
+  if #removed == 0 then
+    msg = 'rift: nothing to clean up'
+  else
+    msg = 'rift: removed ' .. table.concat(removed, ', ')
+  end
+  if #kept > 0 then
+    msg = msg .. '; kept ' .. table.concat(kept, '; ')
+  end
+  if #removed > 0 then
+    msg = msg .. '; run :RiftInit to start again'
+  end
+  log.info(msg)
 end
 
 --- A server died. Schedule one reconnect so a container that was restarted
