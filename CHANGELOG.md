@@ -4,6 +4,31 @@ All notable changes to rift.nvim are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/).
 
+## [0.2.0] - 2026-12-22
+
+### Fixed
+
+- The Go modules check finds the module cache where the image's own
+  `go env` puts it. An image that set neither `GOMODCACHE` nor `GOPATH`
+  keeps modules under `$HOME/go/pkg/mod`, so a module cache on a volume
+  there was missed, an extra probe container ran, and the warning named
+  `$GOMODCACHE` instead of the real path. The answer is saved for the
+  container and its image, so a restart asks nothing.
+- `go_install` looks for its shared link under the same name that
+  provisioning links it under. A libc-sensitive server installed this way
+  would otherwise have been rebuilt from source on every connect.
+- clangd's index is saved on a native Linux Docker engine. clangd
+  created its `index/` folder in rift's cache as root with mode 0750, so
+  the developer couldn't read the shards and `:RiftCleanup` couldn't
+  remove the folder. rift now creates `index/` itself, as the developer,
+  before clangd starts. Docker Desktop and OrbStack were not affected.
+
+### Changed
+
+- `:h rift` says next to `overrides.<server>.version` that a server
+  binary placed in rift's binaries folder by hand is not supported, and
+  that pinning is how to choose a version.
+
 ## [0.1.17] - 2026-12-15
 
 ### Added
@@ -462,6 +487,7 @@ committed file in your project changes.
 - Docker on this machine: Docker Engine, Docker Desktop or colima. A remote
   Docker engine is refused, and Podman is not supported.
 
+[0.2.0]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.2.0
 [0.1.17]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.17
 [0.1.16]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.16
 [0.1.15]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.15
