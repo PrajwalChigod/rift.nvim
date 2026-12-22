@@ -320,15 +320,26 @@ end
 --- starting is reported sooner than one that ran. A 125 with no container
 --- holding the name is something else, said by rift instead and handed to
 --- `on_server_exit`.
+---
+--- A 125 while another client of the server is still running is a second
+--- start beside a live one, not this race: the name is not going to free
+--- itself, and waiting would only start the server again after that client
+--- is stopped on purpose. It goes to `on_server_exit` as before.
 ---@param server_name string
 ---@param entry table `M.attached[server_name]`
-function M.restart_after_name_frees(server_name, entry)
-  async.run(function()
-    local function report()
-      if M.attached[server_name] == entry and type(M.on_server_exit) == 'function' then
-        M.on_server_exit(server_name, DOCKER_REFUSED, 0)
-      end
+---@param client_id? integer the refused client
+function M.restart_after_name_frees(server_name, entry, client_id)
+  local function report()
+    if M.attached[server_name] == entry and type(M.on_server_exit) == 'function' then
+      M.on_server_exit(server_name, DOCKER_REFUSED, 0)
     end
+  end
+  for _, client in ipairs(vim.lsp.get_clients({ name = server_name })) do
+    if client.id ~= client_id and not client:is_stopped() then
+      return report()
+    end
+  end
+  async.run(function()
     if not container_exists(entry.cfg, entry.container) then
       log.warn(
         string.format(
@@ -412,7 +423,7 @@ local function on_exit(server_name, container_name)
         return
       end
       if refused and entry == held then
-        return M.restart_after_name_frees(server_name, entry)
+        return M.restart_after_name_frees(server_name, entry, client_id)
       end
       if type(M.on_server_exit) == 'function' then
         M.on_server_exit(server_name, code, signal)

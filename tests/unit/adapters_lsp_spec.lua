@@ -1284,6 +1284,41 @@ describe('rift.lsp', function()
 
       assert.same({ { name = 'ty', code = 125 } }, reported)
     end)
+
+    it('does not wait when another client of the server is still running', function()
+      held = 1000
+      assert.is_true(lsp.attach(cfg(), APP, ROOT, 'ty'))
+      local original_get = vim.lsp.get_clients
+      vim.lsp.get_clients = function()
+        return {
+          {
+            id = 3,
+            name = 'ty',
+            is_stopped = function()
+              return false
+            end,
+          },
+          {
+            id = 7,
+            name = 'ty',
+            is_stopped = function()
+              return false
+            end,
+          },
+        }
+      end
+      fired = 0
+      calls.config[1].conf.on_exit(125, 0, 7)
+      vim.wait(300, function()
+        return #reported > 0
+      end, 20)
+      vim.lsp.get_clients = original_get
+      held = 0
+      vim.wait(300)
+
+      assert.same({ { name = 'ty', code = 125 } }, reported)
+      assert.equals(0, fired, 'it started the server again beside the live one')
+    end)
   end)
 
   it('remembers how its server exited, for `:checkhealth` to tell died from not started', function()
