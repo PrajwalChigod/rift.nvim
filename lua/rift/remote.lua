@@ -244,6 +244,9 @@ local function tooling_map()
     -- read the host copy, as if it were the bind it replaced.
     if m.source or m.host then
       entries[#entries + 1] = { type = 'bind', source = m.source or m.host, destination = m.dst }
+    elseif m.image_path then
+      -- A directory of the app's image, remounted at the project's path.
+      entries[#entries + 1] = { type = 'alias', destination = m.dst, alias = m.image_path }
     elseif m.volume then
       for _, am in ipairs(state.app.mounts or {}) do
         if am.type == 'volume' and am.name == m.volume then

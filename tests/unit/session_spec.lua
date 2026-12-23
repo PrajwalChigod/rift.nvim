@@ -492,9 +492,18 @@ describe('rift.session', function()
       -- A function, not a list: servers attach after the shim is set up,
       -- and again later on a retry.
       assert.equals(2, #setups)
-      for _, args in ipairs(setups) do
-        assert.equals(lsp.tooling_mounts, args[4])
+      local real, dap = lsp.tooling_mounts, require('rift.dap')
+      local real_dap = dap.tooling_mounts
+      lsp.tooling_mounts = function()
+        return { { dst = '/lsp' } }
       end
+      dap.tooling_mounts = function()
+        return { { dst = '/dap' } }
+      end
+      for _, args in ipairs(setups) do
+        assert.same({ { dst = '/lsp' }, { dst = '/dap' } }, args[4]())
+      end
+      lsp.tooling_mounts, dap.tooling_mounts = real, real_dap
     end)
 
     it('has the location watcher report to the shim, for rift clients only', function()

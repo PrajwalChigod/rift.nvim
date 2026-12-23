@@ -571,6 +571,17 @@ function M.release_checksum(desc, url)
     return nil, nil
   end
 
+  -- Checksums pinned in the descriptor, for an adapter rift ships at a
+  -- version it was tested with.
+  if type(desc.checksum) == 'table' then
+    local asset = vim.fs.basename(url)
+    local hex = desc.checksum[asset]
+    if not hex then
+      return nil, 'rift pins no sha256 for ' .. asset
+    end
+    return { sha256 = hex }, nil
+  end
+
   if desc.checksum == 'github_digest' then
     local repo, tag, asset =
       url:match('^https://github%.com/([^/]+/[^/]+)/releases/download/([^/]+)/([^/]+)$')
@@ -692,6 +703,7 @@ function M.is_archive(path)
     or path:match('%.tgz$') ~= nil
     or path:match('%.tar%.xz$') ~= nil
     or path:match('%.zip$') ~= nil
+    or path:match('%.vsix$') ~= nil
 end
 
 --- Host tools `extract` or `gunzip` needs for an asset called `name`.
@@ -702,7 +714,7 @@ function M.archive_tools(name)
     return { 'tar', 'xz' }
   elseif name:match('%.tar%.gz$') or name:match('%.tgz$') then
     return { 'tar' }
-  elseif name:match('%.zip$') then
+  elseif name:match('%.zip$') or name:match('%.vsix$') then
     return { 'unzip' }
   elseif name:match('%.gz$') then
     return { 'gzip' }
@@ -796,7 +808,7 @@ function M.extract(archive, dir, strip)
     if strip and strip > 0 then
       argv[#argv + 1] = '--strip-components=' .. strip
     end
-  elseif archive:match('%.zip$') then
+  elseif archive:match('%.zip$') or archive:match('%.vsix$') or archive:match('%.whl$') then
     argv = { 'unzip', '-q', '-o', archive, '-d', dir }
   else
     return false, 'not an archive: ' .. archive
