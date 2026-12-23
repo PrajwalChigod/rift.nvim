@@ -21,6 +21,7 @@ M.provision = {
     return string.format('js-debug-dap-%s.tar.gz', p.tag)
   end,
   strip = 1,
+  -- luacheck: push ignore 631
   checksum = {
     ['js-debug-dap-v1.151.0.tar.gz'] = 'e106f4b93e28240a6d02587709c9b243b866f0fa4a2db3fc44d6e7f69bef27d4',
   },

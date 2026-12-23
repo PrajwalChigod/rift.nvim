@@ -16,6 +16,7 @@ M.provision = {
   asset = function(p)
     return string.format('codelldb-linux-%s.vsix', p.arch_npm)
   end,
+  -- luacheck: push ignore 631
   checksum = {
     ['codelldb-linux-x64.vsix'] = '1cd7f386598022b51a5b93b9ffa23e812b23f519cfe1833384ec4bef4bfd1be1',
     ['codelldb-linux-arm64.vsix'] = '0887f67d440554617894266f80706b700907c36b95e6e49d23b95a0e05318101',
