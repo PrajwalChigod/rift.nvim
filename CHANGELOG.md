@@ -4,6 +4,73 @@ All notable changes to rift.nvim are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/).
 
+## [0.2.0] - 2026-12-23
+
+### Fixed
+
+- pyright, basedpyright and ts_ls work in a musl image without libstdc++,
+  as `python:*-alpine` ships. rift used to refuse them there and name
+  the package to add. It now runs its glibc Node through its own small
+  runtime instead, so nothing has to change in the image, and
+  `:checkhealth rift.lsp` says so, with the package as the way to use
+  the musl build. (RIFT-52, #55)
+- A server started again just after it stopped -- `:lsp stop` or a
+  crash, then a file of its type opened before docker had removed the
+  old container -- no longer quits with "exit code 125". rift waits up to
+  about 3 seconds for the old container to go and starts the server
+  again, saying nothing; container names stay as they were. (RIFT-64,
+  #60)
+- The Go modules check finds the module cache where the image's own
+  `go env` puts it. An image that set neither `GOMODCACHE` nor `GOPATH`
+  keeps modules under `$HOME/go/pkg/mod`, so a module cache on a volume
+  there was missed, an extra probe container ran, and the warning named
+  `$GOMODCACHE` instead of the real path. The answer is saved for the
+  container and its image, so a restart asks nothing.
+- `go_install` looks for its shared link under the same name that
+  provisioning links it under. A libc-sensitive server installed this way
+  would otherwise have been rebuilt from source on every connect.
+- clangd's index is saved on a native Linux Docker engine. clangd
+  created its `index/` folder in rift's cache as root with mode 0750, so
+  the developer couldn't read the shards and `:RiftCleanup` couldn't
+  remove the folder. rift now creates `index/` itself, as the developer,
+  before clangd starts. Docker Desktop and OrbStack were not affected.
+
+### Changed
+
+- clangd runs natively on an arm64 Docker engine (Apple Silicon, arm64
+  Linux). clangd publishes no arm64 Linux build, so rift used to run the
+  amd64 one under emulation. It now streams LLVM's own arm64 clangd,
+  verified against GitHub's recorded sha256, and starts it through a small
+  glibc runtime rift copies once out of a pinned `debian:bookworm-slim`,
+  so it works on any image, musl included. `overrides.clangd.source =
+  "image"` uses the image's own clangd instead, and `:checkhealth
+  rift.lsp` says which one runs. (RIFT-11, #49, #50, #51, #52, #53, #56,
+  #58)
+- `:RiftCleanup` also removes the server versions, rift's runtime and
+  std's source that no other project uses, and says what it kept and for
+  which project. Each attach records which of them the project runs
+  from, in `use/<project>.json` in rift's cache; a project whose folder
+  is gone stops counting, and one with a running rift container counts
+  in any Neovim. `:RiftUpdate` still keeps the version it replaces until
+  a cleanup finds nobody using it. The help gives a one-line way to
+  remove all of rift's data. (RIFT-62, #57)
+- rust-analyzer reads std's source, and cargo builds, on Docker volumes
+  instead of folders in rift's cache, which a VM engine (Docker Desktop,
+  OrbStack, colima) shares slowly: measured on Docker Desktop, 1.2 s off
+  each start and 6.7 s off the background check of every later start.
+  No server waits for one: the first connect prepares them in the
+  background and the next start uses them; if that fails, rift keeps
+  using the folders and says so. The build volume's folder is owned by
+  the app's user, so a non-root app can write there. `setup({ volumes =
+  false })` turns this off; `.rift.json` records the value and rift warns
+  when the two differ. `:RiftCleanup` removes the project's build volume,
+  and std's volume with its host copy. rift's footprint is now its cache,
+  `.rift.json` and Docker volumes labelled `rift.kind`. (RIFT-15,
+  RIFT-63, #59)
+- `:h rift` says next to `overrides.<server>.version` that a server
+  binary placed in rift's binaries folder by hand is not supported, and
+  that pinning is how to choose a version.
+
 ## [0.1.17] - 2026-12-15
 
 ### Added
@@ -462,6 +529,7 @@ committed file in your project changes.
 - Docker on this machine: Docker Engine, Docker Desktop or colima. A remote
   Docker engine is refused, and Podman is not supported.
 
+[0.2.0]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.2.0
 [0.1.17]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.17
 [0.1.16]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.16
 [0.1.15]: https://github.com/PrajwalChigod/rift.nvim/releases/tag/v0.1.15

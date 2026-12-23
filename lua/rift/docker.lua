@@ -35,7 +35,7 @@ end
 --- `cfg.docker.bin`) goes through the same logging and never throws either.
 --- Inside a rift task it yields to the editor while the command runs.
 ---@param argv string[]
----@param opts { timeout: integer?, cwd: string? }?
+---@param opts { timeout: integer?, cwd: string?, stdin: string?, binary: boolean? }?
 ---@return string stdout
 ---@return integer code
 ---@return string stderr
@@ -43,8 +43,13 @@ function M.exec(argv, opts)
   opts = opts or {}
   log.debug('rift.docker: ' .. table.concat(argv, ' '))
 
-  local result, err =
-    async.system(argv, { text = true, timeout = opts.timeout or 10000, cwd = opts.cwd })
+  local result, err = async.system(argv, {
+    -- A tar stream (`docker cp … -`) is bytes, which `text` would mangle.
+    text = not opts.binary,
+    timeout = opts.timeout or 10000,
+    cwd = opts.cwd,
+    stdin = opts.stdin,
+  })
 
   if not result then
     log.debug('rift.docker: failed to run: ' .. tostring(err))
@@ -416,6 +421,47 @@ function M.engine(cfg)
     engines[key] = M.engine_of(vim.trim(fields[1] or ''), vim.trim(fields[2] or '')) or false
   end
   return engines[key] or nil
+end
+
+--- The CPU architecture a `docker version` answer names, in Docker's own
+--- spelling (`amd64`, `arm64`), or nil for anything rift has no build for.
+--- Engines report Go's GOARCH; the kernel's spelling is accepted too.
+---@param raw string?
+---@return string?
+function M.arch_of(raw)
+  raw = vim.trim(raw or ''):lower()
+  if raw == 'amd64' or raw == 'x86_64' then
+    return 'amd64'
+  end
+  if raw == 'arm64' or raw == 'aarch64' then
+    return 'arm64'
+  end
+  return nil
+end
+
+local engine_archs = {}
+
+--- The architecture of the daemon's own CPU: what a container runs natively,
+--- whatever platform its image was built for. On Apple Silicon this is
+--- `arm64` even for the `linux/amd64` containers rift advises, which is why
+--- the native clangd (RIFT-11) chooses by it and not by the image.
+---
+--- One `docker version` per `daemon_key` per session, like `engine`; only an
+--- answer is kept, so an engine still starting is asked again next time.
+--- nil when the daemon does not answer or names an architecture rift has no
+--- build for.
+---@param cfg table
+---@return string? arch `amd64` or `arm64`
+function M.engine_arch(cfg)
+  local key = daemon_key(cfg)
+  if engine_archs[key] == nil then
+    local out, code = M.run(cfg, { 'version', '--format', '{{.Server.Arch}}' }, { timeout = 5000 })
+    if code ~= 0 then
+      return nil
+    end
+    engine_archs[key] = M.arch_of(out) or false
+  end
+  return engine_archs[key] or nil
 end
 
 return M

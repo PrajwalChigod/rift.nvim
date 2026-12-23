@@ -446,6 +446,57 @@ describe('rift integration (python, ty)', function()
     end)
   end)
 
+  it('starts again cleanly when a file opens while the old container is still exiting', function()
+    -- RIFT-64: a file of the same type opened just after a server stopped
+    -- starts the same argv while docker may still be removing the old
+    -- container, and docker refuses the name it still holds.
+    ensure_attached()
+    -- rift hides the warnings of exits it expects by wrapping vim.notify;
+    -- start from none, so this capture sits underneath and sees only what
+    -- would be shown.
+    require('rift.lsp.exits').reset()
+    local said = {}
+    local saved = vim.notify
+    vim.notify = function(msg, ...)
+      said[#said + 1] = tostring(msg)
+      return saved(msg, ...)
+    end
+
+    local old = assert(ty_client())
+    old:stop()
+    vim.wait(10000, function()
+      return old:is_stopped() and vim.lsp.get_client_by_id(old.id) == nil
+    end, 50)
+    -- The client is gone once `docker run` returns, and docker may still be
+    -- removing the container (`--rm`): a few hundred milliseconds on Docker
+    -- Desktop, too short to hit on a native engine. A container that keeps
+    -- the name for 800 ms stands in for that one.
+    local name = require('rift.lsp').attached.ty.container
+    local _, held = sh('docker', 'create', '--name', name, '--entrypoint', 'true', IMAGE)
+    assert.equals(0, held, 'could not hold the name')
+    vim.defer_fn(function()
+      vim.system({ 'docker', 'rm', '-f', name })
+    end, 800)
+    vim.cmd('edit ' .. vim.fn.fnameescape(FIXTURE .. '/app/__init__.py'))
+    local buf = vim.api.nvim_get_current_buf()
+
+    local ok, err = pcall(wait_for, 'ty on the file opened during the stop', function()
+      for _, c in ipairs(vim.lsp.get_clients({ name = 'ty', bufnr = buf })) do
+        if c.id ~= old.id then
+          return true
+        end
+      end
+      return false
+    end)
+    vim.notify = saved
+    vim.cmd('buffer ' .. main_buf)
+    assert.is_true(ok, tostring(err))
+    local refused = vim.tbl_filter(function(m)
+      return m:find('exit code 125', 1, true) ~= nil
+    end, said)
+    assert.same({}, refused)
+  end)
+
   it('treats a restart that keeps the container id as nothing to do', function()
     ensure_attached()
     local before = config.load(FIXTURE).container.id

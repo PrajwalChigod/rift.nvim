@@ -903,6 +903,16 @@ describe('rift.lsp', function()
     assert.equals(lsp.fingerprint(cfg(), APP, 'ty'), lsp.attached.ty.fingerprint)
   end)
 
+  it('records which cached binary this project runs, for :RiftCleanup', function()
+    place_binary()
+    stub_system()
+    stub_lsp()
+
+    assert.is_true(lsp.attach(cfg(), APP, ROOT, 'ty'))
+    local paths = require('rift.usage').records()[ROOT]
+    assert.is_truthy(paths and vim.tbl_contains(paths, 'bin/linux-arm64/ty'), vim.inspect(paths))
+  end)
+
   describe('fingerprint()', function()
     it('is the same for the same inputs', function()
       assert.equals(lsp.fingerprint(cfg(), APP, 'ty'), lsp.fingerprint(cfg(), APP, 'ty'))
@@ -1161,6 +1171,153 @@ describe('rift.lsp', function()
 
       assert.same({ { name = 'ty', code = 1 } }, reported)
       assert.same({ code = 1, signal = 0 }, lsp.attached.ty.exit)
+    end)
+  end)
+
+  describe('a start that lost the race for its container name (RIFT-64)', function()
+    local original_hook, original_by_id, original_wait, saved_notify
+    local reported, notified, held, fired, buf
+
+    before_each(function()
+      place_binary()
+      stub_lsp()
+      reported, notified, fired = {}, {}, 0
+      -- How many more `docker ps` looks still find the old container.
+      held = 2
+      vim.system = function(argv, _, on_exit)
+        calls.system[#calls.system + 1] = argv
+        local stdout = ''
+        if argv[2] == 'ps' and vim.tbl_contains(argv, '-aq') then
+          stdout = held > 0 and 'c0ffee\n' or ''
+          held = held - 1
+        elseif vim.tbl_contains(argv, '-c') then
+          stdout = PY_JSON
+        end
+        local result = { code = 0, stdout = stdout, stderr = '' }
+        -- The wait runs in a task, which asks for the callback.
+        if on_exit then
+          vim.schedule(function()
+            on_exit(result)
+          end)
+        end
+        return {
+          wait = function()
+            return result
+          end,
+        }
+      end
+      original_hook = lsp.on_server_exit
+      lsp.on_server_exit = function(name, code)
+        reported[#reported + 1] = { name = name, code = code }
+      end
+      original_by_id = vim.lsp.get_client_by_id
+      vim.lsp.get_client_by_id = function(id)
+        return id == 7 and { id = 7, name = 'ty', _is_stopping = false } or nil
+      end
+      original_wait = lsp.name_wait
+      saved_notify = vim.notify
+      vim.notify = function(msg)
+        notified[#notified + 1] = msg
+      end
+      vim.api.nvim_create_augroup('nvim.lsp.enable', { clear = true })
+      vim.api.nvim_create_autocmd('FileType', {
+        group = 'nvim.lsp.enable',
+        pattern = 'python',
+        callback = function()
+          fired = fired + 1
+        end,
+      })
+      buf = vim.api.nvim_create_buf(true, false)
+      vim.bo[buf].filetype = 'python'
+      fired = 0
+    end)
+
+    after_each(function()
+      lsp.on_server_exit = original_hook
+      vim.lsp.get_client_by_id = original_by_id
+      lsp.name_wait = original_wait
+      vim.notify = saved_notify
+      pcall(vim.api.nvim_del_augroup_by_name, 'nvim.lsp.enable')
+      vim.api.nvim_buf_delete(buf, { force = true })
+    end)
+
+    local NOTICE = 'Client ty quit with exit code 125 and signal 0. Check log for errors: x'
+
+    it('waits for the old container to go, then starts again, saying nothing', function()
+      assert.is_true(lsp.attach(cfg(), APP, ROOT, 'ty'))
+      fired = 0
+      calls.config[1].conf.on_exit(125, 0, 7)
+      vim.wait(2000, function()
+        return fired > 0
+      end, 20)
+      vim.notify(NOTICE)
+
+      assert.is_true(fired > 0, 'the server was not started again')
+      assert.same({}, reported)
+      assert.same({}, notified)
+    end)
+
+    it('says so itself and reconnects as before when no container holds the name', function()
+      held = 0
+      assert.is_true(lsp.attach(cfg(), APP, ROOT, 'ty'))
+      calls.config[1].conf.on_exit(125, 0, 7)
+      vim.wait(200, function()
+        return #reported > 0
+      end)
+
+      assert.same({ { name = 'ty', code = 125 } }, reported)
+      assert.equals(1, #vim.tbl_filter(function(m)
+        return m:find('docker could not start ty', 1, true) ~= nil
+      end, notified))
+    end)
+
+    it('hands over to the reconnect when the old container outlasts the wait', function()
+      held = 1000
+      lsp.name_wait = function()
+        return 200
+      end
+      assert.is_true(lsp.attach(cfg(), APP, ROOT, 'ty'))
+      calls.config[1].conf.on_exit(125, 0, 7)
+      vim.wait(2000, function()
+        return #reported > 0
+      end, 20)
+
+      assert.same({ { name = 'ty', code = 125 } }, reported)
+    end)
+
+    it('does not wait when another client of the server is still running', function()
+      held = 1000
+      assert.is_true(lsp.attach(cfg(), APP, ROOT, 'ty'))
+      local original_get = vim.lsp.get_clients
+      vim.lsp.get_clients = function()
+        return {
+          {
+            id = 3,
+            name = 'ty',
+            is_stopped = function()
+              return false
+            end,
+          },
+          {
+            id = 7,
+            name = 'ty',
+            is_stopped = function()
+              return false
+            end,
+          },
+        }
+      end
+      fired = 0
+      calls.config[1].conf.on_exit(125, 0, 7)
+      vim.wait(300, function()
+        return #reported > 0
+      end, 20)
+      vim.lsp.get_clients = original_get
+      held = 0
+      vim.wait(300)
+
+      assert.same({ { name = 'ty', code = 125 } }, reported)
+      assert.equals(0, fired, 'it started the server again beside the live one')
     end)
   end)
 

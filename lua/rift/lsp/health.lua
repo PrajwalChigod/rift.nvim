@@ -41,7 +41,7 @@ local function check_artifact(cfg, app, root, adapter, resolved)
   end
 
   local version = adapters.version(cfg, adapter, resolved)
-  local server_bin, perr = provision.ensure(cfg, app, adapter, {
+  local server_bin, perr, extra = provision.ensure(cfg, app, adapter, {
     root = root,
     version = version,
     dry_run = true,
@@ -57,6 +57,12 @@ local function check_artifact(cfg, app, root, adapter, resolved)
         version or 'latest'
       )
     )
+    -- Which build runs, for a server with more than one delivery (clangd:
+    -- the zip, LLVM's arm64 build, or the image's own), and whether it is
+    -- emulated.
+    if type(adapter.describe) == 'function' then
+      health.info(adapter.describe(cfg, app, root, extra or {}))
+    end
   else
     health.error(
       string.format('%s: %s for %s', adapter.name, perr, platform.id),
@@ -117,8 +123,19 @@ local function check_runtime(cfg, app, root, adapter)
 
   local refusal = node.cannot_run(cfg, app, root, bin_dir, adapter.name)
   if refusal then
-    local lines = vim.split(refusal:gsub('^rift: ', ''), '\n', { plain = true })
-    health.error(lines[1], { vim.trim(lines[2] or '') })
+    -- Not a refusal any more (RIFT-52): the attach runs rift's glibc Node
+    -- through rift's own runtime instead. Said, so a slower first start and
+    -- the extra mount are not a surprise.
+    local first = vim.split(refusal:gsub('^rift: ', ''), '\n', { plain = true })[1]
+    health.info(
+      string.format(
+        "%s: the image cannot run rift's musl Node, so it runs rift's glibc Node through "
+          .. "rift's own runtime (%s). To use the musl build instead, add "
+          .. '`RUN apk add --no-cache libstdc++` to the Dockerfile',
+        adapter.name,
+        first:match('has no (%S-)%.?$') or 'a library is missing'
+      )
+    )
   end
 end
 

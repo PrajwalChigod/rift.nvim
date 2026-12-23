@@ -17,6 +17,7 @@ local path = require('rift.path')
 local provision = require('rift.provision')
 local run = require('rift.run')
 local session = require('rift.session')
+local volume = require('rift.volume')
 
 local health = vim.health
 
@@ -523,6 +524,23 @@ function M.check()
         snapshots
       ),
       { ':RiftCleanup removes them' }
+    )
+  end
+
+  local drift = volume.drift(cfg)
+  if drift then
+    health.warn((drift:gsub('^rift: ', '')))
+  end
+  local src, target = volume.list(cfg, volume.RUST_SRC), volume.list(cfg, volume.RUST_TARGET, root)
+  if #src + #target > 0 then
+    health.info(
+      string.format(
+        "Docker volumes: %d of std's source (shared by every project), %d of this project's "
+          .. 'cargo builds. :RiftCleanup removes them with what they replace; to remove every '
+          .. 'one: docker volume rm $(docker volume ls -q --filter label=rift.kind)',
+        #src,
+        #target
+      )
     )
   end
 

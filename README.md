@@ -84,7 +84,10 @@ working.
 
 <h2 align="center" id="footprint">Footprint</h2>
 
-- **Host** — a cache under `stdpath('cache')/rift/`
+- **Host** — a cache under `stdpath('cache')/rift/`, and Docker volumes
+  labelled `rift.kind` for std's source and cargo's build folder, which a
+  VM engine reads faster than shared folders (`setup({ volumes = false })`
+  turns them off)
 - **Project** — one `.rift.json`, which rift adds to
   `.git/info/exclude` rather than the shared `.gitignore`. A server that
   insists on writing beside your source gets a directory from rift's cache
@@ -127,8 +130,12 @@ installed into your image.
 project root and in the usual build directories, and says so if it finds
 none. It also indexes: rift points that index at its own cache rather than
 the `.cache/clangd` directory clangd would otherwise fill in your project.
-Upstream publishes only an x86_64 glibc build, so on arm64 or Alpine rift
-declines and tells you what to run instead.
+On Apple Silicon and other arm64 hosts rift runs LLVM's native arm64 clangd
+through a small runtime of its own, in your amd64 or arm64 container alike,
+2-3x faster than the emulated build (the first start of each version
+downloads 1.8 GB). On x86_64 hosts it runs clangd's official build, which is
+glibc-only, so an Alpine image is declined there. Either way,
+`"source": "image"` runs the clangd your image already has.
 
 `gopls` is the first server that needs something from your image: it resolves
 dependencies by shelling out to `go list`, so the image must carry the Go

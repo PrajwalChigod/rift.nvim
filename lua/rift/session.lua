@@ -22,6 +22,8 @@ local lsp = require('rift.lsp')
 local provision = require('rift.provision')
 local remote = require('rift.remote')
 local run = require('rift.run')
+local usage = require('rift.usage')
+local volume = require('rift.volume')
 local worktree = require('rift.worktree')
 
 local M = {}
@@ -1232,6 +1234,12 @@ function M.connect(root, opts)
     return false
   end
 
+  local drift = volume.drift(cfg)
+  if drift and not reported_notes[drift] then
+    reported_notes[drift] = true
+    log.warn(drift)
+  end
+
   local app, err = container.resolve(cfg, root)
   if not app then
     -- Leave the clients alone: a server that can no longer reach its
@@ -1338,12 +1346,17 @@ function M.connect(root, opts)
   -- above existed.
   report_foreign()
 
-  if stored.id ~= app.id or stored.image ~= real_image or stored.name ~= app.name then
+  local unrecorded = cfg.volumes == nil
+  if unrecorded or stored.id ~= app.id or stored.image ~= real_image or stored.name ~= app.name then
     config.update(root, function(tbl)
       tbl.container = tbl.container or {}
       tbl.container.name = app.name
       tbl.container.id = app.id
       tbl.container.image = real_image
+      -- A project bound before 0.2.0 has no record of it yet.
+      if tbl.volumes == nil then
+        tbl.volumes = volume.enabled()
+      end
     end)
   end
 
@@ -1486,10 +1499,11 @@ local CACHE_KINDS = {
 --- fetched out of the bound image and every per-project directory
 --- (`provision.project_dirs`: build artifacts, the index, saved state).
 ---
---- The server binaries under `bin/` and each server's own `state/<server>`
---- files stay: every project on this machine shares them, and gopls takes
---- minutes to build again. Removing fetched files another project also uses
---- costs nothing but a refetch: they are a cache.
+--- Then what every project shares -- a server version, rift's runtime,
+--- std's source -- goes too once no other project uses it
+--- (`usage.release`); the rest is kept and the message says for whom. Each
+--- server's own `state/<server>` files stay. Removing fetched files another
+--- project also uses costs nothing but a refetch: they are a cache.
 ---@param root string?
 function M.cleanup(root)
   root = root or (state and state.root) or config.root()
@@ -1544,11 +1558,44 @@ function M.cleanup(root)
     end
   end
 
-  if #removed == 0 then
-    log.info('rift: nothing to clean up')
-  else
-    log.info('rift: removed ' .. table.concat(removed, ', ') .. '; run :RiftInit to start again')
+  -- cargo's build folders on volumes are this project's alone (RIFT-63).
+  local engine = cfg or config.defaults()
+  local volumes_gone = 0
+  for _, name in ipairs(volume.targets_of(root)) do
+    if volume.remove(engine, name) then
+      volumes_gone = volumes_gone + 1
+    end
   end
+  if volumes_gone > 0 then
+    removed[#removed + 1] = "cargo's build volume"
+  end
+  local shared = usage.release(engine, root)
+  if #shared.removed > 0 then
+    removed[#removed + 1] = table.concat(shared.removed, ', ') .. ', which no other project uses'
+  end
+  local kept = {}
+  for label, other in pairs(shared.kept) do
+    kept[#kept + 1] =
+      string.format('%s, which %s also uses', label, vim.fn.fnamemodify(other, ':~'))
+  end
+  table.sort(kept)
+  if shared.skipped then
+    kept[#kept + 1] = 'the shared server binaries, because ' .. shared.skipped
+  end
+
+  local msg
+  if #removed == 0 then
+    msg = 'rift: nothing to clean up'
+  else
+    msg = 'rift: removed ' .. table.concat(removed, ', ')
+  end
+  if #kept > 0 then
+    msg = msg .. '; kept ' .. table.concat(kept, '; ')
+  end
+  if #removed > 0 then
+    msg = msg .. '; run :RiftInit to start again'
+  end
+  log.info(msg)
 end
 
 --- A server died. Schedule one reconnect so a container that was restarted
@@ -1737,6 +1784,8 @@ local function adopt(app, root)
       id = app.id,
       image = app.image,
     }
+    -- For reference: `setup()` decides (RIFT-15).
+    tbl.volumes = volume.enabled()
     if app.compose then
       -- Prefer the service: `docker compose up` recreates containers, so the
       -- id changes and the name may too, while the service never does. With
@@ -1911,6 +1960,13 @@ function M.update(name, root)
       })
       if not result then
         log.error(uerr)
+      elseif result.from_image then
+        log.info(
+          string.format(
+            'rift: %s comes from the image (source = "image"), so there is nothing to update',
+            server
+          )
+        )
       elseif result.pinned then
         -- Which source it was matters: one is a line the developer can
         -- delete, one is the project's own dependency, and one moves only

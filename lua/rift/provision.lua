@@ -78,6 +78,20 @@ function M.bin_mount(app)
   return run.bin_mount(app), nil
 end
 
+--- Where `project_dir` puts a project's directory, without creating it.
+---@param kind string
+---@param root string
+---@param scope string?
+---@return string
+function M.project_path(kind, root, scope)
+  local parts = { run.cache_dir(), kind }
+  if scope and scope ~= '' then
+    parts[#parts + 1] = scope
+  end
+  parts[#parts + 1] = run.project_key(root)
+  return table.concat(parts, '/')
+end
+
 --- A writable per-project directory in the host cache, created on demand.
 ---
 --- For the servers that insist on writing beside the source: cargo builds
@@ -96,15 +110,7 @@ end
 ---  platforms -- cargo artifacts are per target triple, an index is not
 ---@return string host_dir
 function M.project_dir(kind, root, scope)
-  local key = run.project_key(root)
-
-  local parts = { run.cache_dir(), kind }
-  if scope and scope ~= '' then
-    parts[#parts + 1] = scope
-  end
-  parts[#parts + 1] = key
-
-  local dir = table.concat(parts, '/')
+  local dir = M.project_path(kind, root, scope)
   run.mkdir(dir)
   -- The container runs as the app's user, whose uid need not be the host
   -- user's, and the server must be able to write here. rift's own cache
@@ -1143,6 +1149,11 @@ end
 ---@return table? kind the delivery kind's module
 local function build_ctx(cfg, app, adapter, opts)
   local desc = adapter.provision
+  -- An adapter whose delivery depends on the engine (clangd on an arm64
+  -- engine, RIFT-11) chooses its descriptor here; nil keeps the static one.
+  if type(adapter.provision_for) == 'function' then
+    desc = adapter.provision_for(cfg, app) or desc
+  end
   if type(desc) ~= 'table' or not desc.kind or not desc.bin then
     return nil, string.format('rift: adapter `%s` declares no provision', adapter.name)
   end
@@ -1233,6 +1244,13 @@ function M.ensure(cfg, app, adapter, opts)
     return nil, err
   end
 
+  -- A kind that starts its server some other way than from `/opt/rift`
+  -- (LLVM's clangd, through rift's runtime loader on its own mounts) names
+  -- the in-container entrypoint itself.
+  if extra and extra.container_bin then
+    return extra.container_bin, nil, extra
+  end
+
   -- Not the shared link: a pin, running from its own versioned directory,
   -- or `js_bundle`'s Node, a runtime with a link per C library.
   if vim.fs.normalize(host_bin) ~= vim.fs.normalize(link_for(ctx, kind)) then
@@ -1277,9 +1295,12 @@ function M.node(cfg, app, root)
     version = 'latest',
     downloads = run.cache_dir() .. '/downloads',
   }
-  local host_bin, err = require('rift.provision.node').ensure(ctx)
+  local host_bin, err, extra = require('rift.provision.node').ensure(ctx)
   if not host_bin then
     return nil, err
+  end
+  if extra and extra.container_bin then
+    return extra.container_bin, nil, extra
   end
   return M.container_path(ctx, host_bin), nil
 end

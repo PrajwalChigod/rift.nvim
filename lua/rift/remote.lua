@@ -240,8 +240,10 @@ local function tooling_map()
   end
   local entries = {}
   for _, m in ipairs(state.tooling() or {}) do
-    if m.source then
-      entries[#entries + 1] = { type = 'bind', source = m.source, destination = m.dst }
+    -- A volume of rift's own with a host copy beside it (std's source):
+    -- read the host copy, as if it were the bind it replaced.
+    if m.source or m.host then
+      entries[#entries + 1] = { type = 'bind', source = m.source or m.host, destination = m.dst }
     elseif m.volume then
       for _, am in ipairs(state.app.mounts or {}) do
         if am.type == 'volume' and am.name == m.volume then

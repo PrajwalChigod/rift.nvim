@@ -62,6 +62,12 @@ local function with_defaults(tbl)
   return vim.tbl_deep_extend('keep', tbl, vim.deepcopy(defaults))
 end
 
+--- A copy of the defaults: the engine to ask when no `.rift.json` names one.
+---@return table
+function M.defaults()
+  return vim.deepcopy(defaults)
+end
+
 --- Sort a table's keys for deterministic, human-diffable output.
 ---@param tbl table
 ---@return table
@@ -157,6 +163,7 @@ local KNOWN = {
   run = { extra_args = true },
   languages = true,
   adapters = { lsp = { servers = true, overrides = true } },
+  volumes = true,
 }
 
 --- The keys under `languages.<lang>`, per language. A language not listed
@@ -168,7 +175,7 @@ local LANGUAGE_KEYS = {
 }
 
 --- The keys under `adapters.lsp.overrides.<server>`.
-local OVERRIDE_KEYS = { version = true, settings = true }
+local OVERRIDE_KEYS = { version = true, settings = true, source = true }
 
 --- Warn about every key of `tbl` that `known` does not list, recursing into
 --- the levels `known` defines. Appends to `out`.
@@ -379,6 +386,22 @@ function M.validate(tbl)
       end
       if o.settings ~= nil and not is_object(o.settings) then
         return fail(path .. '.settings', 'an object')
+      end
+      -- Where the server comes from: rift's download, or the image's own
+      -- (RIFT-11 P5). Only a server whose adapter can run the image's copy.
+      if o.source ~= nil then
+        if o.source ~= 'download' and o.source ~= 'image' then
+          return fail(path .. '.source', '"download" or "image"')
+        end
+        local a = adapters.get(name)
+        if o.source == 'image' and not (a and a.image_source) then
+          return string.format(
+            '%s.source: "image" is supported only for clangd, not for %s',
+            path,
+            name
+          ),
+            warnings
+        end
       end
       unknown_keys(o, OVERRIDE_KEYS, path .. '.', warnings)
     end

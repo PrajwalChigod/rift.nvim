@@ -226,6 +226,34 @@ describe('rift.languages.c', function()
       assert.equals(vim.uv.getuid(), assert(vim.uv.fs_stat(mount.dst)).uid)
     end)
 
+    it("creates clangd's storage directory as the developer, before clangd can", function()
+      -- clangd makes it 0750 as the container's user (root) otherwise, and on
+      -- a native Linux engine the developer can then neither read nor delete
+      -- the shards (RIFT-3).
+      write_db('build')
+      _, restore = stub_system({ { entrypoint = 'cc', stdout = 'cc\n' } })
+
+      languages.resolve(cfg(), APP, project, 'c')
+
+      local dir = c.index_dir(project) .. '/index'
+      local stat = assert(vim.uv.fs_stat(dir))
+      assert.equals('directory', stat.type)
+      assert.equals(vim.uv.getuid(), stat.uid)
+      assert.equals(511, bit.band(stat.mode, 511))
+      assert.equals(dir, c.storage_dir(project))
+    end)
+
+    it('leaves an existing storage directory as it is', function()
+      local dir = c.index_dir(project) .. '/index'
+      vim.fn.mkdir(dir, 'p')
+      vim.uv.fs_chmod(dir, 448) -- 0700
+      vim.fn.writefile({}, dir .. '/shard.idx')
+
+      assert.equals(dir, c.storage_dir(project))
+      assert.equals(448, bit.band(assert(vim.uv.fs_stat(dir)).mode, 511))
+      assert.equals(1, vim.fn.filereadable(dir .. '/shard.idx'))
+    end)
+
     it('is writable by a container running as another uid', function()
       local mode = assert(vim.uv.fs_stat(c.index_dir(project))).mode
       assert.equals(7, bit.band(bit.rshift(mode, 3), 7))

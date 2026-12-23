@@ -32,8 +32,9 @@ Nothing rift does lands in shared project infrastructure. It never edits
 your Dockerfile, `docker-compose.yml`, `.dockerignore` or
 `devcontainer.json`, never recreates your container, and never writes
 anything into it. Its entire footprint is a cache under
-`stdpath('cache')/rift/` and, in the project, a single gitignored
-`.rift.json`. See |rift-how-it-works|.
+`stdpath('cache')/rift/`, Docker volumes labelled `rift.kind` (see
+|rift-volumes|) and, in the project, a single gitignored `.rift.json`.
+See |rift-how-it-works|.
 
 Phase 1 covers LSP. DAP and NeoTest are built on the same mechanism and
 come later.
@@ -66,13 +67,14 @@ come later.
 rift works without any setup call: |:RiftInit|, |:RiftConnect|,
 |:RiftDisconnect|, |:RiftUpdate|, |:RiftSnapshot| and |:RiftCleanup| are
 always defined. Calling `setup()` adds connecting automatically at startup,
-and is where the three options live.
+and is where the four options live.
 
 >lua
     require('rift').setup({
       log_level = 'info',
       auto_connect = true,
       hold_timeout = 30000,
+      volumes = true,
     })
 <
 With lazy.nvim: >lua
@@ -122,6 +124,46 @@ hold_timeout                                               *rift-hold_timeout*
         rift; it replaces them when it does connect. `0` holds until
         connecting finishes, however long that takes. A connect that fails
         always releases them at once.
+
+volumes                                                       *rift-volumes*
+        boolean. Default `true`.
+
+        Keep std's source for rust-analyzer and cargo's build folder on
+        Docker volumes instead of folders in rift's cache. On Docker
+        Desktop, OrbStack or colima every file rift's cache shares into a
+        container goes through the engine's file sharing, and a volume
+        is read at the VM's own speed: on Docker Desktop that took 1.2 s
+        off each rust-analyzer start and 6.7 s off the background check
+        of every later start. Native Linux loses nothing, so every engine
+        uses them.
+
+        No server waits for a volume. The first connect starts
+        rust-analyzer on the folders and prepares the volumes in the
+        background, saying when it starts and when they are ready; the
+        next start uses them. The same happens after a Rust upgrade, or
+        when a volume has gone (a prune, an engine reset). If preparing
+        one fails, rift warns and keeps using the folder.
+
+        - `rift-rust-src-<toolchain>`: std's source, one per toolchain,
+          shared by every project on it, filled once from rift's host
+          copy, which stays: it is what going to a definition in std
+          opens. Removed with the host copy (|:RiftCleanup|).
+        - `rift-target-<platform>-<project>`: cargo's build folder, one
+          per project and platform, labelled `rift.project`. cargo
+          builds in a `target/` folder rift makes in it, owned by the
+          user the app runs as, so a non-root app can write there with
+          no `chown` in the image. The host build folder it replaces is
+          removed, and the first start on the volume builds everything
+          once.
+
+        A container that fills a volume is created from the app's own
+        image and never started. `.rift.json` records the value for
+        reference; when it and `setup()` disagree, rift follows `setup()`
+        and warns, and `:checkhealth rift` says the same.
+        `:checkhealth rift` lists the volumes. To remove every one: >
+            docker volume rm $(docker volume ls -q --filter label=rift.kind)
+<       Docker Desktop's disk image does not shrink by itself after
+        volumes are removed.
 
 ==============================================================================
 4. Commands                                                    *rift-commands*
@@ -226,6 +268,9 @@ still running waits for it to finish, and says so.
 
         The link is shared by every project on this machine, so updating
         `ty` here updates it everywhere -- which is what `latest` means.
+        The version it replaces stays in the cache, since a server in
+        another Neovim may still run from it; |:RiftCleanup| removes it once
+        no project uses it.
 
                                                                *:RiftSnapshot*
 :RiftSnapshot
@@ -268,12 +313,30 @@ still running waits for it to finish, and says so.
           platform), which can run to gigabytes
         - gopls's caches for the project (see |rift-go|)
         - the project's index (clangd's background index)
+        - the project's Docker volumes for cargo's build folder
+          (|rift-volumes|)
         - the project's |:RiftSnapshot| images
         - state a debug or test adapter saved for the project
 
-        The server binaries in rift's cache stay, and so do the log files
-        a server keeps for itself, because every project on this machine
-        shares them. Run |:RiftInit| to use rift here again.
+        Then what every project on this machine shares -- a server
+        version, rift's runtime, std's source for a Rust toolchain and
+        its Docker volume -- goes
+        too, once no other project uses it, and rift names what it kept
+        and for which project. Each attach records which of these the
+        project runs from, in `use/<project>.json` in the cache. A version
+        is still in use while a project that recorded it exists on disk,
+        or while any rift container for that project is running, in any
+        Neovim; a pinned version counts like `latest`. A version nobody
+        recorded and no `latest` link points at is removed too, once it is
+        an hour old. The log files a server keeps for itself stay.
+
+        A project folder that was moved or deleted stops counting, so its
+        versions can go; its next connect downloads them again. To remove
+        all of rift's data on this machine at once, quit every Neovim
+        using rift and run: >
+            :lua vim.fn.delete(vim.fn.stdpath('cache') .. '/rift', 'rf')
+<
+        Run |:RiftInit| to use rift here again.
 
                                                              *rift-daily-flow*
 DAILY FLOW
@@ -625,12 +688,40 @@ C and C++~
         compilation database, which rift creates as you -- nothing is
         ever written into it, and git does not track empty directories.
 
-        Upstream publishes exactly one Linux build, x86_64 and
-        glibc-linked. On an arm64 image, or a musl one such as Alpine,
-        rift declines and names the alternative rather than installing a
-        binary that cannot start: run the container as `linux/amd64`
-        (Docker Desktop emulates this on Apple Silicon), or install
-        clangd into the image yourself.
+        Which clangd runs depends on the engine's CPU, not the image's:
+
+        x86_64 engine   clangd/clangd's zip, its only Linux build (x86_64,
+                        glibc). An arm64 or a musl image (Alpine) is
+                        declined with the alternative: a glibc image, or
+                        `source = "image"` below.
+        arm64 engine    LLVM's own arm64 clangd (Apple Silicon, arm64
+                        Linux), started through a small arm64 C runtime
+                        rift brings, so it runs natively in any container:
+                        a `linux/amd64` one (Docker Desktop and OrbStack
+                        emulate everything else in it), an arm64 one, glibc
+                        or musl. It parses for the image's own target: rift
+                        passes `--query-driver=/**`, so clangd asks the
+                        compiler your database names (inside the tooling
+                        container) for its target and system headers.
+
+        On an arm64 engine the first start of each version downloads
+        LLVM's release, 1.8 GB, and keeps 112 MB of it (clangd and its
+        headers): 1-12 minutes, said in the progress message, once per
+        version. The archive is streamed and checked against the sha256
+        GitHub records for it; nothing that large is written to disk. The
+        runtime (4.9 MB) is copied once out of a digest-pinned arm64
+        `debian:bookworm-slim`. Versions follow clangd/clangd's tags on
+        both engines, so a pin (`"22.1.6"`) and |:RiftUpdate| work the
+        same.
+
+        The image's own clangd instead: >json
+          { "adapters": { "lsp": { "overrides": {
+              "clangd": { "source": "image" } } } } }
+<        rift runs `clangd` from the image's `PATH`, or the highest
+        `clangd-<n>` when only a versioned package is installed, and
+        downloads nothing. A distro's clangd may be several versions
+        behind; `:checkhealth rift.lsp` shows which clangd runs, its
+        version and whether it is emulated.
 
                                                               *rift-rust*
 Rust~
@@ -642,7 +733,8 @@ Rust~
         Because those runs *build*, rift gives cargo a build directory of
         its own under `stdpath('cache')/rift/target/`, keyed by project
         and image platform, and mounts it into the tooling container as
-        `CARGO_TARGET_DIR`. Nothing is written to your project's
+        `CARGO_TARGET_DIR` (on a Docker volume once one is ready, see
+        |rift-volumes|). Nothing is written to your project's
         `target/`, so a `cargo build` on the host and the server in the
         container never overwrite each other's artifacts. The cache
         outlives both the tooling container and a `docker compose down
@@ -661,7 +753,8 @@ Rust~
         `stdpath('cache')/rift/rust-src/`, checks it against its published
         checksum and against the commit your `rustc` was built from, and
         mounts it read-only at `/opt/rift-rust-src` with `RUST_SRC_PATH`
-        pointing at it. An image that has the source keeps using its own,
+        pointing at it (from a Docker volume once one is ready, see
+        |rift-volumes|). An image that has the source keeps using its own,
         and a `RUST_SRC_PATH` your container sets is left alone. Stable
         toolchains, and nightly or beta ones whose build can be found by
         date, are covered; for any other rust-analyzer fetches the source
@@ -835,15 +928,29 @@ Everything rift downloads or caches lives under `stdpath('cache')/rift/`:
                          gopls's file cache and Go's build cache (see
                          |rift-go|)
     index/<project>/     clangd's index (see |rift-c|)
+    bin/<os>-<arch>/rt/<digest>/
+                         rift's own glibc runtime, mounted read-only at
+                         /opt/rift-rt: for LLVM's clangd on an arm64
+                         engine (see |rift-c|), and for rift's glibc Node
+                         in a musl image without libstdc++
+    bin/linux-arm64/versions/clangd/llvm/<version>/
+                         LLVM's arm64 clangd and its headers, mounted
+                         read-only at /opt/rift-llvm
     rust-src/<release>-<commit>/
                          std's source for a Rust toolchain whose image
                          has none, mounted read-only at /opt/rift-rust-src
                          (see |rift-rust|); shared by every project on that
-                         toolchain, so |:RiftCleanup| keeps it
+                         toolchain; |:RiftCleanup| removes it once no
+                         project uses it
     state/<server>/      scratch space a server writes to, mounted at
                          `/opt/rift-state/<server>`; a debug or test
                          adapter keeps a project's state in
                          `state/<adapter>/<project>/`
+    use/<project>.json   which shared versions each project runs from,
+                         for |:RiftCleanup|
+    volumes/<volume>.json
+                         when each of rift's Docker volumes was ready
+                         (|rift-volumes|)
     downloads/           release archives and the cached "latest" answer
 
 The architecture is the image's, not the host's: a `linux/amd64` image
@@ -859,7 +966,9 @@ none, so its zip is checked against the sha256 GitHub records for the
 asset, read from the release's asset page; a page with no digest for it
 refuses the download. GitHub records digests only for assets uploaded
 since June 2025, so a `clangd` pinned before 20.1.8 cannot be installed:
-pin 20.1.8 or later. A version appears in the cache only
+pin 20.1.8 or later. On an arm64 engine clangd comes from LLVM's release
+instead, checked the same way, the digest read from GitHub's API or the
+asset page. A version appears in the cache only
 once it is complete, so two Neovims installing the same server at once
 do not trip over each other. What a crash can leave behind is a
 `downloads/<pid>-<asset>` while a download lasts, or a
@@ -1038,7 +1147,8 @@ into the project, with the project bind-mounted as rift mounts it:
         Docker Desktop, gRPC FUSE                       5.7-5.8 s
 
     rust-analyzer, 1,000 files: Docker Desktop 6.8 s, OrbStack 5.6 s.
-    clangd: the same on both; an amd64 image is emulated on either.
+    clangd: the same on both, and native on Apple Silicon since 0.2.0
+    (|rift-c|): libuv's first answer 0.46 s against 1.25 s emulated.
 
 What that means, cheapest first:
 
@@ -1096,17 +1206,16 @@ leave the container running. Run |:RiftConnect|: it finds them by label,
 confirms the Neovim that owned them is gone, and removes them. Containers
 belonging to another Neovim that is still running are never touched.
 
-A server quit with exit code 125 just after it stopped.~
+A server took a moment to come back after it stopped.~
 
-A known issue, and harmless. A tooling container takes a moment to exit
-after its server stops. If a file of the same type is opened in that
-moment, Neovim starts the server again, and docker refuses the new
-container because the old one still holds its name. rift reconnects the
-server by itself, so the message is all you see, once.
-
-It takes a server that stopped outside rift -- `:lsp stop`, or a crash --
-and a file opened within that moment. `:lsp restart` and rift's own
-commands wait for the old container to go, so they never hit it.
+A tooling container takes a moment to go after its server stops, longer on
+Docker Desktop. If a file of the same type is opened in that moment,
+Neovim starts the server again, and docker refuses the new container while
+the old one still holds its name (exit code 125). rift waits for the old
+container to go, up to about 3 seconds, and starts the server again by
+itself, saying nothing. If the old one is still there after that, rift
+reconnects the server as it does after a crash. A 125 for any other reason
+is reported as "docker could not start <server>".
 
 My image is distroless / has no shell.~
 
@@ -1136,14 +1245,19 @@ message names the other services you could bind instead: >
     :RiftInit builder
 <
 
-rift refuses pyright, basedpyright or ts_ls on an Alpine image.~
+pyright, basedpyright or ts_ls on an Alpine image without libstdc++.~
 
 These run on a Node that rift provides. Its musl build links `libgcc_s`
 and `libstdc++` from the image, and plain `alpine`, `python:*-alpine` and
-`golang:*-alpine` have neither. rift checks once per image and, rather
-than attaching a server that cannot start, names the missing library. Add
-`RUN apk add --no-cache libstdc++` to the Dockerfile (it brings `libgcc`
-with it), rebuild, and run |:RiftConnect|.
+`golang:*-alpine` have neither. rift checks once per image and, where the
+musl build cannot start, runs its glibc Node instead, through a small C
+runtime of its own mounted at `/opt/rift-rt` (copied once out of a
+digest-pinned `debian:bookworm-slim`), so the image's C library does not
+matter. `:checkhealth rift.lsp` says when that happens. To use the musl
+build instead, add `RUN apk add --no-cache libstdc++` to the Dockerfile
+(it brings `libgcc` with it), rebuild, and run |:RiftConnect|. Only when
+rift's runtime cannot be prepared does it refuse the server, naming the
+missing library.
 
 A dependency I installed in the running container is not resolved.~
 

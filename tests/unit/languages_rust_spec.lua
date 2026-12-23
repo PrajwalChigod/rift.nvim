@@ -5,7 +5,9 @@ local languages = require('rift.languages')
 local log = require('rift.log')
 local rust = require('rift.languages.rust')
 local rust_src = require('rift.provision.rust_src')
+local rift = require('rift')
 local run = require('rift.run')
+local volume = require('rift.volume')
 local H = require('tests.helpers')
 
 local APP = {
@@ -72,6 +74,8 @@ describe('rift.languages.rust', function()
     run.cache_dir = function()
       return cache
     end
+    -- The volume paths have tests of their own below; these count calls.
+    rift.options.volumes = false
   end)
 
   after_each(function()
@@ -79,6 +83,7 @@ describe('rift.languages.rust', function()
       restore()
       restore = nil
     end
+    rift.options.volumes = true
     run.cache_dir = original_cache_dir
     rust_src.ensure = original_ensure
     log.warn = original_warn
@@ -540,6 +545,73 @@ describe('rift.languages.rust', function()
       -- user need not be the host's.
       assert.equals(7, bit.band(bit.rshift(mode, 3), 7))
       assert.equals(7, bit.band(mode, 7))
+    end)
+  end)
+
+  describe('on Docker volumes', function()
+    local original_target, original_src
+
+    before_each(function()
+      rift.options.volumes = true
+      original_target, original_src = volume.rust_target, volume.rust_src
+    end)
+
+    after_each(function()
+      volume.rust_target, volume.rust_src = original_target, original_src
+    end)
+
+    it("builds in the volume's target/ once it is ready, and drops the host folder", function()
+      local host = cache .. '/target/linux-arm64/' .. run.project_key(ROOT)
+      vim.fn.mkdir(host .. '/debug', 'p')
+      volume.rust_target = function()
+        return 'rift-target-x'
+      end
+
+      local resolved = rust.resolve(cfg(), APP, ROOT)
+
+      assert.equals('/opt/rift-target/target', resolved.env.CARGO_TARGET_DIR)
+      assert.same(
+        { { volume = 'rift-target-x', dst = '/opt/rift-target' } },
+        resolved.info.extra_mounts
+      )
+      assert.equals(0, vim.fn.isdirectory(host))
+    end)
+
+    it('keeps the host folder until the volume is ready', function()
+      volume.rust_target = function()
+        return nil
+      end
+
+      local resolved = rust.resolve(cfg(), APP, ROOT)
+
+      assert.equals('/opt/rift-target', resolved.env.CARGO_TARGET_DIR)
+      assert.is_string(resolved.info.extra_mounts[1].source)
+    end)
+
+    it("mounts std's volume with the host copy beside it once it is ready", function()
+      rust_src.ensure = function()
+        return '/cache/rust-src/1.98.1-48a229cea/rust-src/lib/rustlib/src/rust'
+      end
+      volume.rust_src = function()
+        return 'rift-rust-src-1.98.1-48a229cea'
+      end
+      local resolved = {
+        env = {},
+        info = {
+          std_source = 'rift',
+          toolchain = { release = '1.98.1', commit = COMMIT },
+          extra_mounts = {},
+        },
+      }
+
+      rust.deliver(cfg(), APP, ROOT, resolved)
+
+      assert.same({
+        volume = 'rift-rust-src-1.98.1-48a229cea',
+        host = '/cache/rust-src/1.98.1-48a229cea/rust-src/lib/rustlib/src/rust',
+        dst = rust_src.MOUNT,
+        readonly = true,
+      }, resolved.info.extra_mounts[1])
     end)
   end)
 end)

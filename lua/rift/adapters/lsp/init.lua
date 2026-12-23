@@ -111,6 +111,9 @@ local detected = {}
 ---@field bin_mount string host dir mounted at `/opt/rift`
 ---@field extra_mounts table[] language's mounts plus this adapter's state
 ---@field state_dir string? in-container scratch dir, when `state` is set
+---@field launch string[]? arguments that come before the server's own, for a
+---  delivery whose entrypoint is a loader rather than the server (LLVM's
+---  clangd through rift's runtime)
 ---@field entry string? in-container path of the script a `js_bundle` server
 ---  runs -- versioned when the version is pinned, so an adapter passes this
 ---  rather than working the path out for itself
@@ -505,7 +508,9 @@ function M.config(ctx, adapter, spec)
       app = ctx.app,
       project = ctx.root,
       entrypoint = ctx.server_bin,
-      args = spec.args or {},
+      -- A delivery started through a loader or wrapper (LLVM's clangd, rift's
+      -- Node on a musl image) puts its own arguments first.
+      args = vim.list_extend(vim.deepcopy(ctx.launch or {}), spec.args or {}),
       env = ctx.resolved.env,
       name = ctx.name,
       server = adapter.name,

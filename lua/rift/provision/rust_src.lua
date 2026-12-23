@@ -17,7 +17,8 @@
 --- Layout: `<cache>/rust-src/<release>-<commit>/`, the tarball unpacked with
 --- its top directory stripped, so the source is at
 --- `rust-src/lib/rustlib/src/rust/library`. Shared by every project on the
---- toolchain, like the server binaries, so `:RiftCleanup` keeps it.
+--- toolchain, like the server binaries, so `:RiftCleanup` removes it only
+--- once no other project uses it (`usage.release`).
 local async = require('rift.async')
 local log = require('rift.log')
 local provision = require('rift.provision')

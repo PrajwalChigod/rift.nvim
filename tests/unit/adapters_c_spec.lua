@@ -162,6 +162,163 @@ describe('rift.adapters.lsp.clangd', function()
     end)
   end)
 
+  describe('delivery(), the choice by host and image (RIFT-11 P1)', function()
+    local clangd = require('rift.adapters.lsp.clangd')
+    local P = {
+      amd64 = { arch = 'amd64', arch_name = 'x86_64' },
+      arm64 = { arch = 'arm64', arch_name = 'aarch64' },
+    }
+    local function image(arch, libc)
+      return vim.tbl_extend('force', P[arch], { libc = libc })
+    end
+
+    -- Every row of "what changes for whom" in the native clangd plan.
+    local rows = {
+      { 'amd64', 'amd64', 'gnu', 'zip' },
+      { 'amd64', 'amd64', 'musl', nil, 'Alpine' },
+      { 'amd64', 'arm64', 'gnu', nil, 'aarch64' },
+      { 'amd64', 'arm64', 'musl', nil, 'aarch64' },
+      { 'arm64', 'amd64', 'gnu', 'llvm' },
+      { 'arm64', 'amd64', 'musl', 'llvm' },
+      { 'arm64', 'arm64', 'gnu', 'llvm' },
+      { 'arm64', 'arm64', 'musl', 'llvm' },
+      -- An engine that did not say keeps today's choice, by the image alone.
+      { nil, 'amd64', 'gnu', 'zip' },
+      { nil, 'arm64', 'gnu', nil, 'aarch64' },
+      { nil, 'amd64', 'musl', nil, 'glibc' },
+    }
+    for _, row in ipairs(rows) do
+      local engine, arch, libc, want, says = unpack(row, 1, 5)
+      local name = string.format('%s engine, %s %s image', engine or 'unknown', arch, libc)
+      it(name .. ': ' .. (want or 'refused'), function()
+        local got, err = clangd.delivery(engine, image(arch, libc))
+        assert.equals(want, got)
+        if says then
+          assert.is_truthy(err and err:match(says), err)
+        else
+          assert.is_nil(err)
+        end
+      end)
+    end
+  end)
+
+  describe('on an arm64 engine (RIFT-11 P4)', function()
+    local clangd = require('rift.adapters.lsp.clangd')
+    local docker = require('rift.docker')
+    local llvm = require('rift.provision.llvm_clangd')
+    local original_engine_arch
+
+    before_each(function()
+      original_engine_arch = docker.engine_arch
+    end)
+
+    after_each(function()
+      docker.engine_arch = original_engine_arch
+    end)
+
+    it("hands provisioning LLVM's clangd, and the zip anywhere else", function()
+      docker.engine_arch = function()
+        return 'arm64'
+      end
+      assert.same(llvm.DESCRIPTOR, clangd.provision_for(cfg(), APP))
+
+      docker.engine_arch = function()
+        return 'amd64'
+      end
+      assert.is_nil(clangd.provision_for(cfg(), APP))
+
+      docker.engine_arch = function()
+        return nil
+      end
+      assert.is_nil(clangd.provision_for(cfg(), APP))
+    end)
+
+    it('says in checkhealth which clangd runs, and whether it is emulated', function()
+      local amd64, arm64 = APP, vim.tbl_extend('force', APP, { platform = 'linux/arm64' })
+      local launch = llvm.launch('22.1.6', '/c/llvm/22.1.6', '/c/rt/x')
+
+      docker.engine_arch = function()
+        return 'arm64'
+      end
+      local d = clangd.describe(cfg(), amd64, ROOT, launch)
+      assert.is_truthy(d:find("LLVM's arm64 build 22.1.6", 1, true), d)
+      assert.is_truthy(d:find('(option D)', 1, true), d)
+      d = clangd.describe(cfg(), arm64, ROOT, launch)
+      assert.is_truthy(d:find('(option A)', 1, true), d)
+      d = clangd.describe(cfg(), amd64, ROOT, {})
+      assert.is_truthy(d:find('emulated', 1, true), d)
+
+      docker.engine_arch = function()
+        return 'amd64'
+      end
+      d = clangd.describe(cfg(), amd64, ROOT, {})
+      assert.is_truthy(d:find('zip, native', 1, true), d)
+    end)
+
+    it("names the image's own clangd and its version", function()
+      docker.engine_arch = function()
+        return 'arm64'
+      end
+      local original_probe = run.probe
+      run.probe = function(_, _, _, entrypoint, args)
+        assert.equals('/usr/bin/clangd-18', entrypoint)
+        assert.same({ '--version' }, args)
+        return 'Ubuntu clangd version 18.1.3 (1ubuntu1)\n', nil, 0
+      end
+      local d = clangd.describe(
+        cfg(),
+        APP,
+        ROOT,
+        { from_image = true, container_bin = '/usr/bin/clangd-18' }
+      )
+      run.probe = original_probe
+
+      assert.is_truthy(d:find('/usr/bin/clangd-18 (18.1.3), emulated', 1, true), d)
+    end)
+
+    it('starts clangd through the runtime loader, its own flags after the launcher', function()
+      local launch = llvm.launch('22.1.6', '/cache/llvm/22.1.6', '/cache/rt/2c7d65beae86')
+      local adapter = assert(adapters.get('clangd'))
+      local resolved = { language = 'c', env = {}, workdir = ROOT, info = {} }
+      local mounts = lsp.mounts(resolved, adapter)
+      vim.list_extend(mounts, launch.mounts)
+
+      local conf = adapter.inject({
+        cfg = cfg(),
+        app = APP,
+        root = ROOT,
+        resolved = resolved,
+        server_bin = launch.container_bin,
+        name = run.name(ROOT, 'clangd'),
+        bin_mount = '/cache/bin/linux-amd64',
+        extra_mounts = mounts,
+        launch = launch.args,
+      })
+
+      local cmd = conf.cmd
+      local entry = vim.fn.index(cmd, '--entrypoint') + 1
+      assert.equals('/opt/rift-rt/ld-linux-aarch64.so.1', cmd[entry + 1])
+      local first = vim.fn.index(cmd, '--library-path') + 1
+      assert.is_true(first > entry, 'the launcher is not after the entrypoint')
+      local after_image = vim.list_slice(cmd, first, first + 7)
+      assert.same({
+        '--library-path',
+        '/opt/rift-rt',
+        '/opt/rift-llvm/bin/clangd',
+        '--resource-dir=/opt/rift-llvm/lib/clang/22',
+        '--query-driver=/**',
+        '--background-index',
+        '--clang-tidy',
+        '--header-insertion=iwyu',
+      }, after_image)
+      -- Both arm64 directories read-only, beside the image's own /opt/rift.
+      local bound = binds(cmd)
+      assert.is_true(vim.tbl_contains(bound, '/cache/llvm/22.1.6:/opt/rift-llvm:ro'))
+      assert.is_true(vim.tbl_contains(bound, '/cache/rt/2c7d65beae86:/opt/rift-rt:ro'))
+      assert.is_true(vim.tbl_contains(bound, '/cache/bin/linux-amd64:/opt/rift:ro'))
+    end)
+  end)
+
   describe('the argv', function()
     it('enters through the package directory, not a bare binary', function()
       local conf = inject()
