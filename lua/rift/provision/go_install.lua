@@ -146,7 +146,7 @@ local function install(ctx, version)
     name = run.name(ctx.root, 'build-' .. name),
     kind = 'build',
     entrypoint = 'go',
-    args = { 'install', desc.module .. '@' .. version },
+    args = { 'install', (desc.package or desc.module) .. '@' .. version },
     env = build_env(),
     mounts = { { source = tmp, destination = '/out' } },
   })

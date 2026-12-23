@@ -877,6 +877,13 @@ local function ensure_servers(cfg, app, root)
   return attached, detached
 end
 
+--- What rift's language servers and debug containers have mounted, for the
+--- shim to find a file at a path only they have.
+---@return table[]
+local function tooling_mounts()
+  return vim.list_extend(lsp.tooling_mounts(), require('rift.dap').tooling_mounts())
+end
+
 --- Take up a binding: install the out-of-mount shim and attach every server
 --- the enabled languages ask for.
 ---@param cfg table
@@ -887,7 +894,8 @@ function M.bind(cfg, app, root)
   state = { cfg = cfg, app = app, root = root }
   retry = new_retry()
 
-  remote.setup(cfg, app, root, lsp.tooling_mounts)
+  remote.setup(cfg, app, root, tooling_mounts)
+  require('rift.dap').setup()
 
   -- Which paths rift's servers answer, and from which container, so
   -- `remote` can tell a container's file from a host one at the same path,
@@ -1327,7 +1335,7 @@ function M.connect(root, opts)
 
   if state then
     state.cfg, state.app = cfg, app
-    remote.setup(cfg, app, root, lsp.tooling_mounts)
+    remote.setup(cfg, app, root, tooling_mounts)
     -- The binding stands but a client may not: the user stopped it by hand,
     -- or it died and `on_server_exit` scheduled this connect. The container
     -- has not moved, so the session is otherwise good -- put back only what

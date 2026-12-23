@@ -568,8 +568,8 @@ end
 ---  is: the adapter name for LSP) and `kind` (`lsp`, `dap`, `test` or
 ---  `probe`) are required; `args` (string[]), `env`
 ---  (table<string, string>), `extra_mounts`
----  (`{ volume | source, dst, readonly? }[]`) and
----  `share_pid` (boolean, Phase 2) are optional.
+---  (`{ volume | source | image_path, dst, readonly? }[]`) and
+---  `share_pid` (boolean, or `'plain'` for no `SYS_PTRACE`) are optional.
 ---@return string[] argv
 function M.argv(cfg, spec)
   validate(spec)
@@ -615,7 +615,12 @@ function M.argv(cfg, spec)
   end
 
   if spec.share_pid then
-    vim.list_extend(argv, { '--pid', 'container:' .. app.id, '--cap-add', 'SYS_PTRACE' })
+    vim.list_extend(argv, { '--pid', 'container:' .. app.id })
+    -- `'plain'` is for a debugger the app reads files of through `/proc`:
+    -- the kernel refuses that to a process with fewer capabilities.
+    if spec.share_pid ~= 'plain' then
+      vim.list_extend(argv, { '--cap-add', 'SYS_PTRACE' })
+    end
   end
 
   vim.list_extend(argv, {
@@ -666,6 +671,20 @@ function M.argv(cfg, spec)
         bind = bind .. ':ro'
       end
       vim.list_extend(argv, { '-v', bind })
+    elseif mount.image_path and mount.dst then
+      -- A directory of the app's own image, read-only, somewhere else: the
+      -- `node_modules` an image was built with, beside the host's source.
+      -- Docker 28 or newer.
+      M.mkdir(mount.dst)
+      vim.list_extend(argv, {
+        '--mount',
+        string.format(
+          'type=image,source=%s,image-subpath=%s,target=%s',
+          app.image,
+          (mount.image_path:gsub('^/', '')),
+          mount.dst
+        ),
+      })
     end
   end
 
