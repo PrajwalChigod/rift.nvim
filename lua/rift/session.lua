@@ -13,6 +13,7 @@ local adapters = require('rift.adapters.lsp')
 local async = require('rift.async')
 local config = require('rift.config')
 local container = require('rift.container')
+local dap = require('rift.dap')
 local docker = require('rift.docker')
 local guard = require('rift.lsp.guard')
 local languages = require('rift.languages')
@@ -888,6 +889,7 @@ function M.bind(cfg, app, root)
   retry = new_retry()
 
   remote.setup(cfg, app, root, lsp.tooling_mounts)
+  dap.setup()
 
   -- Which paths rift's servers answer, and from which container, so
   -- `remote` can tell a container's file from a host one at the same path,
@@ -1443,6 +1445,7 @@ function M.disconnect(root)
 
   cancel_reconnect()
   M.unwatch()
+  dap.terminate_all()
   local stopped = stop_clients()
   -- A disconnect before the startup connect finished: whatever was held
   -- goes back to the user's config.

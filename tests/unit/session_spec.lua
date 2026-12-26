@@ -1749,6 +1749,21 @@ describe('rift.session', function()
       assert.is_nil(session.current())
     end)
 
+    it('ends the debug sessions in containers', function()
+      write_config(bound_config())
+      assert.is_true(session.connect(root))
+      local dap = require('rift.dap')
+      local terminate_all, ended = dap.terminate_all, 0
+      dap.terminate_all = function()
+        ended = ended + 1
+      end
+
+      session.disconnect(root)
+      dap.terminate_all = terminate_all
+
+      assert.equals(1, ended)
+    end)
+
     it('stops the location watcher', function()
       write_config(bound_config({ languages = { enabled = { 'python' } } }))
       assert.is_true(session.connect(root))

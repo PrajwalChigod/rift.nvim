@@ -66,6 +66,10 @@ jobs:
         run: git clone --depth 1 https://github.com/nvim-lua/plenary.nvim "$PLENARY_DIR"
         env:
           PLENARY_DIR: ${{ runner.temp }}/plenary.nvim
+      - name: Clone nvim-dap
+        run: git clone --depth 1 https://github.com/mfussenegger/nvim-dap "$NVIM_DAP_DIR"
+        env:
+          NVIM_DAP_DIR: ${{ runner.temp }}/nvim-dap
       - name: Compute the server artifact cache key
         # Keyed on everything that decides *which* artifact gets installed:
         # the pins in the specs, the adapters' `provision` descriptors (repo,
@@ -84,7 +88,7 @@ jobs:
         # key that drifts between them never hits.
         run: >-
           echo "SERVER_CACHE_KEY=rift-servers-${{ runner.os }}-${{ runner.arch }}-${{
-          hashFiles('tests/integration/*.lua', 'lua/rift/adapters/lsp/*.lua',
+          hashFiles('tests/integration/*.lua', 'lua/rift/adapters/*/*.lua',
           'lua/rift/provision.lua', 'lua/rift/provision/*.lua') }}"
           >> "$GITHUB_ENV"
       - name: Restore the server artifact cache
@@ -99,6 +103,7 @@ jobs:
         run: make test-integration
         env:
           PLENARY_DIR: ${{ runner.temp }}/plenary.nvim
+          NVIM_DAP_DIR: ${{ runner.temp }}/nvim-dap
       - name: Save the server artifact cache
         # `actions/cache` skips its own save step when the job fails, so a
         # cold-cache run that times out can never warm the cache it needed.

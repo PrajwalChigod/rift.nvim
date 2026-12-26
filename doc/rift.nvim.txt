@@ -397,6 +397,10 @@ with a warning naming it once per session.
           "overrides": {
             "ty": { "version": "0.0.79", "settings": {} }
           }
+        },
+        "dap": {
+          "aliases": { "mypython": "debugpy" },
+          "overrides": { "debugpy": { "version": "1.8.23" } }
         }
       },
       "run": {
@@ -558,6 +562,17 @@ adapters.lsp.overrides.<server>.version~
 
         For `ts_ls` it is ignored, with a warning: rift pins that server
         itself (|rift-typescript|).
+
+adapters.dap.aliases~
+        Which nvim-dap `type`s rift debugs in the container (|rift-dap|), on
+        top of its own. A debug adapter's name adds a type; `false` leaves
+        a type to your own adapter on the host: >
+
+            "adapters": { "dap": { "aliases": { "python": false } } }
+<
+adapters.dap.overrides.<adapter>.version~
+        Pin the debug adapter's version, e.g. `"1.8.23"` for `debugpy`.
+        Without it rift installs the latest the first time and keeps it.
 
                                                         *rift-typescript*
 JavaScript and TypeScript~
@@ -792,6 +807,30 @@ run.extra_args~
         Extra flags spliced into every `docker run` rift builds, just
         before the image, e.g. `["--gpus", "all"]` or an extra `-v`. The
         only place a user can influence the argv.
+
+                                                                  *rift-dap*
+Debugging ~
+
+        With nvim-dap installed, a Python launch configuration of a bound
+        project runs in the container. Your configurations and keymaps stay
+        as they are: rift answers for the types `python` and `debugpy` when
+        the program, or else the current file, is in the bound project.
+        Everything else goes to your own adapters on the host.
+
+        Each debug session gets a container of its own, with the app's
+        image, environment, volumes and network, removed when the session
+        ends. debugpy comes from rift's cache; nothing is installed in the
+        image, and no port is published.
+
+        The program runs on the image's Python, whatever `pythonPath` the
+        configuration names, and at the path the app has the project at, so
+        an editable install imports the files you set breakpoints in.
+
+        The container shares the app's network, so a server you launch
+        needs a port the app does not use.
+
+        Not supported yet: attaching to a running process, and breakpoints
+        in child processes, such as `uvicorn --reload`'s.
 
 ==============================================================================
 6. How it works                                            *rift-how-it-works*

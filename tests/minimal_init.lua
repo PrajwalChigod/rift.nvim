@@ -14,6 +14,10 @@ local repo_root = vim.fn.getcwd()
 vim.opt.runtimepath = vim.env.VIMRUNTIME
 vim.opt.runtimepath:append(plenary_dir)
 vim.opt.runtimepath:append(repo_root)
+-- Only the debugging suite needs it, and skips itself without it.
+if os.getenv('NVIM_DAP_DIR') then
+  vim.opt.runtimepath:append(os.getenv('NVIM_DAP_DIR'))
+end
 vim.opt.packpath = vim.env.VIMRUNTIME
 
 -- Plenary runs spec files as parallel Neovims sharing one HOME. On a fresh

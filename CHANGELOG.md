@@ -4,6 +4,18 @@ All notable changes to rift.nvim are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- Python programs and tests can be debugged in the container. In a bound
+  project, existing nvim-dap `launch` configurations of type `python` or
+  `debugpy` run in a tooling container of their own, with no change to the
+  configuration, the image or the app. See `:help rift-dap`. (RIFT-17,
+  RIFT-18, RIFT-19, RIFT-20)
+- `adapters.dap` in `.rift.json`: `aliases` chooses which nvim-dap types
+  rift takes over, and `overrides` pins a debug adapter's version.
+
 ## [0.2.0] - 2026-12-23
 
 ### Fixed
