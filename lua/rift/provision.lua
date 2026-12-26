@@ -796,7 +796,7 @@ function M.extract(archive, dir, strip)
     if strip and strip > 0 then
       argv[#argv + 1] = '--strip-components=' .. strip
     end
-  elseif archive:match('%.zip$') then
+  elseif archive:match('%.zip$') or archive:match('%.whl$') then
     argv = { 'unzip', '-q', '-o', archive, '-d', dir }
   else
     return false, 'not an archive: ' .. archive
@@ -1125,6 +1125,8 @@ end
 ---@class rift.provision.Update
 ---@field changed boolean whether anything was downloaded and relinked
 ---@field tag string the version now installed, or the one asked for
+---@field language_version string? of the image's interpreter, for a kind whose
+---  artifact runs on it
 ---@field pinned boolean? the caller named a version, so nothing was looked
 ---  up; where that version came from is the caller's to say
 
@@ -1185,6 +1187,7 @@ local function build_ctx(cfg, app, adapter, opts)
     version = opts.version or 'latest',
     downloads = run.cache_dir() .. '/downloads',
     dry_run = opts.dry_run,
+    language_version = opts.language_version,
   },
     nil,
     kind
@@ -1220,7 +1223,7 @@ end
 ---@param cfg table
 ---@param app table
 ---@param adapter rift.lsp.Adapter
----@param opts { version: string?, root: string?, dry_run: boolean? }?
+---@param opts { version: string?, root: string?, dry_run: boolean?, language_version: string? }?
 ---@return string? server_bin
 ---@return string? err
 ---@return table? extra what the adapter needs beyond the entrypoint --

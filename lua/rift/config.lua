@@ -162,7 +162,10 @@ local KNOWN = {
   docker = { bin = true, args = true },
   run = { extra_args = true },
   languages = true,
-  adapters = { lsp = { servers = true, overrides = true } },
+  adapters = {
+    lsp = { servers = true, overrides = true },
+    dap = { aliases = true, overrides = true },
+  },
   volumes = true,
 }
 
@@ -225,6 +228,48 @@ local function replaced(path, name)
     r.by,
     r.note
   )
+end
+
+--- Check `adapters.dap`: which nvim-dap types rift answers for, and the
+--- version of each debug adapter.
+---@param dap any
+---@param warnings string[] appended to
+---@return string? err
+local function validate_dap(dap, warnings)
+  local debuggers = require('rift.adapters.dap')
+  if not is_object(dap) then
+    return 'adapters.dap: expected an object'
+  end
+  for _, key in ipairs({ 'aliases', 'overrides' }) do
+    if dap[key] ~= nil and not is_object(dap[key]) then
+      return string.format('adapters.dap.%s: expected an object', key)
+    end
+  end
+
+  for _, kind in ipairs(sorted_keys(dap.aliases or {})) do
+    local path, name = 'adapters.dap.aliases.' .. kind, dap.aliases[kind]
+    if name ~= false and type(name) ~= 'string' then
+      return path .. ': expected the name of a debug adapter, or false'
+    end
+    if name and not debuggers.get(name) then
+      return string.format("%s: unknown debug adapter '%s'", path, name)
+    end
+  end
+
+  for _, name in ipairs(sorted_keys(dap.overrides or {})) do
+    local path, o = 'adapters.dap.overrides.' .. name, dap.overrides[name]
+    if not debuggers.get(name) then
+      return string.format("%s: unknown debug adapter '%s'", path, name)
+    end
+    if not is_object(o) then
+      return path .. ': expected an object'
+    end
+    if not optional_string(o, 'version') then
+      return path .. '.version: expected a string'
+    end
+    unknown_keys(o, { version = true }, path .. '.', warnings)
+  end
+  return nil
 end
 
 --- Check a decoded, migrated `.rift.json` for values of the wrong type and
@@ -404,6 +449,14 @@ function M.validate(tbl)
         end
       end
       unknown_keys(o, OVERRIDE_KEYS, path .. '.', warnings)
+    end
+  end
+
+  local dap = vim.tbl_get(tbl, 'adapters', 'dap')
+  if dap ~= nil then
+    local err = validate_dap(dap, warnings)
+    if err then
+      return err, warnings
     end
   end
 

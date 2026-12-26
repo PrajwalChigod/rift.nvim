@@ -316,6 +316,24 @@ describe('rift.config', function()
         { adapters = { lsp = { overrides = { pyright = { source = 'image' } } } } },
         'adapters.lsp.overrides.pyright.source: "image" is supported only for clangd',
       },
+      { { adapters = { dap = 'x' } }, 'adapters.dap: expected an object' },
+      { { adapters = { dap = { aliases = 'x' } } }, 'adapters.dap.aliases: expected an object' },
+      {
+        { adapters = { dap = { aliases = { python = true } } } },
+        'adapters.dap.aliases.python: expected the name of a debug adapter, or false',
+      },
+      {
+        { adapters = { dap = { aliases = { python = 'pdb' } } } },
+        "adapters.dap.aliases.python: unknown debug adapter 'pdb'",
+      },
+      {
+        { adapters = { dap = { overrides = { pdb = {} } } } },
+        "adapters.dap.overrides.pdb: unknown debug adapter 'pdb'",
+      },
+      {
+        { adapters = { dap = { overrides = { debugpy = { version = 1 } } } } },
+        'adapters.dap.overrides.debugpy.version: expected a string',
+      },
       { { container = 'app' }, 'container: expected an object' },
       { { container = { name = 3 } }, 'container.name: expected a string' },
       {
